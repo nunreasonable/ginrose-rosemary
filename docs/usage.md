@@ -318,3 +318,11 @@ GLU is the Darwin base's `/usr/lib/libGLU.1.dylib`, which the framework
 re-exports and which draws through the GL above; no host GLU library is used. A
 prefix whose base is not the guest's architecture leaves GLU unbound. Apple's
 private `CTX` and `CFM` GLU variants are not provided.
+
+## Bounded Metal frame captures
+
+`ROSEMARY_FRAME_OUT` selects a directory for diagnostic PPM frame captures.
+`ROSEMARY_FRAME_INTERVAL` selects the sampling interval in frames (default 30).
+`ROSEMARY_FRAME_LIMIT` caps scheduled captures per process (default 8; 0 disables
+capture). Failed writes also consume the limit. Filenames include the process ID
+to avoid collisions between concurrent guests.
