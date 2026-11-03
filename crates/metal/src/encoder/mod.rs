@@ -7,6 +7,7 @@ mod hazards;
 mod parallel;
 mod pass;
 mod queue;
+mod record;
 mod render;
 mod retire;
 mod state;
@@ -55,6 +56,15 @@ use crate::pipeline::{
 };
 use crate::resource::{Buffer, DepthStencilState, SamplerState, Texture};
 use crate::stats::{self, Counter};
+
+/// Wait for what the recording thread has queued, when there is one: a test
+/// that counts what was recorded has to count after it.
+#[cfg(test)]
+pub(crate) fn finish_recording() {
+    if record::enabled() {
+        record::drain();
+    }
+}
 
 #[cfg(test)]
 pub(crate) static TEST_RECORDED_BARRIERS: std::sync::atomic::AtomicU64 =
@@ -1045,6 +1055,11 @@ pub(crate) fn install() {
             implementation as *const std::ffi::c_void,
             c"v24@0:8Q16",
         );
+    }
+    // Off unless asked for, and then every method above keeps its
+    // implementation: see `record`.
+    if record::enabled() {
+        record::install();
     }
 }
 
