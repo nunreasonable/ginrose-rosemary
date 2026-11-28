@@ -43,6 +43,14 @@ already have a cache file alone; `--refresh` builds images with no cache file an
 rebuilds the first part of those whose runs have outgrown it, which is what a
 background build does.
 
+On a terminal, `rosemary aot` draws a live panel on standard error: each image's
+progress (start-up regions in orange, the rest in blue), the entry points still
+being discovered, what each compiler thread is lifting or compiling and how its
+time is split, and an estimate of the time left. Its last frame stays as a
+summary. `--no-progress` turns it off; it is never drawn when standard error is
+not a terminal, under `--detach`, or with `TERM=dumb`, and `NO_COLOR` drops
+its colours.
+
 ## Entering a shell
 
 Rosemary ships a full MiniDarwin base system, including basic utilities like `bash` and `zsh`.
@@ -93,9 +101,10 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | --- | ------- | ----------- |
 | `ROSEMARY_OBJC` | `native` (macOS), `builtin` (other) | Set the Objective-C runtime implementation to use. On Linux, there is only `builtin`. On macOS, `native` uses the real Objective-C, and `builtin` uses the compatibility implementation which can only talk to cross platform reimplementations. `native` yields better compatibility and performance, so use it if you can. It is only recommended you use `builtin` if you are differentially testing, or working upon the compatibility layer from a real macOS system. Make sure that if you're on macOS you also set `ROSEMARY_BUNDLED=1`. |
 | `ROSEMARY_BUNDLED` | `0` | (macOS only) - determines if Rosemary should re-execute from a virtual repackage of the application. Makes the real Objective-C runtime recognize plist registrations, unnecessary with `builtin` (and possibly problematic). |
+| `ROSEMARY_GUI` | `0` | (macOS only) Turn on the built in GUI and its hotkeys. See the GUI section. `ROSEMARY_GUI_OPEN=1` also shows it from the first frame. |
 | `ROSEMARY_LIBC` | `native` (macOS), `builtin` (other) | Select the libc shim implementation for guest imports. Guest-aware default modules remain active in both modes. |
 | `ROSEMARY_DEAD_FLAGS` | `0` | Enable Microlift's dead flag elimination pass. Improves performance in some applications, but not by a wide enough margin. **May have semantic accuracy bugs, use with extreme caution**. |
-| `ROSEMARY_TSO` | `1` (non-x86 hosts), `0` (x86 hosts) | Fence guest memory accesses so an AArch64 host keeps x86's total store order. Without it, lock-free guest code that publishes data with plain stores (Mono's class setup, for one) can see another thread's writes out of order; Subnautica aborts in Mono on `ac->rank` while loading the world. Costs a `dmb` on most guest memory accesses. |
+| `ROSEMARY_TSO` | `1` (non-x86 hosts), `0` (x86 hosts) | Fence guest memory accesses so an AArch64 host keeps x86's total store order. Without it, lock-free guest code that publishes data with plain stores (Mono's class setup, for one) can see another thread's writes out of order; Subnautica aborts in Mono on `ac->rank` while loading the world. Where the host can run a thread under total store order in hardware (Apple silicon on an Asahi Linux kernel with `PR_SET_MEM_MODEL`), every guest thread does so and no fences are emitted; otherwise it costs a `dmb` on most guest memory accesses. macOS offers no way to ask for the hardware mode outside Rosetta. |
 | `ROSEMARY_PROC_TRANSLATED` | `1` | (emulated) Tell an x86-64 guest it runs under Rosetta 2, as on an Apple silicon Mac: `sysctl.proc_translated` reads 1, and the commpage and the process's `P_TRANSLATED` flag say so too. Set to `0` to hide all three, as on an Intel Mac. A program that chooses what to download by architecture, such as Roblox's installer, otherwise fetches an arm64-only build, which an x86-64 host cannot run. |
 | `ROSEMARY_CALL_RETURN` | `0` | Enable Microlift native call return support. Can improve performance in some applications - disabled by default as measurements were inconclusive and it is additional, complex code surface. |
 | `ROSEMARY_NO_JIT_TIERS` | `0` | (emulated) Compile every region at its final optimisation level from the start. By default a region is first compiled cheaply (Cranelift's `opt_level=none` and single-pass register allocation, about twice as fast to compile and half as fast to run), and worker threads recompile it at the final level and swap the new code in. Start-up is mostly compiling code that runs a handful of times, so tiering roughly halves it, and the code still running after start-up ends up as fast as before. A loop that never leaves the region it entered keeps the cheap code until it does. |
@@ -133,7 +142,7 @@ ROSEMARY_DESKTOP=1600x900 rosemary desktop --foreground
 | `ROSEMARY_SERVER` | `on` | Whether guests join their prefix's process server, which is how one guest sees another: `top`, `ps`, `task_for_pid`, `proc_listpids`. The first guest starts the server as `rosemary server` and it exits a few seconds after the last guest. Set to `off` to keep every guest to itself, as if it were the only process on the system. |
 | `ROSEMARY_SERVER_LINGER` | `5` | Seconds a process server stays up with no guest connected, so a shell running one short guest after another keeps one server rather than starting a new one each time. Fractions are accepted; `0` exits as soon as the last guest leaves. |
 | `ROSEMARY_DECORATIONS` | `client` | Who draws a titled window's titlebar. `client` draws a Mac-style titlebar (window buttons, title, and the application's menus) in the window itself, and keeps SDL from loading libdecor, whose GTK 3 plugin cannot share a process with the GTK 4 that WebKit loads. `server` leaves the titlebar to the host's window manager. Applies to the `builtin` AppKit on every host, including macOS with `ROSEMARY_OBJC=builtin`. |
-| `ROSEMARY_MENU` | `titlebar` (`client`), `strip` (`server`) | Where the application's main menu is shown. `titlebar` puts it in the titlebar after the window buttons; `strip` puts it in a row of its own under the titlebar, which is the only placement under `server` decorations; `none` shows no menus. Key equivalents work whichever is chosen. |
+| `ROSEMARY_MENU` | `global` | Where the application's main menu is shown. `global` (the default) puts it on the desktop's global menu bar when there is one - KDE Plasma's Global Menu widget, or another menu bar that imports `com.canonical.dbusmenu` (on Wayland only through KWin's appmenu protocol) - and takes it out of the windows, except a full-screen window's titlebar reveal, since the window covers that bar; while there is none, the menus are in the windows as with `titlebar`, and they move between the two as the global menu comes and goes. `titlebar` puts them in the titlebar after the window buttons; `strip` puts them in a row of their own under the titlebar, which is the only in-window placement under `server` decorations; `none` shows no menus. Key equivalents work whichever is chosen. |
 | `ROSEMARY_DESKTOP` | unset | Show the windows of every guest of the prefix inside one host window, a virtual desktop, instead of one host window each. `fullscreen` makes the desktop the size of the display; `<width>x<height>` (for example `1600x900`) makes it a window of that size, in points. On the desktop Rosemary places, stacks, focuses, moves and resizes the guests' windows itself, so what a host's window system withholds from separate windows (Wayland gives a program neither its windows' positions nor a way to set them) works as on a Mac: global window frames, the global pointer position, window levels, child and docking windows. It is the guests' only screen. On Wayland and X11 the desktop is clear between the guests' windows and takes no pointer input there, so the host's own windows behind it are seen and used as usual (X11 needs a compositing window manager for the first, and a Wayland compositor may show nothing behind a `fullscreen` window, as the protocol asks of it); on any other host, and under `SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY`, it is an opaque grey that takes the clicks made on it. All guests of a prefix share one desktop (see [The virtual desktop](#the-virtual-desktop)); the first to make a window gives it its size. Windows drawn with OpenGL and Vulkan surfaces are refused (Metal presents through readback, as with `ROSEMARY_PRESENT_READBACK`), a window cannot be minimized, titlebars are always the `client` ones, and host file dialogs stay host windows. |
 | `ROSEMARY_COMMAND_KEY` | `super` | Which host key the guest sees as Command, everywhere it reads modifiers: key codes, `-modifierFlags` and Carbon's `GetCurrentKeyModifiers`. `super`, `ctrl` or `alt`; the key named takes Command's place and Super takes the role that key had, so `ctrl` swaps Control and Super and `alt` (Command where a Mac keyboard has it) swaps Option and Super. Add `+ctrl:<keys>` to also let Control stand in for Command in chords with those keys only, and stay Control everywhere else, for a program that reads Control as a key of its own: `<keys>` is `edit` (A, C, V, X, Y and Z: select all, copy, paste, cut, redo, undo) or a run of letters and digits, as in `super+ctrl:edit` or `super+ctrl:acvxyzs`. From the chord key until Control is let go, the guest sees Control released and Command held; any other key or a click pressed meanwhile gets Control back first. Meant for desktops that keep Super's letter chords for themselves, where Command-V never reaches the guest. Not with `ctrl`, where Control is Command already. The deprecated `ROSEMARY_SWAP_CTRL_CMD=1` still means `ctrl` when this is unset. |
 | `ROSEMARY_CONTROL_EDIT_KEYS` | unset | Shorthand for `ROSEMARY_COMMAND_KEY=super+ctrl:edit`: Control acts as Command in the editing shortcuts only. Ignored when `ROSEMARY_COMMAND_KEY` or `ROSEMARY_SWAP_CTRL_CMD` is set. Any value but `0` turns it on. |
@@ -192,6 +201,14 @@ libraries as it would on a Mac, and the Swift half of Foundation (`Data`, `URL`,
 runtime's Foundation re-exports when the built-in Objective-C runtime is in use.
 In a prefix whose base predates it, those imports are unbound.
 
+libSystem is the other. Under the built-in libc it re-exports two of the base's
+own images as Apple's libSystem does: `libcopyfile.dylib`, and configd's client
+library `libsystem_configuration.dylib`, which is how libresolv asks for the
+DNS configuration. Apple never released libxpc, so XPC is this runtime's, over
+its Mach ports: a guest's `xpc_connection_create_mach_service` reaches a
+listener in any other guest of the same user, and either side's death reaches
+the other as `XPC_ERROR_CONNECTION_INTERRUPTED` or `XPC_ERROR_CONNECTION_INVALID`.
+
 A new prefix gets its base when it is created, and nothing is downloaded
 without consent: `rosemary run` asks with a dialog or on the terminal, and
 `ROSEMARY_PREFIX_SETUP` answers in advance. The download (about 2 MB) is
@@ -233,7 +250,7 @@ see which one is wrong.
 
 ## GUI
 
-On macOS with native Objective C, Rosemary has a built in GUI that can be toggled with `SHIFT` + `F7`. This GUI shows the framerate of the application, and has various profiling utilities built in, useful for narrowing down performance bottlenecks.
+On macOS, Rosemary has a built in GUI drawn over the guest's Metal or OpenGL frames, under either backend and with either Objective-C runtime. It is off unless `ROSEMARY_GUI=1` is set; once on, `SHIFT` + `F7` shows or hides it. It shows the framerate of the application and has various profiling utilities built in, useful for narrowing down performance bottlenecks. `SHIFT` + `F8` gives it the mouse, and `SHIFT` + `F6`, `F9` and `F10` start an Instruments recording, region-entry counting and sampling. Under `ROSEMARY_OBJC=builtin` the hotkeys arrive only while the guest's window has the keyboard. Region-entry counting and sampling measure recompiled code, so under `--native` they have nothing to show.
 
 ## Execution modes
 

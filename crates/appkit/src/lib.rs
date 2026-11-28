@@ -45,6 +45,7 @@ pub mod dock;
 pub mod dragging;
 pub mod event;
 mod font;
+mod globalmenu;
 pub mod hitheme;
 pub mod launch;
 pub mod launchservices;
@@ -92,6 +93,7 @@ mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
+mod transaction;
 mod transform;
 pub mod uchr;
 pub mod view;
@@ -127,6 +129,7 @@ pub fn bootstrap() {
         image::install();
         image::bitmap::install();
         menu::install();
+        globalmenu::install();
         screen::install();
         displaylink::install();
         window::install();
@@ -151,6 +154,7 @@ pub fn bootstrap() {
         bezier::install();
         layer::install();
         coreanimation::install();
+        transaction::install();
         text::install();
         label::install();
         // Last of the controls (text fields and labels included): a cell
@@ -510,7 +514,16 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     // Observed by Qt's Cocoa platform plugin; no menu tracking or other
     // application's activation posts them here.
     "NSMenuDidBeginTrackingNotification",
+    "NSMenuDidEndTrackingNotification",
     "NSWorkspaceDidActivateApplicationNotification",
+    // Observed by Max and CrossOver; nothing hides the application or calls
+    // `-updateWindows` here.
+    "NSApplicationWillUnhideNotification",
+    "NSApplicationDidUnhideNotification",
+    "NSApplicationWillHideNotification",
+    "NSApplicationDidHideNotification",
+    "NSApplicationWillUpdateNotification",
+    "NSApplicationDidUpdateNotification",
     // Keys and option names whose text is their own name.
     "NSApplicationLaunchUserNotificationKey",
     "NSAccessibilityException",
@@ -555,6 +568,11 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         workspace::LAUNCH_ARCHITECTURE,
     ),
     ("_NSDeviceIsScreen", "NSDeviceIsScreen"),
+    ("_NSWorkspaceRecycleOperation", "recycle"),
+    ("_NSImageHintInterpolation", "NSImageHintInterpolation"),
+    ("_NSCharacterEncodingDocumentOption", "CharacterEncoding"),
+    ("_NSDraggingImageComponentLabelKey", "label"),
+    ("_NSDraggingImageComponentIconKey", "icon"),
     ("_NSDragPboard", "Apple CFPasteboard drag"),
     ("_NSEventTrackingRunLoopMode", "NSEventTrackingRunLoopMode"),
     ("_NSPrintPanelAccessorySummaryItemNameKey", "name"),
@@ -587,6 +605,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kUTTypeFolder", "public.folder"),
     ("_kUTTypeApplicationBundle", "com.apple.application-bundle"),
     ("_kLSItemDisplayName", "LSItemDisplayName"),
+    (
+        "_kLSSharedFileListSessionLoginItems",
+        launchservices::SESSION_LOGIN_ITEMS,
+    ),
     // Dragged files arrive as this type; the guest compares pasteboard types to it.
     ("_kUTTypeFileURL", "public.file-url"),
     // SDL's clipboard offers text under this type and maps MIME types through
@@ -890,6 +912,22 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSAccessibilityOutlineRowSubrole", "AXOutlineRow"),
     ("_NSAccessibilitySwitchSubrole", "AXSwitch"),
     ("_NSAccessibilityUnknownSubrole", "AXUnknown"),
+    ("_NSAccessibilityCloseButtonSubrole", "AXCloseButton"),
+    ("_NSAccessibilityMinimizeButtonSubrole", "AXMinimizeButton"),
+    (
+        "_NSAccessibilityFullScreenButtonSubrole",
+        "AXFullScreenButton",
+    ),
+    ("_NSAccessibilityStandardWindowSubrole", "AXStandardWindow"),
+    ("_NSAccessibilityFloatingWindowSubrole", "AXFloatingWindow"),
+    ("_NSAccessibilityTableRowSubrole", "AXTableRow"),
+    ("_NSAccessibilityToggleSubrole", "AXToggle"),
+    ("_NSAccessibilityCreatedNotification", "AXCreated"),
+    (
+        "_NSAccessibilityWindowCreatedNotification",
+        "AXWindowCreated",
+    ),
+    ("_NSAccessibilityUIElementsKey", "AXUIElementsKey"),
     (
         "_NSAccessibilityDisclosureTriangleRole",
         "AXDisclosureTriangle",
@@ -948,6 +986,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSStopProgressFreestandingTemplate",
     ),
     ("_NSImageNameComputer", "NSComputer"),
+    ("_NSImageNameCaution", "NSCaution"),
     ("_NSImageNameMultipleDocuments", "NSMultipleDocuments"),
     ("_NSImageNameStatusAvailable", "NSStatusAvailable"),
     ("_NSImageNameStatusUnavailable", "NSStatusUnavailable"),

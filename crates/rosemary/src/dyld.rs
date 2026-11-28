@@ -417,6 +417,71 @@ impl LoadedImages {
             (held && !i.unloading.load(Ordering::Acquire)).then_some(i)
         })
     }
+
+    /// `name` in the loaded image of leaf name `named` (any, when `None`), or
+    /// in what that image re-exports.
+    fn resolve_in(
+        &self,
+        named: Option<&str>,
+        name: &str,
+        depth: usize,
+    ) -> Option<machish::resolve::Resolved> {
+        if depth > MAX_REEXPORT_DEPTH {
+            return None;
+        }
+        find(|image| {
+            if image.unloading.load(Ordering::Acquire) {
+                return None;
+            }
+            let is_named = named.is_some_and(|n| n == leaf(&image.path));
+            let own = (named.is_none() || is_named)
+                .then(|| image.exports.get(name))
+                .flatten()
+                // A re-export has no address of its own; see [`MainExports`].
+                .and_then(|export| Some((export.address(image.slide)?, export.kind)))
+                .map(|(addr, kind)| machish::resolve::Resolved {
+                    addr,
+                    kind: match kind {
+                        machish::exports::ExportKind::ThreadLocal => {
+                            machish::resolve::SymbolKind::ThreadLocal
+                        }
+                        _ => machish::resolve::SymbolKind::Function,
+                    },
+                    tag: 0,
+                });
+            // Then what it carried, which unloads with it and so is bound
+            // through it.
+            let found = own
+                .or_else(|| {
+                    image
+                        .linked
+                        .iter()
+                        .filter(|l| named.is_none_or(|n| l.answers_to(n)))
+                        .find_map(|l| l.resolve(&image.linked, name, 0))
+                })
+                // A re-export its own link did not map, because an earlier
+                // `dlopen` already had: dyld binds through it all the same,
+                // whether the re-exporter is this image or one it carried.
+                .or_else(|| {
+                    let named = named?;
+                    let own = is_named.then_some(&image.reexported_dylibs);
+                    let carried = image
+                        .linked
+                        .iter()
+                        .filter(|l| l.answers_to(named))
+                        .filter_map(|l| Some(&l.parsed()?.reexports));
+                    own.into_iter()
+                        .chain(carried)
+                        .flatten()
+                        .find_map(|target| self.resolve_in(Some(leaf(target)), name, depth + 1))
+                })?;
+            let mut bound = self.bound.lock().unwrap_or_else(|e| e.into_inner());
+            if !bound.iter().any(|b| std::ptr::eq(*b, image)) {
+                bound.push(image);
+            }
+            Some(found)
+        })
+    }
 }
 
 impl machish::resolve::SymbolProvider for LoadedImages {
@@ -443,42 +508,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
         // A two-level reference is a claim about *which* image defines the
         // symbol, and honouring it is the whole reason `machish` carries the
         // library through to here.
-        let named = sym.library.install_name().map(leaf);
-        find(|image| {
-            if image.unloading.load(Ordering::Acquire) {
-                return None;
-            }
-            let own = named
-                .is_none_or(|n| n == leaf(&image.path))
-                .then(|| image.exports.get(sym.name))
-                .flatten()
-                // A re-export has no address of its own; see [`MainExports`].
-                .and_then(|export| Some((export.address(image.slide)?, export.kind)))
-                .map(|(addr, kind)| machish::resolve::Resolved {
-                    addr,
-                    kind: match kind {
-                        machish::exports::ExportKind::ThreadLocal => {
-                            machish::resolve::SymbolKind::ThreadLocal
-                        }
-                        _ => machish::resolve::SymbolKind::Function,
-                    },
-                    tag: 0,
-                });
-            // Then what it carried, which unloads with it and so is bound
-            // through it.
-            let found = own.or_else(|| {
-                image
-                    .linked
-                    .iter()
-                    .filter(|l| named.is_none_or(|n| l.answers_to(n)))
-                    .find_map(|l| l.resolve(&image.linked, sym.name, 0))
-            })?;
-            let mut bound = self.bound.lock().unwrap_or_else(|e| e.into_inner());
-            if !bound.iter().any(|b| std::ptr::eq(*b, image)) {
-                bound.push(image);
-            }
-            Some(found)
-        })
+        self.resolve_in(sym.library.install_name().map(leaf), sym.name, 0)
     }
 }
 
@@ -608,6 +638,15 @@ mod synthetic {
                 })
             })
             .copied()
+    }
+
+    /// Whether `path` is, exactly, one of the names a library answers to.
+    pub fn provides_path(path: &str) -> bool {
+        LIBRARIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|l| l.names.iter().any(|n| n == path))
     }
 
     /// The library a handle names, or `None` for a handle that is not one.
@@ -1195,6 +1234,11 @@ fn link<S: MachSpec + 'static>(
     // image the program was linked with.
     crate::interpose::apply_to_loaded(&mut report, &mut memory)
         .map_err(|e| format!("{resolved}: interpose: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if spec.natively_executable() {
+        crate::gui::native::bind(&mut report, &mut memory)
+            .map_err(|e| format!("{resolved}: overlay: {e}"))?;
+    }
 
     // Say what did not resolve, here, rather than letting the guest find out by
     // calling it. The program's own link says it the same way, and this is the
@@ -1775,6 +1819,10 @@ fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
     // Then the libraries this runtime is.
     if let Some(addr) = crate::frameworks::symbol(name) {
         return Some(remember_native_symbol(addr, name, None));
+    }
+    // And their variables, which are addresses to read rather than to call.
+    if let Some(addr) = crate::frameworks::data(name) {
+        return Some(addr);
     }
     // Ahead of the native Objective-C runtime's answer, which is a search of
     // every host library.
@@ -2826,6 +2874,31 @@ fn describe(addr: u64) -> Option<Described> {
     }) {
         return Some(found);
     }
+    // The images the launch mapped: under `native` there is no VM to ask, and
+    // an embedded interpreter finds its own home through `dladdr` on itself.
+    if let Some((index, image)) = MAPPED.get().and_then(|images| {
+        images
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.segments.iter().any(|(lo, hi)| addr >= *lo && addr < *hi))
+    }) {
+        let exports = match index {
+            0 => main_exports().map(|m| &m.linked.exports),
+            _ => PROGRAM_IMAGES
+                .get()
+                .and_then(|linked| linked.iter().find(|l| l.path == image.path))
+                .and_then(LinkedImage::exports),
+        };
+        let (sname, saddr) = exports
+            .map(|e| nearest_export(e, image.slide, addr))
+            .unwrap_or((0, 0));
+        return Some(Described {
+            fname: path_cstr(&image.path),
+            fbase: image.header,
+            sname,
+            saddr,
+        });
+    }
     // The main executable, which is a guest image with no `Image` record.
     let vm = crate::thunk::current()?;
     if !vm.program.is_guest_address(addr) {
@@ -2969,6 +3042,37 @@ pub(crate) mod entry {
     /// `bool dyld_shared_cache_some_image_overridden(void)`
     pub extern "C" fn dyld_shared_cache_some_image_overridden() -> bool {
         false
+    }
+
+    /// `bool _dyld_shared_cache_contains_path(const char *path)`
+    ///
+    /// Whether `path` names a library that has no file of its own, which is
+    /// what a program asks before it looks for a system framework on disk.
+    /// The libraries this runtime provides are those; under the host's
+    /// frameworks, the host's cache answers.
+    ///
+    /// # Safety
+    ///
+    /// `path` is null or NUL-terminated.
+    pub unsafe extern "C" fn dyld_shared_cache_contains_path(path: *const c_char) -> bool {
+        if path.is_null() {
+            return false;
+        }
+        // SAFETY: the caller's NUL-terminated string.
+        let text = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        if text.starts_with('/') && super::synthetic::provides_path(&text) {
+            return true;
+        }
+        if crate::frameworks::using_builtin() {
+            return false;
+        }
+        let Some(host) = crate::host::symbol("_dyld_shared_cache_contains_path") else {
+            return false;
+        };
+        // SAFETY: the host's own function of this signature.
+        let f: unsafe extern "C" fn(*const c_char) -> bool =
+            unsafe { core::mem::transmute(host as usize as *const ()) };
+        unsafe { f(path) }
     }
 
     /// `const void *_dyld_get_shared_cache_range(size_t *length)`
@@ -3587,7 +3691,7 @@ pub(crate) mod entry {
 }
 
 /// Every name [`provider`] defines, and the function it binds to.
-fn entries() -> [(&'static str, *const ()); 33] {
+fn entries() -> [(&'static str, *const ()); 34] {
     [
         ("_NSAddImage", entry::ns_add_image as *const ()),
         (
@@ -3644,6 +3748,10 @@ fn entries() -> [(&'static str, *const ()); 33] {
         (
             "_dyld_shared_cache_some_image_overridden",
             entry::dyld_shared_cache_some_image_overridden as *const (),
+        ),
+        (
+            "__dyld_shared_cache_contains_path",
+            entry::dyld_shared_cache_contains_path as *const (),
         ),
         (
             "__dyld_get_shared_cache_range",

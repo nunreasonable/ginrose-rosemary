@@ -1758,6 +1758,95 @@ pub unsafe extern "C" fn CFSetGetTypeID() -> CFTypeID {
     crate::base::type_id_of(collections::set_class())
 }
 
+/// `CFSetRef CFSetCreate(CFAllocatorRef, const void **values, CFIndex count,
+/// const CFSetCallBacks *)`. `CFSetCallBacks` is laid out as
+/// `CFDictionaryKeyCallBacks` is.
+pub unsafe extern "C" fn CFSetCreate(
+    _allocator: CFAllocatorRef,
+    values: *const CFTypeRef,
+    count: CFIndex,
+    callbacks: *const KeyCallBacks,
+) -> CFTypeRef {
+    if count < 0 || (values.is_null() && count > 0) {
+        return std::ptr::null();
+    }
+    // SAFETY: the caller says `values` covers `count` entries.
+    let slice = match count {
+        0 => &[][..],
+        _ => unsafe { std::slice::from_raw_parts(values, count as usize) },
+    };
+    // SAFETY: null, or a live callbacks structure.
+    collections::new_set(slice, unsafe { Policy::from_key(callbacks) })
+}
+
+/// `CFMutableSetRef CFSetCreateMutable(CFAllocatorRef, CFIndex capacity,
+/// const CFSetCallBacks *)`. The capacity is only a hint.
+pub unsafe extern "C" fn CFSetCreateMutable(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    callbacks: *const KeyCallBacks,
+) -> CFTypeRef {
+    // SAFETY: null, or a live callbacks structure.
+    collections::new_set(&[], unsafe { Policy::from_key(callbacks) })
+}
+
+/// A new set of `set`'s members, with its callbacks.
+unsafe fn copy_set(set: CFTypeRef) -> CFTypeRef {
+    let Some(set) = (unsafe { collections::set(set) }) else {
+        return std::ptr::null();
+    };
+    collections::new_set(set.values(), set.policy)
+}
+
+pub unsafe extern "C" fn CFSetCreateCopy(_allocator: CFAllocatorRef, set: CFTypeRef) -> CFTypeRef {
+    unsafe { copy_set(set) }
+}
+
+pub unsafe extern "C" fn CFSetCreateMutableCopy(
+    _allocator: CFAllocatorRef,
+    _capacity: CFIndex,
+    set: CFTypeRef,
+) -> CFTypeRef {
+    unsafe { copy_set(set) }
+}
+
+pub unsafe extern "C" fn CFSetAddValue(set: CFTypeRef, value: CFTypeRef) {
+    if let Some(set) = unsafe { collections::set(set) } {
+        set.insert(value);
+    }
+}
+
+pub unsafe extern "C" fn CFSetRemoveValue(set: CFTypeRef, value: CFTypeRef) {
+    let Some(set) = (unsafe { collections::set(set) }) else {
+        return;
+    };
+    if let Some(removed) = set.remove(value) {
+        set.policy.release(removed);
+    }
+}
+
+pub unsafe extern "C" fn CFSetRemoveAllValues(set: CFTypeRef) {
+    let Some(set) = (unsafe { collections::set(set) }) else {
+        return;
+    };
+    let policy = set.policy;
+    for removed in set.take_all() {
+        policy.release(removed);
+    }
+}
+
+pub unsafe extern "C" fn CFSetContainsValue(set: CFTypeRef, value: CFTypeRef) -> Boolean {
+    unsafe { collections::set(set) }.is_some_and(|set| set.contains(value)) as Boolean
+}
+
+/// `const void *CFSetGetValue(CFSetRef, const void *candidate)`: the member
+/// equal to `candidate`, or null.
+pub unsafe extern "C" fn CFSetGetValue(set: CFTypeRef, value: CFTypeRef) -> CFTypeRef {
+    unsafe { collections::set(set) }
+        .and_then(|set| set.member(value))
+        .unwrap_or(std::ptr::null())
+}
+
 pub unsafe extern "C" fn CFSetGetCount(set: CFTypeRef) -> CFIndex {
     unsafe { collections::set(set) }.map_or(0, |set| set.len() as CFIndex)
 }
@@ -2251,6 +2340,57 @@ const NAMED_ENCODINGS: &[(u32, &str, u32)] = &[
     (51949, "euc-kr", 0x0940),
     (54936, "gb18030", 0x0632),
 ];
+
+/// The bit an `NSStringEncoding` carries when it is a `CFStringEncoding` with
+/// no Foundation number of its own.
+const NS_ENCODING_MASK: u64 = 1 << 31;
+
+/// `NSStringEncoding` 1 through 15 and the two numbered past them, as
+/// `(NSStringEncoding, CFStringEncoding)`. Foundation's UTF-8 is 4, and the
+/// CoreFoundation side of it is matched as a whole since it shares its low
+/// bits with UTF-16.
+const NS_ENCODINGS: &[(u64, u32)] = &[
+    (1, string::encoding::ASCII),
+    (2, 0x0b01), // NEXTSTEP, kCFStringEncodingNextStepLatin
+    (3, 0x0920), // Japanese EUC
+    (4, string::encoding::UTF8),
+    (5, string::encoding::ISO_LATIN_1),
+    (6, 0x0021), // kCFStringEncodingMacSymbol
+    (7, 0x0bff), // kCFStringEncodingNonLossyASCII
+    (8, 0x0420), // Shift JIS, kCFStringEncodingDOSJapanese
+    (9, 0x0202), // ISO Latin 2
+    (10, string::encoding::UTF16),
+    (11, 0x0502), // Windows Cyrillic
+    (12, string::encoding::WINDOWS_LATIN1),
+    (13, 0x0503), // Windows Greek
+    (14, 0x0504), // Windows Latin 5
+    (15, 0x0501), // Windows Latin 2
+    (21, 0x0820), // ISO-2022-JP
+    (30, string::encoding::MAC_ROMAN),
+];
+
+/// `unsigned long CFStringConvertEncodingToNSStringEncoding(CFStringEncoding)`.
+///
+/// An encoding Foundation does not number is answered with the mask bit set,
+/// which is how `NSUTF16BigEndianStringEncoding` and its kin are spelled.
+pub unsafe extern "C" fn CFStringConvertEncodingToNSStringEncoding(encoding: u32) -> u64 {
+    NS_ENCODINGS
+        .iter()
+        .find(|(_, cf)| *cf == encoding)
+        .map_or(u64::from(encoding) | NS_ENCODING_MASK, |(ns, _)| *ns)
+}
+
+/// `CFStringEncoding CFStringConvertNSStringEncodingToEncoding(unsigned long)`.
+pub unsafe extern "C" fn CFStringConvertNSStringEncodingToEncoding(encoding: u64) -> u32 {
+    if let Some((_, cf)) = NS_ENCODINGS.iter().find(|(ns, _)| *ns == encoding) {
+        return *cf;
+    }
+    if encoding & NS_ENCODING_MASK != 0 {
+        (encoding & !NS_ENCODING_MASK) as u32
+    } else {
+        INVALID_ENCODING
+    }
+}
 
 /// `CFStringEncoding CFStringConvertWindowsCodepageToEncoding(UInt32)`.
 pub unsafe extern "C" fn CFStringConvertWindowsCodepageToEncoding(codepage: u32) -> u32 {
@@ -3272,6 +3412,41 @@ pub unsafe extern "C" fn CFRunLoopObserverCreate(
     ))
 }
 
+/// `CFRunLoopObserverRef CFRunLoopObserverCreateWithHandler(CFAllocatorRef,
+/// CFOptionFlags activities, Boolean repeats, CFIndex order,
+/// void (^)(CFRunLoopObserverRef, CFRunLoopActivity))`
+pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
+    _allocator: CFAllocatorRef,
+    activities: u32,
+    repeats: Boolean,
+    order: CFIndex,
+    block: CFTypeRef,
+) -> CFTypeRef {
+    let block = objc::block::copy(block as objc::object::Id) as usize;
+    leak(runloop::new_observer_owning(
+        activities,
+        repeats != 0,
+        order as i32,
+        (block != 0).then_some(observer_handler as runloop::ObserverCallback),
+        block,
+        runloop::OwnedBlock::new(block),
+    ))
+}
+
+/// Run the block a `...WithHandler` observer was made with, which is its `info`.
+unsafe extern "C" fn observer_handler(observer: CFTypeRef, activity: u32, block: *mut c_void) {
+    let block = block as objc::object::Id;
+    // SAFETY: a `void (^)(CFRunLoopObserverRef, CFRunLoopActivity)` the observer
+    // owns, whose `invoke` takes the block and then the block's arguments.
+    unsafe {
+        if let Some(invoke) = objc::block::invoke(block) {
+            let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef, usize) =
+                std::mem::transmute(invoke);
+            f(block, observer, activity as usize);
+        }
+    }
+}
+
 /// `CFRunLoopObserverContext`, of which only `info` is read.
 #[repr(C)]
 pub struct CFRunLoopObserverContext {
@@ -3443,6 +3618,50 @@ pub unsafe extern "C" fn CFRunLoopTimerCreate(
         callback,
         info,
     ))
+}
+
+/// `CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(CFAllocatorRef,
+/// CFAbsoluteTime fireDate, CFTimeInterval interval, CFOptionFlags, CFIndex order,
+/// void (^)(CFRunLoopTimerRef))`
+pub unsafe extern "C" fn CFRunLoopTimerCreateWithHandler(
+    _allocator: CFAllocatorRef,
+    fire_date: f64,
+    interval: f64,
+    _flags: u32,
+    _order: CFIndex,
+    block: CFTypeRef,
+) -> CFTypeRef {
+    let block = objc::block::copy(block as objc::object::Id) as usize;
+    let repeat = (interval > 0.0).then(|| Duration::from_secs_f64(interval.min(1e9)));
+    leak(runloop::new_timer_owning(
+        delay_until(fire_date),
+        repeat,
+        (block != 0).then_some(timer_handler as runloop::TimerCallback),
+        block,
+        runloop::OwnedBlock::new(block),
+    ))
+}
+
+/// Run the block a `...WithHandler` timer was made with, which is its `info`.
+unsafe extern "C" fn timer_handler(timer: CFTypeRef, block: *mut c_void) {
+    let block = block as objc::object::Id;
+    // SAFETY: a `void (^)(CFRunLoopTimerRef)` the timer owns.
+    unsafe {
+        if let Some(invoke) = objc::block::invoke(block) {
+            let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef) = std::mem::transmute(invoke);
+            f(block, timer);
+        }
+    }
+}
+
+pub unsafe extern "C" fn CFRunLoopTimerGetTolerance(timer: CFTypeRef) -> CFTimeInterval {
+    unsafe { borrow::<Timer>(timer) }.map_or(0.0, |t| t.tolerance())
+}
+
+pub unsafe extern "C" fn CFRunLoopTimerSetTolerance(timer: CFTypeRef, tolerance: CFTimeInterval) {
+    if let Some(t) = unsafe { borrow::<Timer>(timer) } {
+        t.set_tolerance(tolerance);
+    }
 }
 
 pub unsafe extern "C" fn CFRunLoopAddTimer(loop_: CFTypeRef, timer: CFTypeRef, mode: CFTypeRef) {
@@ -4221,7 +4440,10 @@ mod no_copy_tests {
             block
         };
         // A reused address was freed as some earlier block, not as this one.
-        FREED.lock().unwrap().retain(|&freed| freed != block as usize);
+        FREED
+            .lock()
+            .unwrap()
+            .retain(|&freed| freed != block as usize);
         block
     }
 
