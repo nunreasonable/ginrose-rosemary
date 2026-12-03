@@ -28,15 +28,25 @@ fn semctl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
     // which is identity-mapped and so is a pointer here; the commands that read
     // it are exactly the ones listed below. Whether the semaphore set exists is
     // the kernel's judgement, reported through the return value.
-    let rc = unsafe { libc::semctl(semid, semnum, cmd, arg as usize) };
+    let rc = unsafe { host_semctl(semid, semnum, cmd, arg as usize) };
     set_int_return(ctx, rc);
     Ok(())
 }
 
+#[cfg(not(target_os = "openbsd"))]
+use libc::semctl as host_semctl;
+
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" {
+    /// In OpenBSD's libc, though the `libc` crate does not declare it there.
+    #[link_name = "semctl"]
+    fn host_semctl(semid: i32, semnum: i32, cmd: i32, ...) -> i32;
+}
+
 /// The `semctl` command names the `libc` crate declares on Linux and not on
-/// FreeBSD. These are FreeBSD's own numbers, which are 4.4BSD's and so Darwin's
-/// as well - they are *not* Linux's.
-#[cfg(target_os = "freebsd")]
+/// the BSDs. These are 4.4BSD's numbers and so Darwin's as well - they are
+/// *not* Linux's.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 #[allow(dead_code)]
 mod sem {
     pub const GETNCNT: i32 = 3;
@@ -47,7 +57,7 @@ mod sem {
     pub const SETVAL: i32 = 8;
     pub const SETALL: i32 = 9;
 }
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
 use libc as sem;
 
 /// Whether `cmd` reads a fourth argument.
