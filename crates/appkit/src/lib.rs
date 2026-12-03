@@ -17,6 +17,7 @@ mod animation;
 pub mod appearance;
 pub mod application;
 mod aqua;
+mod array_controller;
 pub mod backing;
 mod bezier;
 mod bindings;
@@ -30,6 +31,7 @@ pub mod cgfont;
 pub mod cgpaint;
 pub mod cgpath;
 pub mod classes;
+mod collection;
 pub mod color;
 mod controls;
 mod coreanimation;
@@ -56,8 +58,11 @@ mod view_controller;
 mod visual_effect;
 mod visual_format;
 pub use chrome::fonts;
+#[cfg(test)]
+mod fixture;
 pub mod geometry;
 pub mod graphics;
+mod html;
 mod icc;
 pub mod icon;
 pub mod image;
@@ -73,6 +78,7 @@ pub mod monitor;
 pub mod nib;
 pub mod nsevent;
 pub mod opengl;
+mod outline;
 pub mod panel;
 mod paragraph;
 pub mod pasteboard;
@@ -89,12 +95,14 @@ mod sheet;
 mod slider;
 mod split;
 mod status;
+mod switch;
 mod tab;
 mod table;
 pub mod text;
 pub mod textinput;
 mod transaction;
 mod transform;
+mod tree_controller;
 pub mod uchr;
 pub mod view;
 mod view_animation;
@@ -113,6 +121,10 @@ pub fn bootstrap() {
         view_controller::install();
         bindings::install();
         table_views::install();
+        tree_controller::install();
+        array_controller::install();
+        switch::install();
+        collection::install();
         visual_effect::install();
         alert::install();
         panel::install();
@@ -150,12 +162,14 @@ pub fn bootstrap() {
         matrix::install();
         tab::install();
         table::install();
+        outline::install();
         view_animation::install();
         bezier::install();
         layer::install();
         coreanimation::install();
         transaction::install();
         text::install();
+        html::install();
         label::install();
         // Last of the controls (text fields and labels included): a cell
         // forwards what its control implements.
@@ -234,6 +248,9 @@ exports::exports! {
         "NSBestDepth" => screen::NSBestDepth,
         "CGGetOnlineDisplayList" | "CGGetActiveDisplayList" => screen::CGGetOnlineDisplayList,
         "CGDisplayIDToOpenGLDisplayMask" => screen::CGDisplayIDToOpenGLDisplayMask,
+        "CGDisplayUnitNumber" => screen::CGDisplayUnitNumber,
+        "CGOpenGLDisplayMaskToDisplayID" => screen::CGOpenGLDisplayMaskToDisplayID,
+        "CGDisplayGammaTableCapacity" => screen::CGDisplayGammaTableCapacity,
         "CGDisplayIOServicePort" => screen::CGDisplayIOServicePort,
         "CGDisplayHideCursor" => cursor::CGDisplayHideCursor,
         "CGDisplayShowCursor" => cursor::CGDisplayShowCursor,
@@ -242,6 +259,8 @@ exports::exports! {
         "CGSetLocalEventsSuppressionInterval" => screen::CGSetLocalEventsSuppressionInterval,
         "CGAssociateMouseAndMouseCursorPosition" => screen::CGAssociateMouseAndMouseCursorPosition,
         "CGEventSourceKeyState" => screen::CGEventSourceKeyState,
+        "CGEventSourceCreate" => cgevent::source::CGEventSourceCreate,
+        "CGEventSourceSetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceSetLocalEventsSuppressionInterval,
         "CGEventCreate" => cgevent::CGEventCreate,
         "CGEventGetLocation" => cgevent::CGEventGetLocation,
         "CGEventCreateMouseEvent" => cgevent::CGEventCreateMouseEvent,

@@ -9,6 +9,8 @@ use microlift::backend::CraneliftBackend;
 use microlift::core::callret::CallRetConfig;
 use microlift::core::hostframe::HostFrameConfig;
 use microlift::core::pin::{PinnedAbi, PinnedReg};
+use microlift::core::sidestack::SideStackConfig;
+use microlift::core::split::SplitConfig;
 use static_init::dynamic;
 
 /// The environment variables this module reads.
@@ -36,6 +38,12 @@ pub const CALLRET_FRAMES_ENV: &str = "ROSEMARY_CALLRET_FRAMES";
 pub const LINK_PUBLISH_ENV: &str = "ROSEMARY_LINK_PUBLISH";
 /// Turns [`host_call_frames`] **on**. Off by default while it is being measured.
 pub const HOST_FRAMES_ENV: &str = "ROSEMARY_HOST_FRAMES";
+/// Turns [`side_stack`] **on**. Off by default while it is being measured.
+pub const SIDE_STACK_ENV: &str = "ROSEMARY_SIDE_STACK";
+/// `0` turns [`direct_entries`] off.
+pub const DIRECT_ENTRIES_ENV: &str = "ROSEMARY_DIRECT_ENTRIES";
+/// How many instructions an entry's function may share with the region's others.
+pub const DIRECT_ENTRIES_SHARED_ENV: &str = "ROSEMARY_DIRECT_ENTRIES_SHARED";
 /// How deep guest calls may nest as host frames.
 pub const HOST_FRAME_DEPTH_ENV: &str = "ROSEMARY_HOST_FRAME_DEPTH";
 /// Replaces the pinned register set: a comma-separated list of x86-64 register
@@ -165,6 +173,12 @@ impl OptLevel {
         builder
             .set("preserve_frame_pointers", "true")
             .expect("cranelift accepts its own preserve_frame_pointers values");
+        // Regions keep the side stack's top in it.
+        if side_stack().is_some() {
+            builder
+                .set("enable_pinned_reg", "true")
+                .expect("cranelift accepts its own enable_pinned_reg values");
+        }
         if matches!(self, OptLevel::Speed | OptLevel::All) {
             builder
                 .set("enable_alias_analysis", "true")
@@ -450,7 +464,7 @@ pub fn link_cells() -> bool {
 pub fn call_return_stack() -> Option<CallRetConfig> {
     #[dynamic]
     static CONFIG: Option<CallRetConfig> = {
-        if !link_cells() || !opted_in(CALL_RETURN_ENV) {
+        if !link_cells() || !switch(CALL_RETURN_ENV, false) {
             return None;
         }
         Some(CallRetConfig::new(callret_frames()))
@@ -458,20 +472,21 @@ pub fn call_return_stack() -> Option<CallRetConfig> {
     *CONFIG
 }
 
-/// Whether `name` is set to something truthy.
+/// Whether the knob `name` is on: what it is set to, or `unset` if it is not set.
 ///
 /// The inverse of [`boolean_env`], which reads a `NO_`-prefixed variable and is
-/// therefore false when set. A knob that is off by default needs the other sense, and
+/// therefore false when set. A knob named for what it turns on needs the other sense, and
 /// spelling it as `!boolean_env(..)` reads as a double negative at every call site.
-fn opted_in(name: &str) -> bool {
+fn switch(name: &str, unset: bool) -> bool {
     match std::env::var(name) {
-        Err(_) => false,
+        Err(_) => unset,
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => true,
             "0" | "false" | "no" | "off" | "" => false,
             _ => {
-                eprintln!("rosemary: {name}={value:?} is not a boolean; leaving it off");
-                false
+                let state = if unset { "on" } else { "off" };
+                eprintln!("rosemary: {name}={value:?} is not a boolean; leaving it {state}");
+                unset
             }
         },
     }
@@ -510,12 +525,57 @@ pub fn host_call_frames() -> Option<HostFrameConfig> {
     #[dynamic]
     static CONFIG: Option<HostFrameConfig> = {
         // Cells first: the callee's address comes from one.
-        if !link_cells() || !opted_in(HOST_FRAMES_ENV) {
+        if !link_cells() || !switch(HOST_FRAMES_ENV, false) {
             return None;
         }
         Some(HostFrameConfig::new(host_frame_depth()))
     };
     *CONFIG
+}
+
+/// How many calls deep a thread's returns are predicted before the oldest are forgotten.
+/// A power of two. A pair is 16 bytes.
+const SIDE_STACK_PAIRS: u32 = 4096;
+
+/// Predict guest returns with the host's own predictor. Microlift implements it only for
+/// aarch64. Takes the place of [`call_return_stack`] and [`host_call_frames`].
+pub fn side_stack() -> Option<SideStackConfig> {
+    #[dynamic]
+    static CONFIG: Option<SideStackConfig> = (cfg!(target_arch = "aarch64")
+        && link_cells()
+        && switch(SIDE_STACK_ENV, false))
+    .then(|| SideStackConfig::new(SIDE_STACK_PAIRS).counting_returns(crate::stats::enabled()));
+    *CONFIG
+}
+
+/// Compile a region as one function per entry, so a link to an address runs only the
+/// code that address reaches. On unless [`DIRECT_ENTRIES_ENV`] turns it off.
+pub fn direct_entries() -> Option<SplitConfig> {
+    #[dynamic]
+    static CONFIG: Option<SplitConfig> = {
+        switch(DIRECT_ENTRIES_ENV, true).then(|| SplitConfig {
+            max_shared: direct_entries_shared(),
+        })
+    };
+    *CONFIG
+}
+
+/// The most instructions a function made for one entry may share with the others, unless
+/// [`DIRECT_ENTRIES_SHARED_ENV`] says otherwise.
+pub const DIRECT_ENTRIES_SHARED: u32 = 16;
+
+/// The limit this run uses. Zero is meaningful: entries that share nothing still split.
+fn direct_entries_shared() -> u32 {
+    let Ok(value) = std::env::var(DIRECT_ENTRIES_SHARED_ENV) else {
+        return DIRECT_ENTRIES_SHARED;
+    };
+    value.trim().parse().unwrap_or_else(|_| {
+        eprintln!(
+            "rosemary: {DIRECT_ENTRIES_SHARED_ENV}={value:?} is not an instruction count; \
+             using {DIRECT_ENTRIES_SHARED}"
+        );
+        DIRECT_ENTRIES_SHARED
+    })
 }
 
 /// How deep guest calls may nest as host frames.
@@ -742,7 +802,7 @@ fn boolean_env(name: &str, unset: bool, on_bad_value: &str) -> bool {
 pub fn knobs() -> String {
     format!(
         "opt={} verify={} tso={} dead_flags={} block_link={} inline_probes={} cells={} \
-         call_return={:?} publish={:?} host_frames={:?} pinned={:?} regalloc={}",
+         call_return={:?} publish={:?} host_frames={:?} side_stack={:?} direct_entries={:?} pinned={:?} regalloc={}",
         opt_level().as_str(),
         verify(),
         total_store_order(),
@@ -753,6 +813,8 @@ pub fn knobs() -> String {
         call_return_stack(),
         link_publish(),
         host_call_frames(),
+        side_stack(),
+        direct_entries(),
         pinned_link_abi(),
         opt_level().regalloc().unwrap_or("default"),
     )
