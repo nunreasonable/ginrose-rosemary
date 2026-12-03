@@ -287,7 +287,12 @@ trait ReadinessBackend: Sized {
 
 /// The portable reconstruction of a readiness set. It remains the complete
 /// implementation on hosts with neither epoll nor a Darwin kqueue.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 struct PollBackend {
     /// Private rather than the guest's descriptor: a duplicate keeps the queue
     /// alive after the guest closes the number it was created under.
@@ -296,7 +301,12 @@ struct PollBackend {
     levels: Mutex<HashMap<c_int, i16>>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 impl Drop for PollBackend {
     fn drop(&mut self) {
         forget_waker(self.wake);
@@ -304,7 +314,12 @@ impl Drop for PollBackend {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 impl ReadinessBackend for PollBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -757,7 +772,7 @@ fn epoll_revents(events: u32) -> i16 {
 /// The host's own kqueue. Guest signals are emulated, so `EVFILT_SIGNAL` and
 /// `EVFILT_USER` stay in `Queue`; the host queue only answers readiness, and
 /// is what the guest holds, so polling it reports watched descriptors.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 struct KqueueBackend {
     kqueue: c_int,
     /// A pipe rather than `EVFILT_USER`, so a signal handler can wake the
@@ -781,7 +796,7 @@ struct Widowed {
     pending: bool,
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 impl Drop for KqueueBackend {
     fn drop(&mut self) {
         // The host queue is the guest-visible descriptor and the guest's to
@@ -794,7 +809,7 @@ impl Drop for KqueueBackend {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 impl KqueueBackend {
     /// The `udata` each host registration carries, so a reported event says
     /// which kind of registration it came from.
@@ -845,7 +860,7 @@ impl KqueueBackend {
 
 /// A host `kevent` for `ident`'s `filter`, carrying `token` as its `udata`.
 /// The host's `struct kevent` has more fields on some hosts than others.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 fn host_kevent(ident: usize, filter: i16, flags: u16, token: usize) -> libc::kevent {
     // SAFETY: zero is a valid `kevent`; the fields that matter are set below.
     let mut event: libc::kevent = unsafe { std::mem::zeroed() };
@@ -856,7 +871,7 @@ fn host_kevent(ident: usize, filter: i16, flags: u16, token: usize) -> libc::kev
     event
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 fn cloexec_nonblocking(fd: c_int) -> Result<(), c_int> {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -870,7 +885,7 @@ fn cloexec_nonblocking(fd: c_int) -> Result<(), c_int> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 impl ReadinessBackend for KqueueBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let kqueue = unsafe { libc::kqueue() };
@@ -1147,9 +1162,14 @@ impl ReadinessBackend for KqueueBackend {
 
 #[cfg(target_os = "linux")]
 type SelectedBackend = EpollBackend;
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
 type SelectedBackend = KqueueBackend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 type SelectedBackend = PollBackend;
 
 fn queues() -> &'static Mutex<HashMap<c_int, Arc<Mutex<Queue<SelectedBackend>>>>> {
@@ -2283,7 +2303,7 @@ mod tests {
 
     /// A pipe whose reader is gone is writable with `EV_EOF`, and an
     /// `EV_CLEAR` watch on it is told once.
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     #[test]
     fn a_widowed_pipe_is_writable_with_eof() {
         let queue = kqueue();
@@ -2473,7 +2493,7 @@ mod tests {
 
     /// launchd blocks the signals it watches. Darwin reports one when it is
     /// generated, rather than once it is unblocked.
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     #[test]
     fn a_signal_event_reports_a_signal_blocked_in_every_thread() {
         use std::os::fd::{FromRawFd, OwnedFd};

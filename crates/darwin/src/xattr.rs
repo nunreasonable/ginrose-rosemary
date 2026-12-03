@@ -370,6 +370,43 @@ mod host {
     }
 }
 
+#[cfg(target_os = "openbsd")]
+mod host {
+    use std::ffi::{CStr, CString, c_void};
+
+    use super::File;
+
+    /// OpenBSD has no extended attributes, so every call is refused as an
+    /// unsupported file system would refuse it.
+    fn refuse() {
+        crate::errno::set(libc::EOPNOTSUPP);
+    }
+
+    pub fn name(guest: &CStr) -> Option<CString> {
+        CString::new(guest.to_bytes()).ok()
+    }
+
+    pub unsafe fn get(_: File, _: &CStr, _: *mut c_void, _: usize) -> isize {
+        refuse();
+        -1
+    }
+
+    pub unsafe fn set(_: File, _: &CStr, _: *const c_void, _: usize, _: bool, _: bool) -> i32 {
+        refuse();
+        -1
+    }
+
+    pub unsafe fn remove(_: File, _: &CStr) -> i32 {
+        refuse();
+        -1
+    }
+
+    pub unsafe fn list(_: File) -> Option<Vec<Vec<u8>>> {
+        refuse();
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod host {
     use super::*;

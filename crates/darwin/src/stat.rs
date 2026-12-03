@@ -1168,18 +1168,13 @@ pub struct Statfs {
 /// # Safety
 ///
 /// `out` is null or a writable Darwin `struct statfs`.
-/// A count this host reports signed, as Darwin's unsigned one.
+/// A count some hosts report signed, as Darwin's unsigned one.
 ///
-/// FreeBSD's `f_bavail` and `f_ffree` are signed, because the root reserve can
-/// push them below zero; Darwin has no way to say that, so it says none left.
-#[cfg(target_os = "freebsd")]
-fn unsigned(count: i64) -> u64 {
-    count.max(0) as u64
-}
-
-#[cfg(not(target_os = "freebsd"))]
-fn unsigned(count: u64) -> u64 {
-    count
+/// The BSDs' `f_bavail` (and FreeBSD's `f_ffree`) are signed, because the root
+/// reserve can push them below zero; Darwin has no way to say that, so it says
+/// none left.
+fn unsigned(count: impl TryInto<u64>) -> u64 {
+    count.try_into().unwrap_or(0)
 }
 
 /// A host `f_fsid` as Darwin's two words.

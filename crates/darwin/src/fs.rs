@@ -541,6 +541,7 @@ pub unsafe extern "C" fn truncate(path: *const c_char, length: libc::off_t) -> c
 
 /// Darwin's `lseek` whence values. The first three are POSIX's everywhere, but
 /// Linux and FreeBSD number `SEEK_DATA` and `SEEK_HOLE` the other way round.
+#[cfg_attr(target_os = "openbsd", allow(dead_code))]
 mod whence {
     pub const SEEK_SET: i32 = 0;
     pub const SEEK_CUR: i32 = 1;
@@ -555,7 +556,10 @@ pub extern "C" fn lseek(fd: c_int, offset: libc::off_t, whence: c_int) -> libc::
         whence::SEEK_SET => libc::SEEK_SET,
         whence::SEEK_CUR => libc::SEEK_CUR,
         whence::SEEK_END => libc::SEEK_END,
+        // OpenBSD cannot find holes, so it refuses these as unknown.
+        #[cfg(not(target_os = "openbsd"))]
         whence::SEEK_HOLE => libc::SEEK_HOLE,
+        #[cfg(not(target_os = "openbsd"))]
         whence::SEEK_DATA => libc::SEEK_DATA,
         _ => {
             crate::errno::set(libc::EINVAL);

@@ -5,12 +5,18 @@ use std::sync::{Mutex, MutexGuard};
 use crate::signal::signal_to_host;
 
 // All supported hosts export these; `libc` omits declarations on some of them.
+// OpenBSD has them only under the names POSIX gave them later.
 unsafe extern "C" {
+    #[cfg_attr(target_os = "openbsd", link_name = "posix_spawn_file_actions_addchdir")]
     fn posix_spawn_file_actions_addchdir_np(
         actions: *mut libc::posix_spawn_file_actions_t,
         path: *const c_char,
     ) -> c_int;
 
+    #[cfg_attr(
+        target_os = "openbsd",
+        link_name = "posix_spawn_file_actions_addfchdir"
+    )]
     fn posix_spawn_file_actions_addfchdir_np(
         actions: *mut libc::posix_spawn_file_actions_t,
         fd: c_int,

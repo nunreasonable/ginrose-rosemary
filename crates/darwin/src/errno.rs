@@ -95,19 +95,21 @@ const NUMBERS: &[(i32, i32)] = &[
     (90, libc::EIDRM),
     (91, libc::ENOMSG),
     (92, libc::EILSEQ),
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     (93, libc::ENOATTR),
     (94, libc::EBADMSG),
+    #[cfg(not(target_os = "openbsd"))]
     (95, libc::EMULTIHOP),
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     (96, libc::ENODATA),
+    #[cfg(not(target_os = "openbsd"))]
     (97, libc::ENOLINK),
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     (98, libc::ENOSR),
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     (99, libc::ENOSTR),
     (100, libc::EPROTO),
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     (101, libc::ETIME),
     // The second host 95, listed after `ENOTSUP` so it never wins `from_host`.
     (102, libc::EOPNOTSUPP),

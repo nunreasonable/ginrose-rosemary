@@ -488,7 +488,7 @@ mod tests {
         }
         Some((
             libc::IPPROTO_IP,
-            host::IP_RECVTOS,
+            host::IP_RECVTOS?,
             host::IP_PKTINFO?,
             DARWIN_IP_TOS,
             DARWIN_IP_RECVTOS,

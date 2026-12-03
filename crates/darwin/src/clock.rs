@@ -119,9 +119,26 @@ unsafe extern "C" fn lutimes(path: *const c_char, times: *const Timeval) -> i32 
     let host = unsafe { timevals(times) };
     let times = host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr());
     crate::stat::with_fallback(path, |path| {
-        let rc = unsafe { libc::lutimes(path, times) };
+        let rc = unsafe { host_lutimes(path, times) };
         (rc, rc == 0)
     })
+}
+
+#[cfg(not(target_os = "openbsd"))]
+use libc::lutimes as host_lutimes;
+
+/// OpenBSD has no `lutimes`; `utimensat` that does not follow the link is it.
+#[cfg(target_os = "openbsd")]
+unsafe fn host_lutimes(path: *const c_char, times: *const libc::timeval) -> i32 {
+    let spec = |t: &libc::timeval| libc::timespec {
+        tv_sec: t.tv_sec,
+        tv_nsec: t.tv_usec * 1000,
+    };
+    // SAFETY: null or the two `timeval`s the caller built.
+    let host = (!times.is_null()).then(|| unsafe { [spec(&*times), spec(&*times.add(1))] });
+    let times = host.as_ref().map_or(core::ptr::null(), |t| t.as_ptr());
+    // SAFETY: the caller's path and a null or two-element array.
+    unsafe { libc::utimensat(libc::AT_FDCWD, path, times, libc::AT_SYMLINK_NOFOLLOW) }
 }
 
 /// Darwin's `UTIME_NOW` and `UTIME_OMIT` from `<sys/stat.h>`; Linux spells

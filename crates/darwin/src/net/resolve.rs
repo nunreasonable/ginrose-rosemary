@@ -29,9 +29,14 @@ const HINT_FLAGS: &[(i32, i32)] = &[
     (0x0001, libc::AI_PASSIVE),
     (0x0002, libc::AI_CANONNAME),
     (0x0004, libc::AI_NUMERICHOST),
+    // FIXME (ACCURACY): OpenBSD never maps IPv4 addresses into IPv6 ones, so
+    // these are dropped there.
+    #[cfg(not(target_os = "openbsd"))]
     (0x0100, libc::AI_ALL),
+    #[cfg(not(target_os = "openbsd"))]
     (0x0200, libc::AI_V4MAPPED),
     (0x0400, libc::AI_ADDRCONFIG),
+    #[cfg(not(target_os = "openbsd"))]
     (0x0800, libc::AI_V4MAPPED),
     (0x1000, libc::AI_NUMERICSERV),
 ];

@@ -425,8 +425,12 @@ pub mod entry {
                 return -1;
             }
         };
-        // `posix_fallocate` returns an errno value directly.
+        // `posix_fallocate` returns an errno value directly. OpenBSD has none,
+        // which is the refusal a file system without it would give.
+        #[cfg(not(target_os = "openbsd"))]
         let error = unsafe { libc::posix_fallocate(fd, offset, request.length) };
+        #[cfg(target_os = "openbsd")]
+        let error = libc::EOPNOTSUPP;
         if error == libc::EOPNOTSUPP {
             // SAFETY: as above.
             return unsafe { extend_instead(fd, offset, request.length, store) };

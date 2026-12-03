@@ -94,7 +94,7 @@ pub enum Woken {
 
 /// Sleep on the host clock `clock` until it reads `deadline`.
 pub fn sleep_until(clock: libc::clockid_t, deadline: &libc::timespec) -> Result<(), Woken> {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "openbsd")))]
     {
         // SAFETY: `deadline` is a live `timespec`; the remainder is unused for
         // an absolute sleep.
@@ -107,8 +107,9 @@ pub fn sleep_until(clock: libc::clockid_t, deadline: &libc::timespec) -> Result<
             _ => Err(Woken::Failed),
         }
     }
-    // macOS has no `clock_nanosleep`; sleep the relative gap and recheck.
-    #[cfg(target_os = "macos")]
+    // macOS and OpenBSD have no `clock_nanosleep`; sleep the relative gap and
+    // recheck.
+    #[cfg(any(target_os = "macos", target_os = "openbsd"))]
     loop {
         let mut now = libc::timespec {
             tv_sec: 0,

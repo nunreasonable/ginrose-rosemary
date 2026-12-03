@@ -608,7 +608,23 @@ fn moved_main_stack(thread: u64) -> Option<core::ops::Range<u64>> {
 /// # Safety
 ///
 /// As [`get_stackaddr_np`].
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "openbsd")]
+unsafe fn stack_of(thread: u64) -> Option<(u64, usize)> {
+    unsafe extern "C" {
+        fn pthread_stackseg_np(thread: libc::pthread_t, stack: *mut libc::stack_t) -> libc::c_int;
+    }
+    // SAFETY: all-zero is a valid `stack_t` to be written over.
+    let mut stack: libc::stack_t = unsafe { core::mem::zeroed() };
+    // SAFETY: a handle this process issued and a live local.
+    if unsafe { pthread_stackseg_np(thread_of(thread), &mut stack) } != 0 {
+        return None;
+    }
+    // OpenBSD names the top of the stack, not its lowest address.
+    let low = stack.ss_sp as usize - stack.ss_size;
+    Some((low as u64, stack.ss_size))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "openbsd")))]
 unsafe fn stack_of(thread: u64) -> Option<(u64, usize)> {
     // SAFETY: zeroed is not a valid `pthread_attr_t` to *read*, but it is what
     // `pthread_getattr_np` is given to fill in, and it is only read on success.
@@ -669,9 +685,7 @@ pub unsafe extern "C" fn setname_np(name: u64) -> i32 {
         let n = bytes.len().min(buf.len() - 1);
         buf[..n].copy_from_slice(&bytes[..n]);
         // SAFETY: `buf` is NUL-terminated by construction and outlives the call.
-        err::from_host(unsafe {
-            libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr() as *const libc::c_char)
-        })
+        err::from_host(unsafe { host_setname(buf.as_ptr() as *const libc::c_char) })
     }
 }
 
@@ -681,12 +695,43 @@ pub unsafe extern "C" fn getname_np(thread: u64, name: u64, len: u64) -> i32 {
         return err::EINVAL;
     }
     err::from_host(unsafe {
-        libc::pthread_getname_np(
+        host_getname(
             thread_of(thread),
             name as usize as *mut libc::c_char,
             len as usize,
         )
     })
+}
+
+/// Name the calling thread.
+#[cfg(not(any(target_os = "macos", target_os = "openbsd")))]
+unsafe fn host_setname(name: *const libc::c_char) -> i32 {
+    // SAFETY: the caller's NUL-terminated name.
+    unsafe { libc::pthread_setname_np(libc::pthread_self(), name) }
+}
+
+#[cfg(not(target_os = "openbsd"))]
+use libc::pthread_getname_np as host_getname;
+
+// OpenBSD's own spellings, which cannot fail.
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" {
+    fn pthread_set_name_np(thread: libc::pthread_t, name: *const libc::c_char);
+    fn pthread_get_name_np(thread: libc::pthread_t, name: *mut libc::c_char, len: usize);
+}
+
+#[cfg(target_os = "openbsd")]
+unsafe fn host_setname(name: *const libc::c_char) -> i32 {
+    // SAFETY: the caller's NUL-terminated name.
+    unsafe { pthread_set_name_np(libc::pthread_self(), name) };
+    0
+}
+
+#[cfg(target_os = "openbsd")]
+unsafe fn host_getname(thread: libc::pthread_t, name: *mut libc::c_char, len: usize) -> i32 {
+    // SAFETY: the caller's thread and `len` writable bytes.
+    unsafe { pthread_get_name_np(thread, name, len) };
+    0
 }
 
 /// `void pthread_jit_write_protect_np(int enabled)`

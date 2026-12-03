@@ -137,17 +137,18 @@ const IP_OPTIONS: &[(i32, i32)] = &[
     (ip::MULTICAST_LOOP, libc::IP_MULTICAST_LOOP),
     (ip::ADD_MEMBERSHIP, libc::IP_ADD_MEMBERSHIP),
     (ip::DROP_MEMBERSHIP, libc::IP_DROP_MEMBERSHIP),
-    (ip::RECVTTL, libc::IP_RECVTTL),
-    (ip::RECVTOS, host::IP_RECVTOS),
+    (ip::RECVTTL, host::IP_RECVTTL),
 ];
 
 /// Entries only some hosts can answer; a `None` is refused, not approximated.
 ///
-/// Linux has no `IP_RECVIF`, and answers both of these through its
+/// Linux has no `IP_RECVIF`, and answers the first two through its
 /// `IP_PKTINFO`; see [`interface`], which takes them before this table.
+/// OpenBSD has no `IP_RECVTOS`.
 const IP_OPTIONAL: &[(i32, Option<i32>)] = &[
     (ip::PKTINFO, host::IP_PKTINFO),
     (ip::RECVIF, host::IP_RECVIF),
+    (ip::RECVTOS, host::IP_RECVTOS),
 ];
 
 /// As [`IP_OPTIONAL`].
@@ -190,13 +191,15 @@ const TCP_OPTIONS: &[(i32, i32)] = &[
     // Darwin's own meaning on the BSDs, so the mapping is exact there; see
     // `host::TCP_NOPUSH`.
     (tcp::NOPUSH, host::TCP_NOPUSH),
-    (tcp::KEEPALIVE, host::TCP_KEEPIDLE),
-    (tcp::KEEPINTVL, libc::TCP_KEEPINTVL),
-    (tcp::KEEPCNT, libc::TCP_KEEPCNT),
 ];
 
-/// As [`IP_OPTIONAL`].
-const TCP_OPTIONAL: &[(i32, Option<i32>)] = &[(tcp::NOTSENT_LOWAT, host::TCP_NOTSENT_LOWAT)];
+/// As [`IP_OPTIONAL`]. OpenBSD sets keepalive timing only system-wide.
+const TCP_OPTIONAL: &[(i32, Option<i32>)] = &[
+    (tcp::NOTSENT_LOWAT, host::TCP_NOTSENT_LOWAT),
+    (tcp::KEEPALIVE, host::TCP_KEEPIDLE),
+    (tcp::KEEPINTVL, host::TCP_KEEPINTVL),
+    (tcp::KEEPCNT, host::TCP_KEEPCNT),
+];
 
 /// Darwin's `SO_NOSIGPIPE`, which this host has no option for.
 ///

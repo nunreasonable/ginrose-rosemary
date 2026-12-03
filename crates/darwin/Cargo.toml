@@ -41,5 +41,9 @@ fancy-regex = { version = "0.19.2", features = ["leftmost_longest"] }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 
+# The bundled libffi builds only with GNU make; OpenBSD ships its own.
+[target.'cfg(target_os = "openbsd")'.dependencies]
+libffi = { workspace = true, features = ["system"] }
+
 [lints]
 workspace = true
