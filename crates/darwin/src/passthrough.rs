@@ -66,7 +66,8 @@ pub const CLAIMED: &[&str] = &[
     // Ends the process without running a handler, the same on every host.
     "_Exit",
     // Reports and aborts; it reads no guard value, so this runtime's own
-    // `___stack_chk_guard` is not at odds with it.
+    // `___stack_chk_guard` is not at odds with it. OpenBSD's libc has none.
+    #[cfg(not(target_os = "openbsd"))]
     "__stack_chk_fail",
     "alarm",
     "fsync",

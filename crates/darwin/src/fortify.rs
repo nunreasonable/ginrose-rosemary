@@ -159,6 +159,11 @@ crate::variadic! {
     ) -> c_int => rosemary_vsnprintf_chk;
 }
 
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" fn stack_chk_fail() -> ! {
+    unsafe { libc::abort() }
+}
+
 crate::va_list! {
     darwin_vsprintf_chk = rosemary_vsprintf_chk, 4;
     darwin_vsnprintf_chk = rosemary_vsnprintf_chk, 5;
@@ -178,6 +183,8 @@ exports::exports! {
         "__strlcat_chk" => strlcat_chk,
         "__strlcpy_chk" => strlcpy_chk,
         "__strncpy_chk" => strncpy_chk,
+        #[cfg(target_os = "openbsd")]
+        "__stack_chk_fail" => stack_chk_fail,
     }
 }
 
