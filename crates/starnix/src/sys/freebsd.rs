@@ -9,6 +9,8 @@ pub mod memory {
 
     /// Removed in FreeBSD 11, which always overcommits anonymous memory.
     pub const NORESERVE: libc::c_int = 0;
+    /// The limit inaccessible reservations count against.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
     pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;

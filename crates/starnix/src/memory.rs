@@ -118,8 +118,7 @@ pub fn anonymous(len: usize, prot: c_int) -> io::Result<NonNull<u8>> {
 /// The kernel finds the holes itself: a request too large for any hole above
 /// `limit` lands below it and is given back, and the size halves down to a
 /// page. Nothing is allocated, so this can run before the allocator first
-/// does. Skipped under a finite `RLIMIT_AS`, which the reservations count
-/// against.
+/// does. Skipped under a finite limit that the reservations count against.
 ///
 /// FIXME (ACCURACY): a mapping above `limit` that exists already and is unmapped
 /// later leaves a hole the kernel can place a new mapping in.
@@ -129,7 +128,7 @@ pub fn confine_below(limit: usize) {
         rlim_max: 0,
     };
     // SAFETY: `rlimit` is a valid out-pointer.
-    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut rlimit) } != 0
+    if unsafe { libc::getrlimit(sys::memory::RESERVATION_LIMIT, &mut rlimit) } != 0
         || rlimit.rlim_cur != libc::RLIM_INFINITY
     {
         return;

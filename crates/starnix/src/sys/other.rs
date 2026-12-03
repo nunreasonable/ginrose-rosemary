@@ -12,6 +12,8 @@ pub mod memory {
 
     /// Unknown here, and only a hint, so not asked for.
     pub const NORESERVE: libc::c_int = 0;
+    /// The limit inaccessible reservations count against.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
     pub fn exclude_from_fork(_address: usize, _len: usize) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
