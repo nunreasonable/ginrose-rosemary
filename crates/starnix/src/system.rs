@@ -40,8 +40,28 @@ pub fn page_size() -> u64 {
     (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
 }
 
+/// How long a reading of the host's memory counters is answered again.
+///
+/// A program can poll them every frame - Roblox asks `host_statistics64`
+/// from its render jobs - and each fresh reading is an open, read, parse and
+/// close of `/proc/meminfo`. Counters a tenth of a second old are as good an
+/// answer to "how much memory is free" as ones from now.
+const MEMORY_READING_LIFETIME: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub fn memory() -> Memory {
-    sys::memory()
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Memory)>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((taken, memory)) = *last
+        && taken.elapsed() < MEMORY_READING_LIFETIME
+    {
+        return memory;
+    }
+    let memory = sys::memory();
+    *last = Some((std::time::Instant::now(), memory));
+    memory
 }
 
 pub fn cpu_ticks() -> CpuTicks {

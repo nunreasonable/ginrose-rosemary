@@ -40,6 +40,7 @@ fn fill_dyld_sections(exec: &dyn Execution) {
 
 /// Run initializers and then the entry point, returning `main`'s status.
 pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
+    tighten_timer_slack();
     // Before anything the program can fault in, which is everything below. The
     // image map goes with it.
     crate::fault::install();
@@ -97,5 +98,22 @@ fn say_image_map(exec: &dyn Execution) {
                 image.slide,
             );
         }
+    }
+}
+
+/// Let this thread's timed waits end when they are due, and every thread it
+/// starts after this inherit that.
+///
+/// Linux lets a timed sleep run up to fifty microseconds late by default, to
+/// batch wakeups. A program pacing frames by run loop timers and timed waits -
+/// a display link firing thousands of times a second - pays that slack on
+/// every frame, and at a few hundred microseconds a frame that is a large part
+/// of it.
+fn tighten_timer_slack() {
+    #[cfg(target_os = "linux")]
+    {
+        const ONE_NANOSECOND: libc::c_ulong = 1;
+        // SAFETY: `PR_SET_TIMERSLACK` takes a value and touches no memory.
+        unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, ONE_NANOSECOND) };
     }
 }

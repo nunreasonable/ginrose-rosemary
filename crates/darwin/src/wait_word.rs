@@ -59,6 +59,49 @@ pub(crate) unsafe fn wait_u32(
     unsafe { park_u32(word, expected, timeout_ns, scope) }
 }
 
+/// How many threads of this process are parked on a private word, by a hash
+/// of its address.
+///
+/// `__ulock_wake` is mostly called with nobody waiting - a job system wakes
+/// on every hand-off in case a worker went to sleep - and a futex wake that
+/// finds no one is still a system call. A zero here lets it answer "nobody"
+/// without one. Words that share a slot only cost each other that shortcut.
+#[cfg(target_os = "linux")]
+static PARKED: [AtomicU32; PARKED_SLOTS] = [const { AtomicU32::new(0) }; PARKED_SLOTS];
+
+#[cfg(target_os = "linux")]
+const PARKED_SLOTS: usize = 1024;
+
+#[cfg(target_os = "linux")]
+fn parked_slot(word: &AtomicU32) -> &'static AtomicU32 {
+    let address = std::ptr::from_ref(word) as usize;
+    let hash = (address >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize);
+    &PARKED[(hash >> (usize::BITS - PARKED_SLOTS.trailing_zeros())) % PARKED_SLOTS]
+}
+
+/// Whether a thread could be parked on `word`; false only when none is.
+///
+/// Called by a waker after it changed the word. The fence orders that change
+/// before the count is read, and a parking thread counts itself (a full
+/// barrier) before the kernel compares the word: so either the waker sees the
+/// count, or the parking thread sees the new value and does not sleep.
+/// Shared words can have waiters in other processes, which this process
+/// cannot count.
+#[cfg(target_os = "linux")]
+pub(crate) fn may_have_waiters(word: &AtomicU32, scope: Scope) -> bool {
+    use std::sync::atomic::{Ordering, fence};
+    if scope == Scope::Shared {
+        return true;
+    }
+    fence(Ordering::SeqCst);
+    parked_slot(word).load(Ordering::Relaxed) != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn may_have_waiters(_word: &AtomicU32, _scope: Scope) -> bool {
+    true
+}
+
 /// # Safety
 ///
 /// As [`wait_u32`].
@@ -79,9 +122,18 @@ unsafe fn park_u32(
         Scope::Private => Flags::PRIVATE,
         Scope::Shared => Flags::empty(),
     };
-    let _host = crate::syscall::ScopedHostSyscallContext::new();
-    futex::wait(word, flags, expected, timeout.as_ref())
-        .map_err(|error| classify(error.raw_os_error()))
+    let parked = (scope == Scope::Private).then(|| parked_slot(word));
+    if let Some(parked) = parked {
+        parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let result = {
+        let _host = crate::syscall::ScopedHostSyscallContext::new();
+        futex::wait(word, flags, expected, timeout.as_ref())
+    };
+    if let Some(parked) = parked {
+        parked.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+    result.map_err(|error| classify(error.raw_os_error()))
 }
 
 /// Wake up to `count` threads sleeping on `word`.

@@ -160,6 +160,11 @@ unsafe fn wait_ns(operation: u32, addr: *mut c_void, value: u64, timeout_ns: u64
             return 0;
         }
     }
+    // SAFETY: the caller states `addr` is a readable word, and eight bytes for a
+    // 64-bit operation.
+    if unsafe { changes_soon(addr, value, is_64_bit(opcode)) } {
+        return 0;
+    }
     // SAFETY: the caller states `addr` is a readable word; a 64-bit operation was
     // just confirmed to have eight readable bytes, and the low four are the futex's
     // on a little-endian host.
@@ -182,6 +187,50 @@ unsafe fn wait_ns(operation: u32, addr: *mut c_void, value: u64, timeout_ns: u64
         Err(wait_word::WaitError::Changed) => 0,
         Err(error) => fail(operation, error.raw_os_error()),
     }
+}
+
+/// How many times a wait re-reads its word before it parks.
+///
+/// A job system hands work between threads through these words, and the
+/// other side usually changes the word within a few microseconds. Parking
+/// and being woken costs two system calls and a trip through the scheduler
+/// for each of those hand-offs; a short spin first lets most of them finish
+/// on the CPU, and the waker then finds nobody parked and skips its wake call.
+/// About two microseconds on a current x86 core.
+const SPINS_BEFORE_PARKING: u32 = 128;
+
+/// Whether the word at `addr` stops being `value` within the spin.
+///
+/// # Safety
+///
+/// `addr` is a readable, aligned word: eight bytes when `wide`, four otherwise.
+unsafe fn changes_soon(addr: *mut c_void, value: u64, wide: bool) -> bool {
+    let read = || {
+        // SAFETY: the caller's guarantee.
+        unsafe {
+            match wide {
+                true => (addr as *const u64).read_volatile(),
+                false => u64::from((addr as *const u32).read_volatile()),
+            }
+        }
+    };
+    let expected = match wide {
+        true => value,
+        false => u64::from(value as u32),
+    };
+    static SPINS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
+        std::env::var("ROSEMARY_ULOCK_SPINS")
+            .ok()
+            .and_then(|spins| spins.parse().ok())
+            .unwrap_or(SPINS_BEFORE_PARKING)
+    });
+    for _ in 0..*SPINS {
+        if read() != expected {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
 }
 
 /// `int __ulock_wake(uint32_t operation, void *addr, uint64_t wake_value)`.
@@ -218,6 +267,9 @@ pub unsafe extern "C" fn wake(operation: u32, addr: *mut c_void, _wake_value: u6
     let count = if all { WakeCount::All } else { WakeCount::One };
     // SAFETY: validated above and guaranteed readable by the caller.
     let word = unsafe { AtomicU32::from_ptr(addr.cast()) };
+    if !wait_word::may_have_waiters(word, scope) {
+        return fail(operation, libc::ENOENT);
+    }
     match unsafe { wait_word::wake_u32(word, count, scope) } {
         Ok(0) => fail(operation, libc::ENOENT),
         Ok(_) => 0,
