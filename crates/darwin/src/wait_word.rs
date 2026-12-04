@@ -59,34 +59,30 @@ pub(crate) unsafe fn wait_u32(
     unsafe { park_u32(word, expected, timeout_ns, scope) }
 }
 
-/// How many threads of this process are parked on a private word, by a hash
-/// of its address.
-///
-/// `__ulock_wake` is mostly called with nobody waiting - a job system wakes
-/// on every hand-off in case a worker went to sleep - and a futex wake that
-/// finds no one is still a system call. A zero here lets it answer "nobody"
-/// without one. Words that share a slot only cost each other that shortcut.
+/// Threads of this process parked on a private word, by a hash of its address,
+/// so a wake with nobody waiting needs no system call. Words sharing a slot
+/// only lose that shortcut.
 #[cfg(target_os = "linux")]
 static PARKED: [AtomicU32; PARKED_SLOTS] = [const { AtomicU32::new(0) }; PARKED_SLOTS];
 
 #[cfg(target_os = "linux")]
 const PARKED_SLOTS: usize = 1024;
 
+/// Fibonacci hashing's multiplier, 2^64 divided by the golden ratio.
+#[cfg(target_os = "linux")]
+const FIBONACCI_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
 #[cfg(target_os = "linux")]
 fn parked_slot(word: &AtomicU32) -> &'static AtomicU32 {
-    let address = std::ptr::from_ref(word) as usize;
-    let hash = (address >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize);
-    &PARKED[(hash >> (usize::BITS - PARKED_SLOTS.trailing_zeros())) % PARKED_SLOTS]
+    let address = std::ptr::from_ref(word) as u64 >> 2;
+    let hash = address.wrapping_mul(FIBONACCI_MULTIPLIER);
+    &PARKED[(hash >> (u64::BITS - PARKED_SLOTS.trailing_zeros())) as usize]
 }
 
-/// Whether a thread could be parked on `word`; false only when none is.
-///
-/// Called by a waker after it changed the word. The fence orders that change
-/// before the count is read, and a parking thread counts itself (a full
-/// barrier) before the kernel compares the word: so either the waker sees the
-/// count, or the parking thread sees the new value and does not sleep.
-/// Shared words can have waiters in other processes, which this process
-/// cannot count.
+/// Whether a thread could be parked on `word`, asked by a waker after it
+/// changed the word. The fence here and the parker's counting before the kernel
+/// compares the word mean one of them always sees the other. Shared words can
+/// have waiters in other processes, which are not counted.
 #[cfg(target_os = "linux")]
 pub(crate) fn may_have_waiters(word: &AtomicU32, scope: Scope) -> bool {
     use std::sync::atomic::{Ordering, fence};

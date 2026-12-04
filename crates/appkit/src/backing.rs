@@ -4401,8 +4401,8 @@ static DUMPED: Mutex<Vec<(usize, std::time::Instant, bool)>> = Mutex::new(Vec::n
 /// written: without this, a window that stops changing within a second of
 /// its last dump leaves a stale picture of itself behind.
 fn dump_overdue(window: sdl3::Window) -> bool {
-    static STORE_OUT: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("ROSEMARY_STORE_OUT").is_some());
+    #[static_init::dynamic]
+    static STORE_OUT: bool = std::env::var_os("ROSEMARY_STORE_OUT").is_some();
     *STORE_OUT
         && DUMPED
             .lock()

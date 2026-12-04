@@ -101,14 +101,9 @@ fn say_image_map(exec: &dyn Execution) {
     }
 }
 
-/// Let this thread's timed waits end when they are due, and every thread it
-/// starts after this inherit that.
-///
-/// Linux lets a timed sleep run up to fifty microseconds late by default, to
-/// batch wakeups. A program pacing frames by run loop timers and timed waits -
-/// a display link firing thousands of times a second - pays that slack on
-/// every frame, and at a few hundred microseconds a frame that is a large part
-/// of it.
+/// End timed waits when they are due, for this thread and those it starts:
+/// Linux lets them run up to 50 us late by default, a large part of a frame
+/// paced by run loop timers at thousands of frames a second.
 fn tighten_timer_slack() {
     #[cfg(target_os = "linux")]
     {

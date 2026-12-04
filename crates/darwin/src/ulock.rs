@@ -189,15 +189,16 @@ unsafe fn wait_ns(operation: u32, addr: *mut c_void, value: u64, timeout_ns: u64
     }
 }
 
-/// How many times a wait re-reads its word before it parks.
-///
-/// A job system hands work between threads through these words, and the
-/// other side usually changes the word within a few microseconds. Parking
-/// and being woken costs two system calls and a trip through the scheduler
-/// for each of those hand-offs; a short spin first lets most of them finish
-/// on the CPU, and the waker then finds nobody parked and skips its wake call.
-/// About two microseconds on a current x86 core.
+/// Re-reads of the word before a wait parks: job systems hand work over through
+/// these words within microseconds, and a hand-off seen while spinning costs
+/// neither side a system call.
 const SPINS_BEFORE_PARKING: u32 = 128;
+
+#[static_init::dynamic]
+static SPINS: u32 = std::env::var("ROSEMARY_ULOCK_SPINS")
+    .ok()
+    .and_then(|spins| spins.parse().ok())
+    .unwrap_or(SPINS_BEFORE_PARKING);
 
 /// Whether the word at `addr` stops being `value` within the spin.
 ///
@@ -218,12 +219,6 @@ unsafe fn changes_soon(addr: *mut c_void, value: u64, wide: bool) -> bool {
         true => value,
         false => u64::from(value as u32),
     };
-    static SPINS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-        std::env::var("ROSEMARY_ULOCK_SPINS")
-            .ok()
-            .and_then(|spins| spins.parse().ok())
-            .unwrap_or(SPINS_BEFORE_PARKING)
-    });
     for _ in 0..*SPINS {
         if read() != expected {
             return true;

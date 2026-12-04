@@ -47,18 +47,12 @@ pub fn pump(app: Id) -> bool {
     delivered
 }
 
-/// The shortest time between two reads of the window system's events and
-/// two redraws of the views this crate draws.
-///
-/// A game that is not held to the display can come round its loop several
-/// thousand times a second, and each time polling input, every gamepad and
-/// every window, and walking every view tree, is a share of a frame spent
-/// on work whose result changes far less often than that. Below a thousand
-/// turns a second this never skips anything.
+/// The shortest time between two event reads and view redraws: a game not held
+/// to the display turns its loop thousands of times a second, and these change
+/// far less often than that.
 const WINDOW_SYSTEM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Whether this turn reads events and redraws views; see
-/// [`WINDOW_SYSTEM_INTERVAL`].
+/// Whether this turn reads events and redraws views.
 fn window_system_due() -> bool {
     thread_local! {
         static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
