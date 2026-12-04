@@ -24,8 +24,10 @@ played in Roblox and used in Roblox Studio.
 - [#223](https://github.com/microlift/rosemary/pull/223), [#224](https://github.com/microlift/rosemary/pull/224), [#227](https://github.com/microlift/rosemary/pull/227): video in experiences, with H.264 and AAC decoded through FFmpeg 8.
 - [#225](https://github.com/microlift/rosemary/pull/225): drag and drop between an app's own windows.
 - [#226](https://github.com/microlift/rosemary/pull/226): an idle app stops polling its run loop every 2 ms.
-- [#299](https://github.com/microlift/rosemary/pull/299): dialogs float on tiling compositors such as Hyprland.
+- [#299](https://github.com/microlift/rosemary/pull/299): dialogs float on tiling compositors such as Hyprland, and stay floating after their owner hides.
 - [#307](https://github.com/microlift/rosemary/pull/307): Roblox Studio no longer crashes when its Properties panel is scrolled.
+- Less work for each frame in games that run at thousands of frames per second, from [QuadraHQ/rosemary-fork](https://github.com/QuadraHQ/rosemary-fork) by aubree. `ROSEMARY_ULOCK_SPINS` sets how long a waiting thread spins before it sleeps; Ginrose recommends `10000`.
+- `ROSEMARY_METAL_RECORD_THREAD`: Metal encoders recorded on a thread of their own. Experimental, and slower in most games.
 - `ROSEMARY_OVERLAY_IMAGE` and `ROSEMARY_OVERLAY_POSITION`: a picture drawn over the game, which Ginrose uses for the server-location notice. See [docs/usage.md](../docs/usage.md).
 
 Each Ginrose release is built from a tag of this branch, `ginrose-<version>`.
