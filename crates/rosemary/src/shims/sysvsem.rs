@@ -72,6 +72,14 @@ fn takes_fourth_argument(cmd: i32) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "openbsd"))]
+    use libc::semget;
+
+    #[cfg(target_os = "openbsd")]
+    unsafe extern "C" {
+        fn semget(key: libc::key_t, nsems: i32, semflg: i32) -> i32;
+    }
+
     /// This shim reads no guest memory: the union argument is passed by value or
     /// by address, untouched either way.
     struct NoMemory;
@@ -118,14 +126,14 @@ mod tests {
         // The whole path, against the real kernel.
         let key = libc::IPC_PRIVATE;
         // SAFETY: `IPC_PRIVATE` always makes a fresh set, owned by this process.
-        let id = unsafe { libc::semget(key, 1, 0o600 | libc::IPC_CREAT) };
+        let id = unsafe { semget(key, 1, 0o600 | libc::IPC_CREAT) };
         if id < 0 {
             // System V semaphores can be absent from a sandbox; the shim's own
             // decision table is still checked by the test above.
             return;
         }
         // Some sandboxes allow creating a set but refuse every semctl operation.
-        if unsafe { libc::semctl(id, 0, sem::SETVAL, 7) } < 0 {
+        if unsafe { host_semctl(id, 0, sem::SETVAL, 7) } < 0 {
             let error = std::io::Error::last_os_error().raw_os_error();
             if matches!(error, Some(libc::EPERM | libc::EACCES)) {
                 return;
