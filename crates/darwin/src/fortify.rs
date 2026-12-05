@@ -133,7 +133,7 @@ unsafe extern "C" {
         flags: c_int,
         slen: size_t,
         format: *const c_char,
-        ap: std::ffi::VaList,
+        ap: crate::vararg::VaList,
     ) -> c_int;
     fn rosemary_vsnprintf_chk(
         s: *mut c_char,
@@ -141,7 +141,7 @@ unsafe extern "C" {
         flags: c_int,
         slen: size_t,
         format: *const c_char,
-        ap: std::ffi::VaList,
+        ap: crate::vararg::VaList,
     ) -> c_int;
 }
 

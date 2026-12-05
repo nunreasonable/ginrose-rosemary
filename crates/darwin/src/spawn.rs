@@ -1,6 +1,8 @@
-use std::ffi::{CStr, CString, VaList, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+use crate::vararg::VaList;
 
 use crate::signal::signal_to_host;
 
@@ -600,10 +602,7 @@ pub unsafe extern "C" fn execve(
 /// # Safety
 ///
 /// `first` and every argument through the null are C string pointers.
-unsafe fn variadic_argv(
-    first: *const c_char,
-    args: &mut std::ffi::VaList<'_>,
-) -> Vec<*const c_char> {
+unsafe fn variadic_argv(first: *const c_char, args: &mut VaList<'_>) -> Vec<*const c_char> {
     let mut argv = vec![first];
     let mut argument = first;
     while !argument.is_null() {

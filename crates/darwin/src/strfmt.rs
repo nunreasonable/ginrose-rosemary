@@ -4,12 +4,14 @@
 //! `long double`s narrowed where Darwin's is the host's `double`. `sscanf` is
 //! [`crate::stdio`]'s scanner, with the stream one.
 
-use std::ffi::{VaList, c_int};
+use std::ffi::c_int;
 
-use crate::vararg::{LONG_DOUBLE_DIFFERS, narrow_long_double};
+use crate::vararg::{LONG_DOUBLE_DIFFERS, VaList, narrow_long_double};
 
 mod host {
-    use std::ffi::{VaList, c_int};
+    use std::ffi::c_int;
+
+    use crate::vararg::VaList;
 
     unsafe extern "C" {
         pub fn vswscanf(input: *const u32, format: *const u32, ap: VaList) -> c_int;

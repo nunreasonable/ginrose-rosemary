@@ -1,6 +1,5 @@
-use std::ffi::VaList;
-
 use crate::syscall::ScopedHostSyscallContext;
+use crate::vararg::VaList;
 use libffi::middle::{Arg, Cif, CodePtr, Type, arg};
 
 /// Call the host function at `addr` with word-sized integer arguments, without
