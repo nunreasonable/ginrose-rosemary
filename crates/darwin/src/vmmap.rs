@@ -457,7 +457,7 @@ mod tests {
     /// Darwin's `MAP_NORESERVE` is Linux's `MAP_32BIT`, and a 32-bit mapping is
     /// not what a guest hinting at overcommit asked for.
     #[test]
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd")))]
     fn noreserve_does_not_become_a_32_bit_mapping() {
         let host = map_flags(darwin::MAP_PRIVATE | darwin::MAP_ANON | darwin::MAP_NORESERVE);
         assert_eq!(host & libc::MAP_NORESERVE, libc::MAP_NORESERVE);

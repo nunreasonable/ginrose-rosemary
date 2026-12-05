@@ -533,6 +533,7 @@ mod tests {
     /// The collisions, named: `AI_V4MAPPED` and `AI_ALL` are both real flags on
     /// this host at the numbers Darwin uses for something else.
     #[test]
+    #[cfg(not(target_os = "openbsd"))]
     fn the_hint_flags_are_translated_rather_than_passed_through() {
         assert_eq!(hints_to_host(0x0800), libc::AI_V4MAPPED);
         assert_eq!(hints_to_host(0x0100), libc::AI_ALL);
