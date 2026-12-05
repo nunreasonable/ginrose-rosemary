@@ -1309,7 +1309,15 @@ mod handoff {
     ///
     /// `ra` must be a return address: code that is mapped and readable.
     unsafe fn caller_claims(ra: usize) -> bool {
-        #[cfg(target_arch = "x86_64")]
+        // OpenBSD runs guest code only emulated, so `ra` is in this runtime's
+        // own code, which never claims. That code is execute-only there, so it
+        // cannot be read either.
+        #[cfg(target_os = "openbsd")]
+        {
+            let _ = ra;
+            false
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_os = "openbsd")))]
         // SAFETY: every address read is code the caller is about to run, or a
         // pointer slot that code reads.
         unsafe {
@@ -1336,13 +1344,13 @@ mod handoff {
             target == super::objc_retainAutoreleasedReturnValue as *const () as usize
                 || target == super::objc_unsafeClaimAutoreleasedReturnValue as *const () as usize
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(target_os = "openbsd")))]
         // SAFETY: the instruction the caller returns to.
         unsafe {
             // mov x29, x29: the marker a claiming caller puts after its call.
             (ra as *const u32).read_unaligned() == 0xaa1d03fd
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "openbsd")))]
         {
             let _ = ra;
             false
