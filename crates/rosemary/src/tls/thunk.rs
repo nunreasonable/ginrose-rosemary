@@ -238,11 +238,15 @@ pub(super) mod guest {
         code(va).is_some()
     }
 
-    /// The region to lift in order to execute `va`.
+    /// The region to lift in order to execute `va`, and its bytes, which start
+    /// where the region does: at `SLOW` when that is the entry.
     pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
         let page = code(va)?;
         let region = crate::region::region_for(&CODE, page, va, false)?;
-        Some((region, CODE.to_vec()))
+        let start = usize::try_from(region.range.start - page).ok()?;
+        let end = usize::try_from(region.range.end - page).ok()?;
+        let code = CODE.get(start..end)?.to_vec();
+        Some((region, code))
     }
 
     /// `va` as a name, for a diagnostic.
@@ -327,6 +331,15 @@ pub(super) mod guest {
             // `jz rel8` at 16 lands on SLOW.
             assert_eq!(CODE[16], 0x74);
             assert_eq!(18 + CODE[17] as u64, SLOW);
+        }
+
+        /// Entered at the slow path, the region starts there, and so do its bytes.
+        #[test]
+        fn the_slow_path_region_holds_its_own_bytes() {
+            let page = page().unwrap();
+            let (region, code) = lift_region(page + SLOW).unwrap();
+            assert_eq!(region.range.start, page + SLOW);
+            assert_eq!(code, CODE[SLOW as usize..]);
         }
 
         #[test]
