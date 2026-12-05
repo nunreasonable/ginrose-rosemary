@@ -1,6 +1,7 @@
-use std::ffi::{VaList, c_char, c_int};
+use std::ffi::{c_char, c_int};
 
 use crate::sprintf::{rosemary_vsnprintf, vasprintf_into_guest};
+use crate::vararg::VaList;
 
 /// `int vsnprintf_l(char *, size_t, locale_t, const char *, va_list)`
 ///

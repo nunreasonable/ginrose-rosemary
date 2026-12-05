@@ -17,7 +17,17 @@ use crate::sysctl::{GuestArch, guest_arch, is_translated};
 /// `_COMM_PAGE64_BASE_ADDRESS`.
 pub const COMM_PAGE64_BASE_ADDRESS: u64 = 0x0000_7fff_ffe0_0000;
 /// `_COMM_PAGE64_AREA_LENGTH`.
-const COMM_PAGE64_AREA_LENGTH: usize = 4096;
+pub const COMM_PAGE64_AREA_LENGTH: usize = 4096;
+/// Where the page is when the host cannot map it at its own address, for the
+/// lifter to send the guest's accesses to. OpenBSD's user address space ends
+/// below it.
+///
+/// FIXME (ACCURACY): only the guest's own accesses are moved. A host function
+/// handed a pointer into the page faults.
+#[cfg(target_os = "openbsd")]
+pub const MOVED_TO: Option<u64> = Some(0x0000_7f7f_0000_0000);
+#[cfg(not(target_os = "openbsd"))]
+pub const MOVED_TO: Option<u64> = None;
 
 const COMM_PAGE_SIGNATURE: usize = 0x000;
 const COMM_PAGE_CPU_CAPABILITIES64: usize = 0x010;
@@ -110,7 +120,7 @@ pub fn install() -> std::io::Result<()> {
     if guest_arch() != GuestArch::X86_64 {
         return Ok(());
     }
-    let wanted = COMM_PAGE64_BASE_ADDRESS as usize as *mut libc::c_void;
+    let wanted = MOVED_TO.unwrap_or(COMM_PAGE64_BASE_ADDRESS) as usize as *mut libc::c_void;
     // Fixed only over this module's own reservation. Otherwise a hint, so
     // that a host which already has something there keeps it and this
     // reports the clash instead.

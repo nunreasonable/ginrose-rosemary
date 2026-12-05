@@ -9,6 +9,11 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use crate::memory::piped;
 
 pub const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
+/// The limit inaccessible reservations count against.
+#[cfg(target_env = "gnu")]
+pub const RESERVATION_LIMIT: libc::__rlimit_resource_t = libc::RLIMIT_AS;
+#[cfg(not(target_env = "gnu"))]
+pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
 /// Whether the calls were refused once, so the rest go straight to the pipe.
 static REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

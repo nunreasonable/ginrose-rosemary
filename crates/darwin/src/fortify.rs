@@ -133,7 +133,7 @@ unsafe extern "C" {
         flags: c_int,
         slen: size_t,
         format: *const c_char,
-        ap: std::ffi::VaList,
+        ap: crate::vararg::VaList,
     ) -> c_int;
     fn rosemary_vsnprintf_chk(
         s: *mut c_char,
@@ -141,7 +141,7 @@ unsafe extern "C" {
         flags: c_int,
         slen: size_t,
         format: *const c_char,
-        ap: std::ffi::VaList,
+        ap: crate::vararg::VaList,
     ) -> c_int;
 }
 
@@ -157,6 +157,11 @@ crate::variadic! {
         slen: size_t,
         format: *const c_char,
     ) -> c_int => rosemary_vsnprintf_chk;
+}
+
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" fn stack_chk_fail() -> ! {
+    unsafe { libc::abort() }
 }
 
 crate::va_list! {
@@ -178,6 +183,8 @@ exports::exports! {
         "__strlcat_chk" => strlcat_chk,
         "__strlcpy_chk" => strlcpy_chk,
         "__strncpy_chk" => strncpy_chk,
+        #[cfg(target_os = "openbsd")]
+        "__stack_chk_fail" => stack_chk_fail,
     }
 }
 

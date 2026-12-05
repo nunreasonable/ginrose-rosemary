@@ -446,8 +446,11 @@ mod plain {
         pub fn __ctype_get_mb_cur_max() -> usize;
         // The BSDs' `MB_CUR_MAX` is a macro over this, which is the same
         // function under the name their `<stdlib.h>` gives it.
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "openbsd")))]
         #[link_name = "___mb_cur_max"]
+        pub fn __ctype_get_mb_cur_max() -> usize;
+        #[cfg(target_os = "openbsd")]
+        #[link_name = "__mb_cur_max"]
         pub fn __ctype_get_mb_cur_max() -> usize;
         pub fn strtol(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> i64;
         pub fn strtoll(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> i64;

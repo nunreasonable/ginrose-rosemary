@@ -11,6 +11,8 @@ pub mod memory {
     pub use crate::memory::named::object;
 
     pub const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
+    /// The limit inaccessible reservations count against.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
     pub fn exclude_from_fork(address: usize, len: usize) -> std::io::Result<()> {
         unsafe extern "C" {

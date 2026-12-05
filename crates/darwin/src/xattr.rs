@@ -370,6 +370,184 @@ mod host {
     }
 }
 
+#[cfg(target_os = "openbsd")]
+mod host {
+    use std::ffi::{CStr, CString, c_void};
+    use std::io::ErrorKind;
+    use std::path::PathBuf;
+
+    use super::File;
+
+    /// OpenBSD has no extended attributes. In a prefix they are files under
+    /// its control directory instead: one directory per file, named by its
+    /// device and inode, holding one file per attribute, named by the
+    /// attribute's bytes in hex. Crashpad, for one, will not start without
+    /// them.
+    ///
+    /// FIXME (ACCURACY): a deleted file's attributes stay behind, and a new
+    /// file that reuses its inode has them.
+    fn directory(file: File) -> Option<PathBuf> {
+        let Some(prefix) = prefix::ns::current() else {
+            crate::errno::set(libc::EOPNOTSUPP);
+            return None;
+        };
+        // SAFETY: a zeroed `stat` for the kernel to fill, and the caller's file.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            match file {
+                File::Path(path, false) => libc::stat(path, &mut st),
+                File::Path(path, true) => libc::lstat(path, &mut st),
+                File::Fd(fd) => libc::fstat(fd, &mut st),
+            }
+        };
+        if rc != 0 {
+            return None;
+        }
+        let key = format!("{}-{}", st.st_dev, st.st_ino);
+        Some(prefix.control().join("xattr").join(key))
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Option<Vec<u8>> {
+        if text.len() % 2 != 0 {
+            return None;
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+            .collect()
+    }
+
+    /// The attribute's file, or `None` with `errno` set.
+    fn attribute(file: File, name: &CStr) -> Option<PathBuf> {
+        Some(directory(file)?.join(hex(name.to_bytes())))
+    }
+
+    /// `errno` for a failed file operation: a missing file is a missing attribute.
+    fn fail(error: std::io::Error) {
+        let errno = match error.kind() {
+            ErrorKind::NotFound => libc::ENOATTR,
+            _ => error.raw_os_error().unwrap_or(libc::EIO),
+        };
+        crate::errno::set(errno);
+    }
+
+    pub fn name(guest: &CStr) -> Option<CString> {
+        CString::new(guest.to_bytes()).ok()
+    }
+
+    /// # Safety
+    ///
+    /// A path in `file` is NUL-terminated, and `value` is `size` writable
+    /// bytes, or `size` is zero.
+    pub unsafe fn get(file: File, name: &CStr, value: *mut c_void, size: usize) -> isize {
+        let Some(path) = attribute(file, name) else {
+            return -1;
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                fail(error);
+                return -1;
+            }
+        };
+        if size == 0 {
+            return bytes.len() as isize;
+        }
+        if bytes.len() > size {
+            crate::errno::set(libc::ERANGE);
+            return -1;
+        }
+        // SAFETY: the caller's buffer, which holds at least these bytes.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), bytes.len()) };
+        bytes.len() as isize
+    }
+
+    /// # Safety
+    ///
+    /// A path in `file` is NUL-terminated, and `value` is `size` readable bytes.
+    pub unsafe fn set(
+        file: File,
+        name: &CStr,
+        value: *const c_void,
+        size: usize,
+        create: bool,
+        replace: bool,
+    ) -> i32 {
+        let Some(path) = attribute(file, name) else {
+            return -1;
+        };
+        // A test and a write, as on FreeBSD: two guests racing can both pass.
+        let present = path.exists();
+        if create && present {
+            crate::errno::set(libc::EEXIST);
+            return -1;
+        }
+        if replace && !present {
+            crate::errno::set(libc::ENOATTR);
+            return -1;
+        }
+        let bytes = match size {
+            0 => &[][..],
+            // SAFETY: the caller's buffer.
+            _ => unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) },
+        };
+        // Written beside it and renamed over it, so a reader never sees half.
+        let partial = path.with_extension("new");
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&partial, bytes))
+            .and_then(|()| std::fs::rename(&partial, &path));
+        match written {
+            Ok(()) => 0,
+            Err(error) => {
+                fail(error);
+                -1
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// A path in `file` is NUL-terminated.
+    pub unsafe fn remove(file: File, name: &CStr) -> i32 {
+        let Some(path) = attribute(file, name) else {
+            return -1;
+        };
+        match std::fs::remove_file(path) {
+            Ok(()) => 0,
+            Err(error) => {
+                fail(error);
+                -1
+            }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// A path in `file` is NUL-terminated.
+    pub unsafe fn list(file: File) -> Option<Vec<Vec<u8>>> {
+        let entries = match std::fs::read_dir(directory(file)?) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Some(Vec::new()),
+            Err(error) => {
+                fail(error);
+                return None;
+            }
+        };
+        Some(
+            entries
+                .flatten()
+                .filter_map(|e| unhex(e.file_name().to_str()?))
+                .collect(),
+        )
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod host {
     use super::*;

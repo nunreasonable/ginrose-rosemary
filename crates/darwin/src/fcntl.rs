@@ -425,8 +425,12 @@ pub mod entry {
                 return -1;
             }
         };
-        // `posix_fallocate` returns an errno value directly.
+        // `posix_fallocate` returns an errno value directly. OpenBSD has none,
+        // which is the refusal a file system without it would give.
+        #[cfg(not(target_os = "openbsd"))]
         let error = unsafe { libc::posix_fallocate(fd, offset, request.length) };
+        #[cfg(target_os = "openbsd")]
+        let error = libc::EOPNOTSUPP;
         if error == libc::EOPNOTSUPP {
             // SAFETY: as above.
             return unsafe { extend_instead(fd, offset, request.length, store) };
@@ -762,10 +766,10 @@ mod tests {
     /// A host-only status bit is dropped rather than reported: `F_GETFL` answers
     /// with `O_LARGEFILE` on nearly every descriptor here and Darwin has no name
     /// for it, so refusing would fail the call the guest is entitled to make.
-    // FreeBSD has no `O_LARGEFILE`: its offsets have always been 64-bit, so
-    // there is no host-only bit here to drop.
+    // FreeBSD and OpenBSD have no `O_LARGEFILE`: their offsets have always
+    // been 64-bit, so there is no host-only bit here to drop.
     #[test]
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd")))]
     fn a_host_only_status_bit_does_not_reach_the_guest() {
         let answered = flags_to_guest(libc::O_RDONLY | libc::O_LARGEFILE | libc::O_NONBLOCK);
         assert_eq!(answered, oflag::O_RDONLY | oflag::O_NONBLOCK);

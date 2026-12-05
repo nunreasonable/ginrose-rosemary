@@ -341,6 +341,76 @@ pub(crate) unsafe fn wake_u32(
     }
 }
 
+#[cfg(target_os = "openbsd")]
+fn openbsd_operation(operation: libc::c_int, scope: Scope) -> libc::c_int {
+    match scope {
+        Scope::Private => operation | libc::FUTEX_PRIVATE_FLAG,
+        Scope::Shared => operation,
+    }
+}
+
+/// OpenBSD's futex, which takes a relative timeout as Linux's does.
+///
+/// # Safety
+///
+/// As the Linux form above.
+#[cfg(target_os = "openbsd")]
+unsafe fn park_u32(
+    word: &AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+    scope: Scope,
+) -> Result<(), WaitError> {
+    let timeout = timeout_ns.map(|nanoseconds| libc::timespec {
+        tv_sec: (nanoseconds / 1_000_000_000).min(i64::MAX as u64) as _,
+        tv_nsec: (nanoseconds % 1_000_000_000) as _,
+    });
+    // SAFETY: the caller's guarantee that `word` is live and aligned, and a
+    // timeout this frame owns for the duration of the call.
+    let rc = unsafe {
+        libc::futex(
+            word.as_ptr(),
+            openbsd_operation(libc::FUTEX_WAIT, scope),
+            expected as libc::c_int,
+            timeout.as_ref().map_or(core::ptr::null(), |t| t),
+            core::ptr::null_mut(),
+        )
+    };
+    match rc {
+        0 => Ok(()),
+        _ => Err(classify(crate::errno::get())),
+    }
+}
+
+/// # Safety
+///
+/// As the Linux form above.
+#[cfg(target_os = "openbsd")]
+pub(crate) unsafe fn wake_u32(
+    word: &AtomicU32,
+    count: WakeCount,
+    scope: Scope,
+) -> Result<usize, i32> {
+    let count = match count {
+        WakeCount::One => 1,
+        WakeCount::All => libc::c_int::MAX,
+    };
+    // SAFETY: the caller's guarantee that `word` is live and aligned.
+    let rc = unsafe {
+        libc::futex(
+            word.as_ptr(),
+            openbsd_operation(libc::FUTEX_WAKE, scope),
+            count,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        )
+    };
+    match rc {
+        woken if woken >= 0 => Ok(woken as usize),
+        _ => Err(crate::errno::get()),
+    }
+}
+
 /// Portability fallback for a host with neither futexes nor ulocks.
 ///
 /// Correct and slow: a waiter polls with a bounded backoff rather than sleeping, so a
@@ -350,7 +420,12 @@ pub(crate) unsafe fn wake_u32(
 /// # Safety
 ///
 /// As the Linux form above.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 unsafe fn park_u32(
     word: &AtomicU32,
     expected: u32,
@@ -388,7 +463,12 @@ unsafe fn park_u32(
 /// # Safety
 ///
 /// As the Linux form above.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
 pub(crate) unsafe fn wake_u32(
     _word: &AtomicU32,
     _count: WakeCount,
@@ -402,7 +482,12 @@ pub(crate) unsafe fn wake_u32(
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )
 ))]
 mod tests {
     use super::*;

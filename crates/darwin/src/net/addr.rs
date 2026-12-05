@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
-/// `sizeof(struct sockaddr_storage)`, 128 on both platforms.
+/// Darwin's `sizeof(struct sockaddr_storage)`. Hosts reserve at least as much:
+/// Linux and FreeBSD the same, OpenBSD twice.
 pub const STORAGE: usize = 128;
 
 /// Darwin's `AF_*`, from `<sys/socket.h>`.
@@ -41,7 +42,7 @@ pub fn family_from_host(host: i32) -> Option<i32> {
 /// the same size, which is what lets everything past them be copied as it is.
 const HEADER: usize = 2;
 const _: () = assert!(core::mem::offset_of!(libc::sockaddr, sa_data) == HEADER);
-const _: () = assert!(core::mem::size_of::<libc::sockaddr_storage>() == STORAGE);
+const _: () = assert!(core::mem::size_of::<libc::sockaddr_storage>() >= STORAGE);
 
 /// A guest's `struct sockaddr`: Darwin's layout, whatever the host's is.
 ///
@@ -141,7 +142,7 @@ impl HostAddr {
 
     /// The address's bytes, as they are in memory.
     pub fn as_bytes(&self) -> &[u8; STORAGE] {
-        // SAFETY: `sockaddr_storage` is `STORAGE` bytes (asserted above) and
+        // SAFETY: `sockaddr_storage` is at least `STORAGE` bytes (asserted above) and
         // every bit pattern is a valid `u8`.
         unsafe { &*self.as_ptr().cast::<[u8; STORAGE]>() }
     }

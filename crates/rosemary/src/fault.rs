@@ -559,7 +559,12 @@ fn thread_id() -> i32 {
     unsafe {
         libc::pthread_getthreadid_np()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(target_os = "openbsd")]
+    // SAFETY: as above; OpenBSD spells it `getthrid`, which is a system call.
+    unsafe {
+        libc::getthrid()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     // SAFETY: as above; Darwin spells it `pthread_mach_thread_np(self)`, and
     // the port number is as good an identity as the kernel's own tid.
     unsafe {
@@ -977,6 +982,18 @@ fn host_frame(context: *mut libc::c_void) -> Option<(u64, u64, Option<u64>)> {
     let mc = unsafe { &(*(context as *const libc::ucontext_t)).uc_mcontext };
     // x86-64 has no link register.
     Some((mc.mc_rbp as u64, mc.mc_rsp as u64, None))
+}
+
+/// As above. OpenBSD passes its `sigcontext` itself as the context.
+#[cfg(all(target_os = "openbsd", target_arch = "x86_64"))]
+fn host_frame(context: *mut libc::c_void) -> Option<(u64, u64, Option<u64>)> {
+    if context.is_null() {
+        return None;
+    }
+    // SAFETY: the kernel passes a live `sigcontext` for the duration of the
+    // handler.
+    let sc = unsafe { &*(context as *const libc::sigcontext) };
+    Some((sc.sc_rbp as u64, sc.sc_rsp as u64, None))
 }
 
 /// The frame pointer, stack pointer and return address the fault interrupted.

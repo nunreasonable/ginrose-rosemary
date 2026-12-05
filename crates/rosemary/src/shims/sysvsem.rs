@@ -28,15 +28,25 @@ fn semctl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) 
     // which is identity-mapped and so is a pointer here; the commands that read
     // it are exactly the ones listed below. Whether the semaphore set exists is
     // the kernel's judgement, reported through the return value.
-    let rc = unsafe { libc::semctl(semid, semnum, cmd, arg as usize) };
+    let rc = unsafe { host_semctl(semid, semnum, cmd, arg as usize) };
     set_int_return(ctx, rc);
     Ok(())
 }
 
+#[cfg(not(target_os = "openbsd"))]
+use libc::semctl as host_semctl;
+
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" {
+    /// In OpenBSD's libc, though the `libc` crate does not declare it there.
+    #[link_name = "semctl"]
+    fn host_semctl(semid: i32, semnum: i32, cmd: i32, ...) -> i32;
+}
+
 /// The `semctl` command names the `libc` crate declares on Linux and not on
-/// FreeBSD. These are FreeBSD's own numbers, which are 4.4BSD's and so Darwin's
-/// as well - they are *not* Linux's.
-#[cfg(target_os = "freebsd")]
+/// the BSDs. These are 4.4BSD's numbers and so Darwin's as well - they are
+/// *not* Linux's.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 #[allow(dead_code)]
 mod sem {
     pub const GETNCNT: i32 = 3;
@@ -47,7 +57,7 @@ mod sem {
     pub const SETVAL: i32 = 8;
     pub const SETALL: i32 = 9;
 }
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
 use libc as sem;
 
 /// Whether `cmd` reads a fourth argument.
@@ -61,6 +71,14 @@ fn takes_fourth_argument(cmd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "openbsd"))]
+    use libc::semget;
+
+    #[cfg(target_os = "openbsd")]
+    unsafe extern "C" {
+        fn semget(key: libc::key_t, nsems: i32, semflg: i32) -> i32;
+    }
 
     /// This shim reads no guest memory: the union argument is passed by value or
     /// by address, untouched either way.
@@ -108,14 +126,14 @@ mod tests {
         // The whole path, against the real kernel.
         let key = libc::IPC_PRIVATE;
         // SAFETY: `IPC_PRIVATE` always makes a fresh set, owned by this process.
-        let id = unsafe { libc::semget(key, 1, 0o600 | libc::IPC_CREAT) };
+        let id = unsafe { semget(key, 1, 0o600 | libc::IPC_CREAT) };
         if id < 0 {
             // System V semaphores can be absent from a sandbox; the shim's own
             // decision table is still checked by the test above.
             return;
         }
         // Some sandboxes allow creating a set but refuse every semctl operation.
-        if unsafe { libc::semctl(id, 0, sem::SETVAL, 7) } < 0 {
+        if unsafe { host_semctl(id, 0, sem::SETVAL, 7) } < 0 {
             let error = std::io::Error::last_os_error().raw_os_error();
             if matches!(error, Some(libc::EPERM | libc::EACCES)) {
                 return;

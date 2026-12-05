@@ -1,3 +1,12 @@
+#[cfg(not(target_os = "openbsd"))]
+use libc::nl_langinfo_l;
+
+#[cfg(target_os = "openbsd")]
+unsafe extern "C" {
+    /// In OpenBSD's libc, though the `libc` crate does not declare it there.
+    fn nl_langinfo_l(item: libc::nl_item, locale: libc::locale_t) -> *mut libc::c_char;
+}
+
 /// Whether `loc` formats numbers the way the C locale does.
 ///
 /// A null `loc` means Darwin's C-locale sentinel for the `*_l` convenience
@@ -46,7 +55,7 @@ pub unsafe fn is_c_numeric(loc: *mut core::ffi::c_void) -> Option<bool> {
             if loc == crate::xlocale::global_locale() {
                 libc::nl_langinfo(libc::RADIXCHAR)
             } else {
-                libc::nl_langinfo_l(libc::RADIXCHAR, loc)
+                nl_langinfo_l(libc::RADIXCHAR, loc)
             }
         };
         if point.is_null() {

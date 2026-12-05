@@ -4,9 +4,10 @@
 //! numbering; these report the guest's own, in Darwin's words, on the guest's
 //! `stderr`.
 
-use std::ffi::{VaList, c_char, c_int};
+use std::ffi::{c_char, c_int};
 
 use crate::stdio::File;
+use crate::vararg::VaList;
 
 /// `progname: [message: ]reason\n`, or without the reason when `code` is `None`.
 ///

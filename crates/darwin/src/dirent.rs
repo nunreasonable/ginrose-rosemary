@@ -188,10 +188,10 @@ pub(crate) unsafe fn next_listed(dir: *mut libc::DIR) -> Result<Option<Dirent>, 
 /// `host` is a live `struct dirent` this process's libc returned.
 unsafe fn convert(host: *const libc::dirent) -> Dirent {
     let host = unsafe { &*host };
-    // FreeBSD spells the inode number `d_fileno`; Darwin and Linux spell it `d_ino`.
-    #[cfg(target_os = "freebsd")]
+    // The BSDs spell the inode number `d_fileno`; Darwin and Linux spell it `d_ino`.
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     let ino = host.d_fileno;
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
     let ino = host.d_ino;
     #[cfg(target_os = "macos")]
     let seekoff = host.d_seekoff;

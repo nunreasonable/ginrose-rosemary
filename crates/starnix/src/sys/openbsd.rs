@@ -1,0 +1,202 @@
+//! OpenBSD. What a process is beyond being alive is not read yet, so a
+//! process list is right and every measurement reads zero, as on any other
+//! Unix.
+
+pub mod signal;
+
+/// No call reaches this process's memory through the kernel more directly
+/// than a pipe does.
+pub mod memory {
+    pub use crate::memory::piped::{read, write};
+
+    pub use crate::memory::named::object;
+
+    /// Unknown here, and only a hint, so not asked for.
+    pub const NORESERVE: libc::c_int = 0;
+    /// There is no address space limit; every mapping counts against the
+    /// data size limit instead.
+    pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_DATA;
+
+    pub fn exclude_from_fork(_address: usize, _len: usize) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+use std::io;
+use std::os::fd::RawFd;
+use std::path::PathBuf;
+
+use crate::process::{Audit, Descriptor, Footprint, Identity, Process, Region, Thread, Usage};
+use crate::socket::Peer;
+use crate::system::{CpuTicks, Memory, Swap};
+
+fn exists(pid: i32) -> bool {
+    // SAFETY: signal zero only checks that the pid can be signalled.
+    (unsafe { libc::kill(pid, 0) } == 0)
+        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn unsupported() -> io::Error {
+    io::Error::from(io::ErrorKind::Unsupported)
+}
+
+pub fn identity(pid: i32) -> Option<Identity> {
+    exists(pid).then(Identity::default)
+}
+
+pub fn process(pid: i32) -> Option<Process> {
+    exists(pid).then(Process::default)
+}
+
+pub fn footprint(pid: i32) -> Option<Footprint> {
+    exists(pid).then(Footprint::default)
+}
+
+pub fn usage(pid: i32) -> Option<Usage> {
+    exists(pid).then(Usage::default)
+}
+
+pub fn threads(pid: i32) -> Option<Vec<Thread>> {
+    exists(pid).then(Vec::new)
+}
+
+pub fn thread(_pid: i32, _tid: i32) -> Option<Thread> {
+    None
+}
+
+pub fn has_thread(tid: i32) -> bool {
+    signal::send_to_thread(tid, 0).is_ok()
+}
+
+pub fn command_line(_pid: i32) -> Option<Vec<u8>> {
+    None
+}
+
+pub fn descriptors() -> io::Result<Vec<Descriptor>> {
+    Err(unsupported())
+}
+
+pub fn region_count(pid: i32) -> Option<u32> {
+    regions(pid).ok().map(|regions| regions.len() as u32)
+}
+
+pub fn regions(_pid: i32) -> io::Result<Vec<Region>> {
+    Err(unsupported())
+}
+
+pub fn audit() -> Audit {
+    Audit::default()
+}
+
+pub fn set_name(_name: &std::ffi::CStr) -> io::Result<()> {
+    Err(unsupported())
+}
+
+pub fn memory() -> Memory {
+    Memory::default()
+}
+
+pub fn cpu_ticks() -> CpuTicks {
+    CpuTicks::default()
+}
+
+pub fn physical_cores() -> Option<u32> {
+    None
+}
+
+pub fn cpu_brand() -> Option<String> {
+    None
+}
+
+pub fn host_uuid() -> Option<[u8; 16]> {
+    None
+}
+
+pub fn packages() -> Option<u32> {
+    None
+}
+
+pub fn cpu_frequency() -> Option<u64> {
+    None
+}
+
+pub fn booted() -> Option<std::time::SystemTime> {
+    None
+}
+
+pub fn swap() -> Option<Swap> {
+    None
+}
+
+pub fn max_processes() -> Option<u32> {
+    None
+}
+
+pub fn peer(fd: RawFd) -> Option<Peer> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: two writable ids.
+    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+    (rc == 0).then_some(Peer { pid: None, uid })
+}
+
+pub fn in_use(_pid: i32) -> Option<crate::process::InUse> {
+    None
+}
+
+pub fn fd_path(_fd: RawFd) -> Option<PathBuf> {
+    None
+}
+
+pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
+    fd_path(fd)
+}
+
+pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
+    false
+}
+
+pub fn errno_location() -> *mut libc::c_int {
+    // SAFETY: takes no argument and returns this thread's own slot.
+    unsafe { libc::__errno() }
+}
+
+pub fn xattr_get_fd(_: RawFd, _: &std::ffi::CStr, _: &mut [u8]) -> io::Result<usize> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn xattr_get_path(
+    _: &std::ffi::CStr,
+    _: &std::ffi::CStr,
+    _: &mut [u8],
+    _: bool,
+) -> io::Result<usize> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn xattr_set_fd(_: RawFd, _: &std::ffi::CStr, _: &[u8]) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn xattr_set_path(_: &std::ffi::CStr, _: &std::ffi::CStr, _: &[u8], _: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn xattr_remove_fd(_: RawFd, _: &std::ffi::CStr) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn xattr_remove_path(_: &std::ffi::CStr, _: &std::ffi::CStr, _: bool) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn xattr_is_missing(_: &io::Error) -> bool {
+    false
+}
+
+pub fn link_medium(_name: &std::ffi::CStr) -> Option<crate::net::Link> {
+    None
+}
+
+pub fn enter_total_store_order() -> bool {
+    false
+}

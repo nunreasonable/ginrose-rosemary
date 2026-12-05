@@ -4,9 +4,9 @@ use crate::sys;
 
 /// This thread's `errno` slot.
 ///
-/// `libc::__errno_location` exists only on Linux and `libc::__error` only on
-/// the BSDs, so a direct call to either is a portability bug waiting for the
-/// other host.
+/// `libc::__errno_location` exists only on Linux, `libc::__error` only on
+/// FreeBSD and Darwin and `libc::__errno` only on OpenBSD, so a direct call to
+/// any of them is a portability bug waiting for another host.
 #[inline(always)]
 pub fn location() -> *mut libc::c_int {
     sys::errno_location()

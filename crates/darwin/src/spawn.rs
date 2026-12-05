@@ -1,16 +1,24 @@
-use std::ffi::{CStr, CString, VaList, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+use crate::vararg::VaList;
 
 use crate::signal::signal_to_host;
 
 // All supported hosts export these; `libc` omits declarations on some of them.
+// OpenBSD has them only under the names POSIX gave them later.
 unsafe extern "C" {
+    #[cfg_attr(target_os = "openbsd", link_name = "posix_spawn_file_actions_addchdir")]
     fn posix_spawn_file_actions_addchdir_np(
         actions: *mut libc::posix_spawn_file_actions_t,
         path: *const c_char,
     ) -> c_int;
 
+    #[cfg_attr(
+        target_os = "openbsd",
+        link_name = "posix_spawn_file_actions_addfchdir"
+    )]
     fn posix_spawn_file_actions_addfchdir_np(
         actions: *mut libc::posix_spawn_file_actions_t,
         fd: c_int,
@@ -594,10 +602,7 @@ pub unsafe extern "C" fn execve(
 /// # Safety
 ///
 /// `first` and every argument through the null are C string pointers.
-unsafe fn variadic_argv(
-    first: *const c_char,
-    args: &mut std::ffi::VaList<'_>,
-) -> Vec<*const c_char> {
+unsafe fn variadic_argv(first: *const c_char, args: &mut VaList<'_>) -> Vec<*const c_char> {
     let mut argv = vec![first];
     let mut argument = first;
     while !argument.is_null() {

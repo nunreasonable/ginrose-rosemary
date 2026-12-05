@@ -99,7 +99,9 @@ pub fn map_flags(flags: i32) -> i32 {
             (darwin::MAP_ANON, libc::MAP_ANONYMOUS),
             // Zero, so dropped, on a host that always overcommits.
             (darwin::MAP_NORESERVE, starnix::memory::NORESERVE),
-            #[cfg(target_arch = "x86_64")]
+            // FIXME (ACCURACY): OpenBSD cannot place a mapping in the low
+            // 4 GiB on request, so the flag is dropped there.
+            #[cfg(all(target_arch = "x86_64", not(target_os = "openbsd")))]
             (darwin::MAP_32BIT, libc::MAP_32BIT),
         ] {
             if flags & theirs != 0 {
@@ -233,12 +235,12 @@ pub fn advice(advice: i32) -> Advice {
             // Same meaning, different number: keep the mapping, let the kernel
             // reclaim the pages, and do not promise their contents afterwards.
             darwin::MADV_FREE | darwin::MADV_FREE_REUSABLE => libc::MADV_FREE,
-            // FreeBSD has no `MADV_PAGEOUT`. Its `MADV_DONTNEED` is the BSD
-            // one - a hint that the range is not wanted soon, which keeps the
-            // contents - so it asks for the same thing Darwin's does.
-            #[cfg(target_os = "freebsd")]
+            // The BSDs have no `MADV_PAGEOUT`. Their `MADV_DONTNEED` is a hint
+            // that the range is not wanted soon, which keeps the contents - so
+            // it asks for the same thing Darwin's does.
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
             darwin::MADV_PAGEOUT => libc::MADV_DONTNEED,
-            #[cfg(not(target_os = "freebsd"))]
+            #[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
             darwin::MADV_PAGEOUT => libc::MADV_PAGEOUT,
             darwin::MADV_ZERO_WIRED_PAGES | darwin::MADV_FREE_REUSE | darwin::MADV_CAN_REUSE => {
                 return Advice::Nothing;
@@ -455,7 +457,7 @@ mod tests {
     /// Darwin's `MAP_NORESERVE` is Linux's `MAP_32BIT`, and a 32-bit mapping is
     /// not what a guest hinting at overcommit asked for.
     #[test]
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd")))]
     fn noreserve_does_not_become_a_32_bit_mapping() {
         let host = map_flags(darwin::MAP_PRIVATE | darwin::MAP_ANON | darwin::MAP_NORESERVE);
         assert_eq!(host & libc::MAP_NORESERVE, libc::MAP_NORESERVE);

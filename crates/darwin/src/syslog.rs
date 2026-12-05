@@ -2,7 +2,9 @@
 //! to the host's logger whole. The priorities and facilities are the same
 //! numbers on both.
 
-use std::ffi::{VaList, c_char, c_int};
+use std::ffi::{c_char, c_int};
+
+use crate::vararg::VaList;
 
 /// `void vsyslog(int priority, const char *format, va_list ap)`
 ///

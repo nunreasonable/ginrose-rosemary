@@ -1,7 +1,9 @@
 #![cfg(not(target_os = "macos"))]
 
-use std::ffi::{CStr, VaList, c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::io::Write;
+
+use crate::vararg::VaList;
 
 /// `os_log_type_t`. Apple's values, because the caller passes one in.
 mod log_type {

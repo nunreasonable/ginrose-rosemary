@@ -5,7 +5,13 @@
 //! destinations come from a [`Destinations`], which is a `va_list` for a guest
 //! that runs natively and the emulated guest's own arguments otherwise.
 
-use std::ffi::{CStr, VaList, c_char, c_int, c_short, c_void};
+use std::ffi::{CStr, c_char, c_int, c_short, c_void};
+#[cfg(va_polyfill)]
+use std::marker::PhantomData;
+
+use crate::vararg::VaList;
+#[cfg(va_polyfill)]
+use crate::vararg::VaListTag;
 
 use super::backend::{mbrtowc, wcrtomb};
 use super::{EOF, File, Locked, STDINP, engine};
@@ -63,27 +69,54 @@ pub trait Destinations {
 }
 
 /// A natively running guest's `va_list`.
+#[cfg(not(va_polyfill))]
 struct List<'a> {
     first: VaList<'a>,
     ap: VaList<'a>,
+}
+
+/// A natively running guest's `va_list`, as copies of its structure, which the
+/// polyfill's `VaList` only points to.
+#[cfg(va_polyfill)]
+struct List<'a> {
+    first: VaListTag,
+    ap: VaListTag,
+    _list: PhantomData<VaList<'a>>,
 }
 
 impl<'a> List<'a> {
     /// # Safety
     ///
     /// `ap` holds a pointer for every conversion the scan will store.
+    #[cfg(not(va_polyfill))]
     unsafe fn new(ap: VaList<'a>) -> List<'a> {
         List {
             first: ap.clone(),
             ap,
         }
     }
+
+    /// # Safety
+    ///
+    /// `ap` holds a pointer for every conversion the scan will store.
+    #[cfg(va_polyfill)]
+    unsafe fn new(ap: VaList<'a>) -> List<'a> {
+        List {
+            first: ap.copy_tag(),
+            ap: ap.copy_tag(),
+            _list: PhantomData,
+        }
+    }
 }
 
 impl Destinations for List<'_> {
     fn next(&mut self) -> *mut c_void {
+        #[cfg(va_polyfill)]
+        let mut ap = self.ap.as_va_list();
+        #[cfg(not(va_polyfill))]
+        let ap = &mut self.ap;
         // SAFETY: `List::new`'s caller states the pointers are there.
-        unsafe { self.ap.next_arg::<*mut c_void>() }
+        unsafe { ap.next_arg::<*mut c_void>() }
     }
 
     fn rewind(&mut self) {
@@ -1024,10 +1057,25 @@ mod tests {
 
     /// `sscanf` in this host's convention, which the published one is not on
     /// every host.
+    #[cfg(not(va_polyfill))]
     unsafe extern "C" fn sscanf(text: *const c_char, format: *const c_char, args: ...) -> c_int {
         // SAFETY: the caller's obligations.
         unsafe { vsscanf(text, format, args) }
     }
+
+    #[cfg(va_polyfill)]
+    crate::variadic! {
+        /// `sscanf` through the polyfill's entry, which is this host's convention.
+        fn sscanf_entry(text: *const c_char, format: *const c_char) -> c_int => vsscanf;
+    }
+
+    /// `sscanf_entry` as a variadic function pointer, which the polyfill's
+    /// entry has no type for.
+    #[cfg(va_polyfill)]
+    #[allow(non_upper_case_globals)]
+    const sscanf: unsafe extern "C" fn(*const c_char, *const c_char, ...) -> c_int =
+        // SAFETY: both are one machine address of the same entry.
+        unsafe { std::mem::transmute(sscanf_entry as *const ()) };
 
     fn text(bytes: &[u8]) -> &str {
         CStr::from_bytes_until_nul(bytes)

@@ -4,7 +4,8 @@
 //! guest's calling convention and `va_list`, and write the result through the
 //! stream.
 
-use std::ffi::{VaList, c_char, c_int, c_void};
+use crate::vararg::VaList;
+use std::ffi::{c_char, c_int, c_void};
 
 use super::{File, Locked, STDOUTP, engine};
 
@@ -153,7 +154,13 @@ pub unsafe extern "C" fn vfwprintf(fp: *mut File, format: *const u32, ap: VaList
     let n = loop {
         // SAFETY: a buffer of `buf.len()` wide characters and the caller's
         // format, with a copy of the arguments for each attempt.
-        let n = unsafe { vswprintf(buf.as_mut_ptr(), buf.len(), format, ap.clone()) };
+        #[cfg(va_polyfill)]
+        let mut copy = ap.copy_tag();
+        #[cfg(va_polyfill)]
+        let again = copy.as_va_list();
+        #[cfg(not(va_polyfill))]
+        let again = ap.clone();
+        let n = unsafe { vswprintf(buf.as_mut_ptr(), buf.len(), format, again) };
         if n >= 0 {
             break n as usize;
         }

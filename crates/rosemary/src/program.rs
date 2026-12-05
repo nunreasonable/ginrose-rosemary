@@ -13,7 +13,7 @@ use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::exit::MemorySegment;
 use microlift::core::optimize::Optimizations;
 use microlift::core::specialize::Specialization;
-use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, VmResumptionPoints};
+use microlift::core::{AddressMode, Atomic128Mode, LifterConfig, MovedRange, VmResumptionPoints};
 
 use crate::abi::{AbiError, Classification};
 
@@ -801,6 +801,11 @@ pub fn lifter_config_base() -> LifterConfig {
         // Or give each entry a function of its own. See [`crate::jit::direct_entries`].
         direct_entries: crate::jit::direct_entries(),
         optimizations: Optimizations::all(),
+        moved_range: darwin::commpage::MOVED_TO.map(|host| MovedRange {
+            guest: darwin::commpage::COMM_PAGE64_BASE_ADDRESS,
+            len: darwin::commpage::COMM_PAGE64_AREA_LENGTH as u64,
+            host,
+        }),
         // `exit_trampoline_address` is left at its default `None`, and that
         // is a decision rather than an omission.
         ..LifterConfig::default()

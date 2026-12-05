@@ -16,9 +16,9 @@ const _: () = assert!(size_of::<Rlimit>() == size_of::<libc::rlimit>());
 /// Darwin's `RLIM_INFINITY`.
 const DARWIN_INFINITY: u64 = (1 << 63) - 1;
 
-#[cfg(any(target_env = "musl", target_os = "freebsd"))]
+#[cfg(any(target_env = "musl", target_os = "freebsd", target_os = "openbsd"))]
 type HostResource = c_int;
-#[cfg(not(any(target_env = "musl", target_os = "freebsd")))]
+#[cfg(not(any(target_env = "musl", target_os = "freebsd", target_os = "openbsd")))]
 type HostResource = u32;
 
 /// The host resource `darwin` is naming, or `None` for one this host has no
@@ -28,10 +28,17 @@ type HostResource = u32;
 /// Darwin's `RLIMIT_AS` and `RLIMIT_RSS` are the same number, and it is the
 /// address space that is enforced there, so it maps to this host's
 /// `RLIMIT_AS`.
+#[cfg(not(target_os = "openbsd"))]
+const ADDRESS_SPACE: c_int = libc::RLIMIT_AS as c_int;
+/// FIXME (ACCURACY): OpenBSD has no address space limit. Its data size limit
+/// counts every anonymous mapping, which is the nearest it has.
+#[cfg(target_os = "openbsd")]
+const ADDRESS_SPACE: c_int = libc::RLIMIT_DATA;
+
 fn resource(darwin: c_int) -> Option<HostResource> {
     Some(match darwin {
         0..=4 => darwin as HostResource,
-        5 => libc::RLIMIT_AS as HostResource,
+        5 => ADDRESS_SPACE as HostResource,
         6 => libc::RLIMIT_MEMLOCK as HostResource,
         7 => libc::RLIMIT_NPROC as HostResource,
         8 => libc::RLIMIT_NOFILE as HostResource,

@@ -17,6 +17,11 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(target_os = "openbsd")]
+mod openbsd;
+#[cfg(target_os = "openbsd")]
+pub use openbsd::*;
+
 #[cfg(any(target_os = "freebsd", target_os = "macos"))]
 mod sysctl;
 
@@ -31,7 +36,17 @@ mod procmap;
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 mod kinfo;
 
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "openbsd"
+)))]
 mod other;
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    target_os = "openbsd"
+)))]
 pub use other::*;

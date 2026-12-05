@@ -57,6 +57,7 @@ For supported distribution packages without using Butter, see [our installation 
 ## Building
 
 Rosemary uses the Rust 2024 edition and currently requires Rust 1.99 or newer.
+On x86-64 OpenBSD, Rust 1.97 is enough: pass `--ignore-rust-version` to Cargo.
 The Microlift and Microlift Wasmtime repositories are Git dependencies, so the
 build environment must be able to fetch them.
 

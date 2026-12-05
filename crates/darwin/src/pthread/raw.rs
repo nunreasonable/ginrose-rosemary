@@ -25,9 +25,9 @@ unsafe extern "C" {
     pub fn pthread_setcanceltype(kind: libc::c_int, oldtype: *mut libc::c_int) -> libc::c_int;
 }
 
-// Scheduling attributes, which libpthread exports on FreeBSD and the crate
+// Scheduling attributes, which libpthread exports on the BSDs and the crate
 // declares only for Linux and Apple platforms.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 unsafe extern "C" {
     pub fn pthread_attr_setinheritsched(
         attr: *mut libc::pthread_attr_t,
@@ -45,15 +45,15 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-/// FreeBSD's `<pthread.h>` values for the two the crate does not carry.
-#[cfg(target_os = "freebsd")]
+/// The BSDs' `<pthread.h>` values for the two the crate does not carry.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub const PTHREAD_INHERIT_SCHED: libc::c_int = 0x4;
 
 /// As above.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub const PTHREAD_EXPLICIT_SCHED: libc::c_int = 0;
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd")))]
 pub use libc::{
     PTHREAD_EXPLICIT_SCHED, PTHREAD_INHERIT_SCHED, pthread_attr_setinheritsched,
     pthread_attr_setschedparam, pthread_attr_setschedpolicy,

@@ -1,4 +1,6 @@
-use std::ffi::{CStr, CString, VaList, c_char};
+use std::ffi::{CStr, CString, c_char};
+
+use crate::vararg::VaList;
 
 /// A title that starts with this is shown without the program's name.
 const BARE_TITLE_MARKER: u8 = b'-';
@@ -74,10 +76,31 @@ mod tests {
     use super::*;
 
     /// Renders through [`title`] into `out`.
+    #[cfg(not(va_polyfill))]
     unsafe extern "C" fn render(out: *mut Option<CString>, fmt: *const c_char, args: ...) {
         // SAFETY: the test's format and arguments match, and `out` is live.
         unsafe { *out = title(fmt, args) };
     }
+
+    #[cfg(va_polyfill)]
+    unsafe extern "C" fn render_list(out: *mut Option<CString>, fmt: *const c_char, args: VaList) {
+        // SAFETY: the test's format and arguments match, and `out` is live.
+        unsafe { *out = title(fmt, args) };
+    }
+
+    #[cfg(va_polyfill)]
+    crate::variadic! {
+        /// `render_list` through the polyfill's entry, which is this host's convention.
+        fn render_entry(out: *mut Option<CString>, fmt: *const c_char) => render_list;
+    }
+
+    /// `render_entry` as a variadic function pointer, which the polyfill's
+    /// entry has no type for.
+    #[cfg(va_polyfill)]
+    #[allow(non_upper_case_globals)]
+    const render: unsafe extern "C" fn(*mut Option<CString>, *const c_char, ...) =
+        // SAFETY: both are one machine address of the same entry.
+        unsafe { std::mem::transmute(render_entry as *const ()) };
 
     fn rendered(fmt: *const c_char, value: i32) -> Option<CString> {
         let mut out = None;

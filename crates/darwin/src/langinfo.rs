@@ -30,10 +30,16 @@ fn host_item(item: c_int) -> Option<libc::nl_item> {
         14..=20 => ABDAYS[(item - 14) as usize],
         21..=32 => MONS[(item - 21) as usize],
         33..=44 => ABMONS[(item - 33) as usize],
+        // OpenBSD has no era or alternative digits.
+        #[cfg(not(target_os = "openbsd"))]
         45 => ERA,
+        #[cfg(not(target_os = "openbsd"))]
         46 => ERA_D_FMT,
+        #[cfg(not(target_os = "openbsd"))]
         47 => ERA_D_T_FMT,
+        #[cfg(not(target_os = "openbsd"))]
         48 => ERA_T_FMT,
+        #[cfg(not(target_os = "openbsd"))]
         49 => ALT_DIGITS,
         50 => RADIXCHAR,
         51 => THOUSEP,

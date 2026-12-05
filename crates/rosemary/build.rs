@@ -23,7 +23,13 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo:rustc-env=ROSEMARY_BUILD_ID={}", build_id());
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("freebsd") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "openbsd" {
+        // Code the lifter emits has no `endbr64`, so branch target checking,
+        // which OpenBSD enforces by default, would kill the first jump into it.
+        println!("cargo::rustc-link-arg-bins=-Wl,-z,nobtcfi");
+    }
+    if !matches!(os.as_str(), "freebsd" | "openbsd") {
         return;
     }
     println!("cargo::rerun-if-env-changed=LOCALBASE");

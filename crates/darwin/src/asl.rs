@@ -1,4 +1,6 @@
-use std::ffi::{VaList, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
+
+use crate::vararg::VaList;
 
 unsafe extern "C" {
     fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: VaList) -> c_int;

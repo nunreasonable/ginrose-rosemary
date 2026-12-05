@@ -1706,9 +1706,13 @@ crate::variadic! {
 }
 
 /// [`malloc_printf`]'s arguments as a `va_list`.
-unsafe extern "C" fn malloc_vprintf(format: *const c_char, args: std::ffi::VaList) {
+unsafe extern "C" fn malloc_vprintf(format: *const c_char, args: crate::vararg::VaList) {
     unsafe extern "C" {
-        fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: std::ffi::VaList) -> c_int;
+        fn vasprintf(
+            out: *mut *mut c_char,
+            format: *const c_char,
+            ap: crate::vararg::VaList,
+        ) -> c_int;
     }
     if format.is_null() {
         return;

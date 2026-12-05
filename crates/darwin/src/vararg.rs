@@ -12,6 +12,15 @@
 //!
 //! The entries only hold for exports whose named arguments all arrive in
 //! integer registers, which is every one this crate publishes.
+//!
+//! Where Rust has no C-variadic functions yet (`va_polyfill`, x86-64 only),
+//! [`VaList`] is this module's own and every variadic export is an entry that
+//! builds the System V `va_list` a variadic prologue would.
+
+#[cfg(va_polyfill)]
+pub use polyfill::{VaArgSafe, VaList, VaListTag};
+#[cfg(not(va_polyfill))]
+pub use std::ffi::VaList;
 
 /// Whether a guest's variadic call reaches this host's functions as they expect.
 pub const HOST_MATCHES_DARWIN: bool =
@@ -30,7 +39,10 @@ pub const HOST_MATCHES_DARWIN: bool =
 /// declares `snprintf` taking those arguments and an ellipsis, answered by
 /// `vsnprintf(buffer, size, format, args)`. Where the guest's ABI is not this
 /// host's, `snprintf` is instead an entry taking Darwin's stack tail.
-#[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
+#[cfg(all(
+    not(all(target_arch = "aarch64", not(target_vendor = "apple"))),
+    not(va_polyfill)
+))]
 #[macro_export]
 macro_rules! variadic {
     ($(
@@ -61,6 +73,58 @@ macro_rules! variadic {
                     "add x16, sp, #48",
                     $crate::__count!($($arg)*)
                 ),
+                target = sym $target,
+            )
+        }
+    )*};
+}
+
+/// See the other configuration's documentation.
+///
+/// The entry's frame, from its `rsp`, is the register save area - the six
+/// integer argument registers, then `xmm0`-`xmm7` - and at 176 the
+/// `va_list` structure `{ gp_offset, fp_offset, overflow_arg_area,
+/// reg_save_area }`. The offsets skip the named arguments' registers, and the
+/// overflow area is the caller's stack arguments, above the return address.
+#[cfg(va_polyfill)]
+#[macro_export]
+macro_rules! variadic {
+    ($(
+        $(#[$meta:meta])*
+        $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $target:path;
+    )*) => {$(
+        $(#[$meta])*
+        #[unsafe(naked)]
+        $vis unsafe extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "endbr64",
+                "push rbp",
+                "mov rbp, rsp",
+                "sub rsp, 208",
+                "mov [rsp], rdi",
+                "mov [rsp + 8], rsi",
+                "mov [rsp + 16], rdx",
+                "mov [rsp + 24], rcx",
+                "mov [rsp + 32], r8",
+                "mov [rsp + 40], r9",
+                "movaps [rsp + 48], xmm0",
+                "movaps [rsp + 64], xmm1",
+                "movaps [rsp + 80], xmm2",
+                "movaps [rsp + 96], xmm3",
+                "movaps [rsp + 112], xmm4",
+                "movaps [rsp + 128], xmm5",
+                "movaps [rsp + 144], xmm6",
+                "movaps [rsp + 160], xmm7",
+                "mov dword ptr [rsp + 176], {gp_offset}",
+                "mov dword ptr [rsp + 180], 48",
+                "lea rax, [rbp + 16]",
+                "mov [rsp + 184], rax",
+                "mov [rsp + 192], rsp",
+                concat!("lea ", $crate::__va_list_register!($($arg)*), ", [rsp + 176]"),
+                "call {target}",
+                "leave",
+                "ret",
+                gp_offset = const 8 * $crate::__count!($($arg)*),
                 target = sym $target,
             )
         }
@@ -209,6 +273,34 @@ macro_rules! __count {
     };
 }
 
+/// The System V integer argument register after the named arguments, which
+/// the tail's `va_list` goes in.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __va_list_register {
+    () => {
+        "rdi"
+    };
+    ($a:ident) => {
+        "rsi"
+    };
+    ($a:ident $b:ident) => {
+        "rdx"
+    };
+    ($a:ident $b:ident $c:ident) => {
+        "rcx"
+    };
+    ($a:ident $b:ident $c:ident $d:ident) => {
+        "r8"
+    };
+    ($a:ident $b:ident $c:ident $d:ident $e:ident) => {
+        "r9"
+    };
+    ($($a:ident)*) => {
+        compile_error!("a variadic export's va_list must fit in an integer register")
+    };
+}
+
 /// Call `f` as a Darwin arm64 caller would: `named` in x0 onwards and `tail`
 /// on the stack, one slot each. Returns x0.
 ///
@@ -338,6 +430,114 @@ pub unsafe fn narrow_long_double<T: Copy + Into<u32> + From<u8>>(
     changed.then_some(out)
 }
 
+/// x86-64's `va_list`, after the System V psABI, for a Rust without one.
+#[cfg(va_polyfill)]
+mod polyfill {
+    use std::marker::PhantomData;
+
+    /// End of the register save area's integer registers.
+    const GP_END: u32 = 6 * 8;
+    /// End of its `xmm0`-`xmm7`, which follow them.
+    const FP_END: u32 = GP_END + 8 * 16;
+
+    /// The structure a `va_list` points to.
+    #[repr(C)]
+    #[derive(Clone)]
+    pub struct VaListTag {
+        gp_offset: u32,
+        fp_offset: u32,
+        overflow_arg_area: *mut u8,
+        reg_save_area: *mut u8,
+    }
+
+    impl VaListTag {
+        /// A `va_list` reading from this structure.
+        pub fn as_va_list(&mut self) -> VaList<'_> {
+            VaList {
+                tag: self,
+                _tag: PhantomData,
+            }
+        }
+    }
+
+    /// A `va_list` as a function receives it: a pointer to its structure.
+    #[repr(transparent)]
+    pub struct VaList<'a> {
+        tag: *mut VaListTag,
+        _tag: PhantomData<&'a mut VaListTag>,
+    }
+
+    impl VaList<'_> {
+        /// The next argument, as `va_arg(ap, T)`.
+        ///
+        /// # Safety
+        ///
+        /// The next argument is a `T`.
+        pub unsafe fn next_arg<T: VaArgSafe>(&mut self) -> T {
+            // SAFETY: a `va_list` points to a live structure whose areas hold
+            // the remaining arguments; the caller states the next is a `T`,
+            // which sits at the start of its 8- or 16-byte slot.
+            unsafe {
+                let tag = &mut *self.tag;
+                let slot = if T::SSE && tag.fp_offset <= FP_END - 16 {
+                    tag.fp_offset += 16;
+                    tag.reg_save_area.add((tag.fp_offset - 16) as usize)
+                } else if !T::SSE && tag.gp_offset <= GP_END - 8 {
+                    tag.gp_offset += 8;
+                    tag.reg_save_area.add((tag.gp_offset - 8) as usize)
+                } else {
+                    tag.overflow_arg_area = tag.overflow_arg_area.add(8);
+                    tag.overflow_arg_area.sub(8)
+                };
+                slot.cast::<T>().read()
+            }
+        }
+
+        /// A copy of the structure, which `va_copy` would make.
+        pub fn copy_tag(&self) -> VaListTag {
+            // SAFETY: a `va_list` points to a live structure.
+            unsafe { (*self.tag).clone() }
+        }
+    }
+
+    mod sealed {
+        pub trait Sealed {}
+    }
+
+    /// A type [`VaList::next_arg`] reads, in an 8-byte slot or, for `SSE`
+    /// ones, an `xmm` register's.
+    ///
+    /// # Safety
+    ///
+    /// `SSE` is the type's psABI class.
+    pub unsafe trait VaArgSafe: sealed::Sealed + Copy {
+        #[doc(hidden)]
+        const SSE: bool = false;
+    }
+
+    macro_rules! integer_class {
+        ($($t:ty),*) => {$(
+            impl sealed::Sealed for $t {}
+            // SAFETY: INTEGER class.
+            unsafe impl VaArgSafe for $t {}
+        )*};
+    }
+    integer_class!(i32, u32, i64, u64, isize, usize);
+
+    impl<T> sealed::Sealed for *const T {}
+    // SAFETY: INTEGER class.
+    unsafe impl<T> VaArgSafe for *const T {}
+    impl<T> sealed::Sealed for *mut T {}
+    // SAFETY: INTEGER class.
+    unsafe impl<T> VaArgSafe for *mut T {}
+
+    impl sealed::Sealed for f64 {}
+    // SAFETY: SSE class.
+    unsafe impl VaArgSafe for f64 {
+        const SSE: bool = true;
+    }
+}
+
 #[cfg(all(test, target_arch = "aarch64", not(target_vendor = "apple")))]
 mod tests {
     use super::call_darwin;
@@ -363,5 +563,52 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+}
+
+#[cfg(all(test, va_polyfill))]
+mod polyfill_tests {
+    use super::VaList;
+
+    /// Sums `count` pairs of an `i32` and an `f64`, then adds the `i64` that
+    /// `last` points to, reading the copy first to show it is separate.
+    unsafe extern "C" fn sum_list(count: usize, last: *const i64, mut args: VaList) -> f64 {
+        let mut copy = args.copy_tag();
+        let mut again = copy.as_va_list();
+        // SAFETY: the test passes `count` pairs.
+        let first = unsafe { again.next_arg::<i32>() };
+        let mut sum = 0.0;
+        for _ in 0..count {
+            // SAFETY: as above.
+            unsafe {
+                sum += args.next_arg::<i32>() as f64;
+                sum += args.next_arg::<f64>();
+            }
+        }
+        // SAFETY: the test passes a pointer to a live `i64` after the pairs.
+        let tail = unsafe { *args.next_arg::<*const i64>() };
+        sum + tail as f64 + first as f64 * 1000.0 + unsafe { *last } as f64
+    }
+
+    crate::variadic! {
+        fn sum(count: usize, last: *const i64) -> f64 => sum_list;
+    }
+
+    /// Ten pairs fill the four integer and eight `xmm` registers left and
+    /// spill both kinds to the stack.
+    #[test]
+    fn arguments_come_from_registers_and_the_stack() {
+        let sum: unsafe extern "C" fn(usize, *const i64, ...) -> f64 =
+            // SAFETY: one machine address of the entry.
+            unsafe { std::mem::transmute(sum as *const ()) };
+        let tail = 7i64;
+        // SAFETY: ten pairs and a pointer to a live `i64`, as `sum_list` reads.
+        let got = unsafe {
+            sum(
+                10, &tail, 1i32, 0.5f64, 2i32, 0.5f64, 3i32, 0.5f64, 4i32, 0.5f64, 5i32, 0.5f64,
+                6i32, 0.5f64, 7i32, 0.5f64, 8i32, 0.5f64, 9i32, 0.5f64, 10i32, 0.5f64, &tail,
+            )
+        };
+        assert_eq!(got, 55.0 + 5.0 + 7.0 + 1000.0 + 7.0);
     }
 }

@@ -1,7 +1,9 @@
 //! The string and descriptor members of the printf family, rendered as Darwin
 //! renders them; see `sprintf.c` for where that differs from the host.
 
-use std::ffi::{VaList, c_char, c_int};
+use std::ffi::{c_char, c_int};
+
+use crate::vararg::VaList;
 
 unsafe extern "C" {
     pub(crate) fn rosemary_vasprintf(
