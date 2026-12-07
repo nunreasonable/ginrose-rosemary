@@ -44,6 +44,13 @@ pub fn page_size() -> u64 {
 /// fresh one reads and parses a file such as `/proc/meminfo`.
 const MEMORY_READING_LIFETIME: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Installed physical memory in bytes, or zero where the host will not say.
+pub fn physical_memory() -> u64 {
+    // SAFETY: `sysconf` only reads its argument.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    u64::try_from(pages).unwrap_or(0) * page_size()
+}
+
 pub fn memory() -> Memory {
     static LAST: std::sync::Mutex<Option<(std::time::Instant, Memory)>> =
         std::sync::Mutex::new(None);

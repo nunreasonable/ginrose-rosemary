@@ -2533,6 +2533,7 @@ dependencies = [
  "iosurface",
  "libc",
  "sdl3",
+ "starnix",
  "static_init",
 ]
 
