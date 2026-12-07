@@ -2686,7 +2686,7 @@ pub unsafe extern "C" fn malloc_type_zone_malloc_with_options(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_MALLOC {
         "malloc" => malloc,
         "malloc_printf" => malloc_printf,
         "calloc" => calloc,
@@ -2697,8 +2697,6 @@ exports::exports! {
         "vfree" => vfree,
         "realloc" => realloc,
         "reallocf" => reallocf,
-        "reallocarray" => reallocarray,
-        "reallocarrayf" => reallocarrayf,
         "malloc_size" => malloc_size,
         "malloc_good_size" => malloc_good_size,
         "malloc_default_zone" => malloc_default_zone,
@@ -2736,7 +2734,6 @@ exports::exports! {
         "malloc_zone_disable_discharge_checking" => malloc_zone_disable_discharge_checking,
         "malloc_zone_discharge" => malloc_zone_discharge,
         "malloc_zone_enumerate_discharged_pointers" => malloc_zone_enumerate_discharged_pointers,
-        "malloc_error_break" => malloc_error_break,
         "malloc_engaged_nano" => malloc_engaged_nano,
         "malloc_jumpstart" => malloc_jumpstart,
         "malloc_enter_process_memory_limit_warn_mode" => malloc_enter_process_memory_limit_warn_mode,
@@ -2758,6 +2755,11 @@ exports::exports! {
         "malloc_type_zone_valloc" => malloc_type_zone_valloc,
         "malloc_type_zone_memalign" => malloc_type_zone_memalign,
         "malloc_type_zone_malloc_with_options" => malloc_type_zone_malloc_with_options,
+    }
+    functions {
+        "reallocarray" => reallocarray,
+        "reallocarrayf" => reallocarrayf,
+        "malloc_error_break" => malloc_error_break,
     }
 }
 

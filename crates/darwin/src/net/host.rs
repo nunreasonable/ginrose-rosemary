@@ -18,6 +18,8 @@ mod linux {
     /// No `IP_RECVIF`: `IP_PKTINFO`'s interface index stands in for it; see
     /// `sockopt::interface`.
     pub const IP_RECVIF: Option<i32> = None;
+    /// No `IP_RECVDSTADDR`: `IP_PKTINFO`'s header address stands in for it.
+    pub const IP_RECVDSTADDR: Option<i32> = None;
     pub const IPV6_2292PKTINFO: Option<i32> = Some(libc::IPV6_2292PKTINFO);
     pub const IP_RECVTOS: Option<i32> = Some(libc::IP_RECVTOS);
     pub const IP_RECVTTL: i32 = libc::IP_RECVTTL;
@@ -54,6 +56,8 @@ mod freebsd {
     pub const IP_PKTINFO: Option<i32> = None;
     /// Darwin's own option, answering with the same `sockaddr_dl` header.
     pub const IP_RECVIF: Option<i32> = Some(libc::IP_RECVIF);
+    /// Darwin's own option, which is also `IP_SENDSRCADDR` on send.
+    pub const IP_RECVDSTADDR: Option<i32> = Some(libc::IP_RECVDSTADDR);
     /// Not declared for FreeBSD by the `libc` crate; refused rather than assumed.
     pub const IPV6_2292PKTINFO: Option<i32> = None;
     pub const IP_RECVTOS: Option<i32> = Some(libc::IP_RECVTOS);
@@ -85,6 +89,8 @@ mod openbsd {
     /// No `struct in_pktinfo` answer; refused, as on FreeBSD.
     pub const IP_PKTINFO: Option<i32> = None;
     pub const IP_RECVIF: Option<i32> = Some(30);
+    /// The same number and `struct in_addr` payload as on FreeBSD.
+    pub const IP_RECVDSTADDR: Option<i32> = Some(7);
     pub const IPV6_2292PKTINFO: Option<i32> = None;
     /// OpenBSD cannot report a received TOS.
     pub const IP_RECVTOS: Option<i32> = None;
@@ -115,6 +121,7 @@ mod macos {
     pub const IP_RECVOPTS: i32 = 5;
     pub const IP_PKTINFO: Option<i32> = Some(26);
     pub const IP_RECVIF: Option<i32> = Some(20);
+    pub const IP_RECVDSTADDR: Option<i32> = Some(7);
     pub const IPV6_2292PKTINFO: Option<i32> = Some(19);
     pub const IP_RECVTOS: Option<i32> = Some(27);
     pub const IP_RECVTTL: i32 = 24;

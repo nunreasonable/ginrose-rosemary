@@ -106,6 +106,7 @@ pub fn check_in(path: &str, argv: Vec<Vec<u8>>) {
     });
     let checked_in = server::client::check_in(checkin);
     crate::credentials::start(checked_in, setid);
+    crate::mach::control::start();
 }
 
 /// This process, described without the server.
@@ -253,6 +254,8 @@ unsafe extern "C" fn fork() -> libc::pid_t {
     if child == 0 {
         server::client::forked();
         crate::dispatch::forked(threads);
+        crate::mach::handoff::forked();
+        crate::mach::control::start();
     }
     child
 }
@@ -565,8 +568,10 @@ pub fn select(selector: i32, argument: Option<i32>) -> Option<Vec<u8>> {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fork" => fork,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "getpid" => getpid,
         "getppid" => getppid,
         "reboot" => reboot,

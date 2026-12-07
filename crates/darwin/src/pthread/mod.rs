@@ -137,6 +137,7 @@ mod thread_ids {
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn get(thread: u64) -> Option<u32> {
         let start = thread as usize % CAPACITY;
         for offset in 0..CAPACITY {
@@ -1314,7 +1315,7 @@ unsafe extern "C" {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_PTHREAD {
         "pthread_attr_init" => attr::imp::attr_init,
         "pthread_attr_destroy" => attr::imp::attr_destroy,
         "pthread_attr_setdetachstate" => attr::imp::attr_setdetachstate,
@@ -1387,7 +1388,6 @@ exports::exports! {
         "pthread_create" => create,
         "pthread_detach" => detach,
         "pthread_kill" => kill,
-        "__pthread_kill" => __pthread_kill,
         "pthread_cancel" => cancel,
         "pthread_get_stackaddr_np" => get_stackaddr_np,
         "pthread_get_stacksize_np" => get_stacksize_np,
@@ -1414,6 +1414,9 @@ exports::exports! {
         "pthread_testcancel" => pthread_testcancel,
         "pthread_getconcurrency" => pthread_getconcurrency,
         "pthread_setconcurrency" => pthread_setconcurrency,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
+        "__pthread_kill" => __pthread_kill,
     }
 }
 

@@ -149,7 +149,7 @@ impl Native {
         // on x86-64 it would call a bridge with no run loop behind it.
         crate::trampoline::disarm();
 
-        let bytes = std::fs::read(path).map_err(|e| VmError::Load {
+        let bytes = machish::Bytes::map(path).map_err(|e| VmError::Load {
             path: path.to_string(),
             reason: e.to_string(),
         })?;
@@ -157,7 +157,7 @@ impl Native {
         let mut memory = MmapSpace::new().file_backed(true);
         let mut host = NativeDylibProvider::system();
         host.allow_everything();
-        darwin::divergent::deny_in(&mut host);
+        darwin::deny_host_fallback(&mut host);
         // The host's variadics read their arguments from registers that a Darwin
         // arm64 caller leaves undefined; what this runtime answers itself is
         // published in Darwin's convention instead. See `darwin::vararg`.
@@ -221,7 +221,7 @@ impl Native {
         loader.insert_libraries(crate::dyld::inserted_libraries(&bytes, HOST_SPEC));
         let mut report = loader
             .link_with(
-                &bytes,
+                bytes.clone(),
                 path,
                 &mut memory,
                 &mut crate::dyld::GuestSearchPaths(crate::cxxlib::source(cxxlib::HOST)),

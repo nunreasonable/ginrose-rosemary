@@ -20,6 +20,7 @@ pub mod eightbit;
 #[cfg(target_os = "macos")]
 pub mod foreign;
 mod fsevents;
+mod messageport;
 pub mod plist;
 pub mod preferences;
 pub mod propertylist;
@@ -88,6 +89,10 @@ exports::exports! {
         "CFCopyTypeIDDescription" => api::CFCopyTypeIDDescription,
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
+        "CFStringFind" => api::CFStringFind,
+        "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
+        "CFArrayGetValues" => api::CFArrayGetValues,
+        "CFDictionaryReplaceValue" => api::CFDictionaryReplaceValue,
         "CFStringCreateMutable" => api::CFStringCreateMutable,
         "CFStringCreateMutableCopy" => api::CFStringCreateMutableCopy,
         "CFStringUppercase" => api::CFStringUppercase,
@@ -211,6 +216,14 @@ exports::exports! {
         "CFRunLoopRemoveObserver" => api::CFRunLoopRemoveObserver,
         "CFRunLoopContainsObserver" => api::CFRunLoopContainsObserver,
         "CFRunLoopAddCommonMode" => api::CFRunLoopAddCommonMode,
+        "CFMessagePortCreateLocal" => messageport::create_local,
+        "CFMessagePortCreateRemote" => messageport::create_remote,
+        "CFMessagePortCreateRunLoopSource" => messageport::create_run_loop_source,
+        "CFMessagePortInvalidate" => messageport::invalidate,
+        "CFMessagePortIsValid" => messageport::is_valid,
+        "CFMessagePortIsRemote" => messageport::is_remote,
+        "CFMessagePortGetName" => messageport::get_name,
+        "CFMessagePortSendRequest" => messageport::send_request,
         "CFSocketCreateWithNative" => socket::create_with_native,
         "CFSocketCreateRunLoopSource" => socket::create_run_loop_source,
         "CFSocketGetNative" => socket::get_native,
@@ -489,6 +502,15 @@ static KEY_STRINGS: &[(&str, &str)] = &[
     (
         "_kCFBundleInfoDictionaryVersionKey",
         "CFBundleInfoDictionaryVersion",
+    ),
+    // Notification names observed at startup and posted by nothing here.
+    (
+        "_kCFLocaleCurrentLocaleDidChangeNotification",
+        "kCFLocaleCurrentLocaleDidChangeNotification",
+    ),
+    (
+        "_NSSystemTimeZoneDidChangeNotification",
+        "kCFTimeZoneSystemTimeZoneDidChangeNotification",
     ),
 ];
 
@@ -1145,7 +1167,7 @@ mod tests {
         let literal = Literal {
             isa: objc::class::ptr(string::constant_class()) as usize as u64,
             flags: 0x7c8,
-            str: bytes.as_ptr() as *const u8,
+            str: bytes.as_ptr().cast(),
             length: 14,
         };
         let object = &literal as *const Literal as CFTypeRef;
@@ -1156,8 +1178,8 @@ mod tests {
             assert_eq!(api::CFGetTypeID(object), api::CFStringGetTypeID());
             let ptr = api::CFStringGetCStringPtr(object, string::encoding::UTF8);
             assert_eq!(
-                ptr as *const u8,
-                bytes.as_ptr() as *const u8,
+                ptr.cast::<u8>(),
+                bytes.as_ptr().cast::<u8>(),
                 "not in place"
             );
 

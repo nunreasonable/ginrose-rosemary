@@ -192,7 +192,15 @@ unsafe extern "C" fn device_description(receiver: Id, _sel: Sel) -> Id {
             ))
         }
     };
-    let entries: [(&str, corefoundation::base::CFTypeRef); 4] = [
+    let string = |text: &str| {
+        // SAFETY: a fresh string this closure owns a reference to.
+        unsafe { corefoundation::api::CFAutorelease(foundation::string::from_str(text) as _) }
+    };
+    let entries: [(&str, corefoundation::base::CFTypeRef); 6] = [
+        // A string, "YES", on a Mac. Its presence is what marks a screen, and
+        // a caller such as Firefox skips a device without it.
+        ("NSDeviceIsScreen", string("YES")),
+        ("NSDeviceColorSpaceName", string(CALIBRATED_RGB)),
         ("NSScreenNumber", number(display as i64)),
         (
             // Pixels, which on a scaled display is the frame times the scale.
@@ -332,6 +340,17 @@ unsafe extern "C" fn depth(_receiver: Id, _sel: Sel) -> i32 {
 /// `NSWindowDepthTwentyfourBitRGB`. AppKit's own value, because a caller compares
 /// against the constant it imported.
 const WINDOW_DEPTH_24_BIT_RGB: i32 = 0x208;
+const WINDOW_DEPTH_64_BIT_RGB: i32 = 0x210;
+const WINDOW_DEPTH_128_BIT_RGB: i32 = 0x220;
+
+/// An `NSWindowDepth` is bits per sample in its low byte over a color space
+/// number: 1 for white, 2 for RGB.
+const DEPTH_BITS_MASK: i32 = 0xff;
+const DEPTH_SPACE_SHIFT: i32 = 8;
+const DEPTH_SPACE_WHITE: i32 = 1;
+const DEPTH_SPACE_RGB: i32 = 2;
+
+const CALIBRATED_RGB: &str = "NSCalibratedRGBColorSpace";
 
 /// `NSBitsPerSampleFromDepth`, `NSBitsPerPixelFromDepth`,
 /// `NSNumberOfColorComponents` and `NSPlanarFromDepth` for the one depth this
@@ -341,13 +360,23 @@ const WINDOW_DEPTH_24_BIT_RGB: i32 = 0x208;
 /// anything about it through these, and an unbound one leaves it dividing by a
 /// zero it got from nowhere.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSBitsPerSampleFromDepth(_depth: i32) -> isize {
-    8
+pub unsafe extern "C" fn NSBitsPerSampleFromDepth(depth: i32) -> isize {
+    (depth & DEPTH_BITS_MASK) as isize
 }
 
+/// Measured on a Mac: packed RGB without alpha at 8 bits a sample, and with
+/// alpha at 16 and 32.
+///
+/// FIXME (ACCURACY): the gray depths, whose answers on a Mac follow no
+/// pattern this could be written from, answer zero.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSBitsPerPixelFromDepth(_depth: i32) -> isize {
-    32
+pub unsafe extern "C" fn NSBitsPerPixelFromDepth(depth: i32) -> isize {
+    match depth {
+        WINDOW_DEPTH_24_BIT_RGB => 24,
+        WINDOW_DEPTH_64_BIT_RGB => 64,
+        WINDOW_DEPTH_128_BIT_RGB => 128,
+        _ => 0,
+    }
 }
 
 #[allow(non_snake_case)]
@@ -362,8 +391,13 @@ pub unsafe extern "C" fn NSPlanarFromDepth(_depth: i32) -> u8 {
 
 /// The color-space name associated with the RGB depth this runtime reports.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn NSColorSpaceFromDepth(_depth: i32) -> Id {
-    foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id
+pub unsafe extern "C" fn NSColorSpaceFromDepth(depth: i32) -> Id {
+    let name = match depth >> DEPTH_SPACE_SHIFT {
+        DEPTH_SPACE_WHITE => "NSCalibratedWhiteColorSpace",
+        DEPTH_SPACE_RGB => CALIBRATED_RGB,
+        _ => return std::ptr::null_mut(),
+    };
+    foundation::notification::name_object(name) as Id
 }
 
 /// Choose the sole window depth this backend exposes.
@@ -1285,6 +1319,32 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_describes_itself_as_a_screen() {
+        crate::bootstrap();
+        let screen = screen_for(0);
+        // SAFETY: a screen this crate made.
+        let description =
+            unsafe { device_description(screen, objc::sel::get("deviceDescription")) };
+        let key =
+            foundation::string::from_str("NSDeviceIsScreen") as corefoundation::base::CFTypeRef;
+        // SAFETY: a dictionary and a string key.
+        let value = unsafe { corefoundation::api::CFDictionaryGetValue(description as _, key) };
+        assert!(!value.is_null());
+    }
+
+    #[test]
+    fn depths_decode_as_appkit_measures_them() {
+        // SAFETY: plain functions of an integer.
+        unsafe {
+            assert_eq!(NSBitsPerPixelFromDepth(WINDOW_DEPTH_24_BIT_RGB), 24);
+            assert_eq!(NSBitsPerPixelFromDepth(WINDOW_DEPTH_64_BIT_RGB), 64);
+            assert_eq!(NSBitsPerSampleFromDepth(WINDOW_DEPTH_64_BIT_RGB), 16);
+            assert_eq!(NSBitsPerSampleFromDepth(WINDOW_DEPTH_128_BIT_RGB), 32);
+            assert!(NSColorSpaceFromDepth(0x308).is_null());
+        }
+    }
+
+    #[test]
     fn display_masks_are_limited_to_thirty_two_units() {
         let mut units = DisplayUnits::default();
         units.update(&(1..=33).collect::<Vec<_>>());
@@ -1493,10 +1553,31 @@ mod tests {
         Some(Recentring {
             window: 0,
             target: (420.0, 300.0),
+            local: (420.0, 300.0),
             at,
             moved: true,
             active: true,
+            held: at,
+            roamed: false,
         })
+    }
+
+    #[test]
+    fn releasing_the_last_button_ends_a_recentre() {
+        let _state = MouseState::take(true, camera_recentre(std::time::Instant::now()));
+        assert!(end_recentring_on_release((0.0, 0.0), 0));
+        assert!(!recentring(), "the recentre outlived the last button");
+    }
+
+    #[test]
+    fn releasing_one_of_two_buttons_keeps_a_recentre() {
+        let _state = MouseState::take(true, camera_recentre(std::time::Instant::now()));
+        let still_held = sdl3::mouse::mask(sdl3::mouse::LEFT);
+        assert!(!end_recentring_on_release((0.0, 0.0), still_held));
+        assert!(
+            recentring(),
+            "a release ended the recentre with a button down"
+        );
     }
 
     #[test]
@@ -1670,17 +1751,25 @@ fn forget_relative_warp() {
 struct Recentring {
     window: usize,
     target: (f32, f32),
+    /// `target` against the window's origin, so a hold follows a moved window.
+    local: (f32, f32),
     at: std::time::Instant,
     /// Real motion arrived since the warp to `target`: the next warp there
     /// takes back the user's movement rather than repeating a snap.
     moved: bool,
     active: bool,
+    /// The last physical hold, and whether real motion has come since.
+    held: std::time::Instant,
+    roamed: bool,
 }
 
 static RECENTRING: std::sync::Mutex<Option<Recentring>> = std::sync::Mutex::new(None);
 
 const RECENTRE_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
 const RECENTRE_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Each hold is a window-system round trip; one skipped here is caught up by
+/// the guest's next recentring warp.
+const RECENTRE_HOLD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
 
 fn same_point(a: (f32, f32), b: (f32, f32)) -> bool {
     (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5
@@ -1698,7 +1787,11 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
     let same = state.filter(|r| r.window == window as usize);
     match same {
         Some(r) if r.active && same_point(r.target, point) => {
-            *state = Some(Recentring { at: now, ..r });
+            let mut r = Recentring { at: now, ..r };
+            if r.roamed {
+                hold(&mut r, now);
+            }
+            *state = Some(r);
             return true;
         }
         // A warp anywhere else is a real one: the user has to see it.
@@ -1724,14 +1817,47 @@ fn recentre(window: sdl3::Window, point: (f32, f32)) -> bool {
         }
         _ => {}
     }
+    let origin = crate::window::global_position(window).unwrap_or((0, 0));
     *state = Some(Recentring {
         window: window as usize,
         target: point,
+        local: local_warp_point(point, origin),
         at: now,
         moved: false,
         active: false,
+        held: now,
+        roamed: false,
     });
     false
+}
+
+/// Put the physical cursor back on the recentre target after real motion in
+/// `window_id`. SDL's X11 relative mode leaves the pointer free, so without
+/// this the cursor roams during the drag and snaps back when it ends.
+pub(crate) fn hold_recentred_cursor(window_id: u32) {
+    let now = std::time::Instant::now();
+    let mut state = RECENTRING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(r) = state
+        .as_mut()
+        .filter(|r| r.active && sdl3::video::window_id(r.window as sdl3::Window) == window_id)
+    else {
+        return;
+    };
+    r.roamed = true;
+    if now - r.held >= RECENTRE_HOLD_INTERVAL {
+        hold(r, now);
+    }
+}
+
+/// A Wayland lock already holds the cursor still: only X11 needs the warp.
+fn hold(r: &mut Recentring, now: std::time::Instant) {
+    r.held = now;
+    r.roamed = false;
+    if !sdl3::video::is_x11() {
+        return;
+    }
+    let origin = crate::window::global_position(r.window as sdl3::Window).unwrap_or((0, 0));
+    sdl3::video::warp_mouse_global(r.local.0 + origin.0 as f32, r.local.1 + origin.1 as f32);
 }
 
 pub(crate) fn recentring() -> bool {
@@ -1758,10 +1884,22 @@ pub(crate) fn note_recentring_motion() {
 /// the cursor, in the window's coordinates, for the warp's echo to be dropped.
 /// True when it ended, with the pointer now at [`crate::event::pointer_position`].
 pub(crate) fn end_recentring_if_idle(from: (f32, f32)) -> bool {
+    end_recentring(from, RECENTRE_IDLE)
+}
+
+/// End recentring as the last button comes up, `buttons` being the SDL mask
+/// still held after the release: the cursor is held until then, and has to be
+/// free with the drag rather than once the guest's warps have gone idle.
+/// True when it ended, as for [`end_recentring_if_idle`].
+pub(crate) fn end_recentring_on_release(from: (f32, f32), buttons: u32) -> bool {
+    buttons == 0 && end_recentring(from, std::time::Duration::ZERO)
+}
+
+fn end_recentring(from: (f32, f32), idle: std::time::Duration) -> bool {
     let ended = {
         let mut state = RECENTRING.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
-            Some(r) if r.active && r.at.elapsed() > RECENTRE_IDLE => state.take(),
+            Some(r) if r.active && r.at.elapsed() >= idle => state.take(),
             _ => None,
         }
     };

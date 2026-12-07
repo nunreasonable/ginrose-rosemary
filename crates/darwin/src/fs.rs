@@ -1414,15 +1414,13 @@ unsafe fn volume_request(request: u64, data: *mut c_void) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "chdir" => chdir,
         "fsctl" => fsctl,
         "ffsctl" => ffsctl,
-        "getcwd" => getcwd,
         "unlink" => unlink,
         "unlinkat" => unlinkat,
         "rmdir" => rmdir,
-        "remove" => remove,
         "mkdir" => mkdir,
         "mkdirat" => mkdirat,
         "chmod" => chmod,
@@ -1431,7 +1429,6 @@ exports::exports! {
         "lchown" => lchown,
         "fchown" => fchown,
         "fchownat" => fchownat,
-        "lchflags" => lchflags,
         "fchflags" => fchflags,
         "undelete" => undelete,
         "truncate" => truncate,
@@ -1445,6 +1442,11 @@ exports::exports! {
         "renameat" => renameat,
         "symlink" => symlink,
         "symlinkat" => symlinkat,
+    }
+    functions in crate::library::SYSTEM_C {
+        "getcwd" => getcwd,
+        "remove" => remove,
+        "lchflags" => lchflags,
         "mkstemp" => mkstemp,
         "mkstemps" => mkstemps,
         "mkdtemp" => mkdtemp,

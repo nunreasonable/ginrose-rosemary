@@ -37,7 +37,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_ASL {
         "syslog" => syslog,
         "vsyslog" => darwin_vsyslog,
     }

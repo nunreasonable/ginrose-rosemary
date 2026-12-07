@@ -127,7 +127,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "warn" => warn,
         "warnc" => warnc,
         "warnx" => warnx,

@@ -76,7 +76,7 @@ crate::va_list! {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "sscanf" => crate::stdio::sscanf,
         "vsscanf" => crate::stdio::darwin_vsscanf,
         "swscanf" => swscanf,
@@ -89,6 +89,7 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "aarch64")]
     use std::ffi::c_char;
 
     fn narrowed(format: &std::ffi::CStr) -> Option<String> {

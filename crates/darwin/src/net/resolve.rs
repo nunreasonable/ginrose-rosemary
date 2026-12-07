@@ -487,7 +487,7 @@ unsafe extern "C" fn gethostbyaddr(addr: *const c_void, len: u32, af: i32) -> *m
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_INFO {
         "getaddrinfo" => getaddrinfo,
         "freeaddrinfo" => freeaddrinfo,
         "gai_strerror" => gai_strerror,
@@ -496,7 +496,7 @@ exports::exports! {
         "gethostbyname2" => gethostbyname2,
         "gethostbyaddr" => gethostbyaddr,
     }
-    constants {
+    constants in crate::library::SYSTEM_INFO {
         "h_errno" => H_ERRNO.as_ptr() as usize as u64,
     }
 }

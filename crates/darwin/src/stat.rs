@@ -36,8 +36,8 @@ impl DarwinTranslation<libc::stat> for Stat {
     fn to_host(&self) -> libc::stat {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         stat.st_dev = self.dev as _;
-        stat.st_mode = self.mode.into();
-        stat.st_nlink = self.nlink.into();
+        stat.st_mode = self.mode as _;
+        stat.st_nlink = self.nlink as _;
         stat.st_ino = self.ino;
         stat.st_uid = self.uid;
         stat.st_gid = self.gid;
@@ -50,7 +50,7 @@ impl DarwinTranslation<libc::stat> for Stat {
         stat.st_ctime_nsec = self.ctime.nsec;
         stat.st_size = self.size;
         stat.st_blocks = self.blocks;
-        stat.st_blksize = self.blksize.into();
+        stat.st_blksize = self.blksize as _;
         #[cfg(target_os = "macos")]
         {
             stat.st_birthtime = self.birthtime.sec;
@@ -1431,7 +1431,7 @@ pub extern "C" fn devname(_device: i32, _mode: i32) -> *const c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "stat" => stat_unsuffixed,
         // The `64` spellings are the 10.5-era names of the `$INODE64` layout,
         // still exported by libSystem. Unanswered here, they would reach the
@@ -1444,19 +1444,21 @@ exports::exports! {
         "fstatat" | "fstatat$INODE64" => fstatat,
         "statfs" | "statfs$INODE64" | "statfs64" => statfs,
         "fstatfs" | "fstatfs$INODE64" | "fstatfs64" => fstatfs,
-        "statvfs" => statvfs,
-        "fstatvfs" => fstatvfs,
-        "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
         "getfsstat" | "getfsstat$INODE64" => getfsstat,
-        "devname" => devname,
         "access" => access,
         "faccessat" => faccessat,
-        "realpath" => realpath,
         "readlink" => readlink,
         "readlinkat" => readlinkat,
         "open" => open,
         "open_dprotected_np" => open_dprotected_np,
         "openat" => openat,
+    }
+    functions in crate::library::SYSTEM_C {
+        "statvfs" => statvfs,
+        "fstatvfs" => fstatvfs,
+        "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
+        "devname" => devname,
+        "realpath" => realpath,
     }
 }
 
