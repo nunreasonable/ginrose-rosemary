@@ -2068,6 +2068,13 @@ unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
                 sdl3::video::gl_current_context(),
             );
         }
+        let view = context_of(receiver).view;
+        if !view.is_null() {
+            crate::backing::opengl_flushed(window, view);
+        }
+        if let Some(above) = crate::backing::above_opengl(window) {
+            chrome_blit::draw_above(window, &above);
+        }
         chrome_blit::draw(window);
         if sdl3::video::gl_current_window() == window {
             chrome_blit::mask_outside_logical_frame(drawable_window(context_of(receiver)), window);
@@ -2222,6 +2229,8 @@ mod chrome_blit {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_void};
 
+    use crate::backing::{AboveOpenGl, Rect};
+
     const READ_FRAMEBUFFER: u32 = 0x8CA8;
     const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
     const READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
@@ -2315,10 +2324,17 @@ mod chrome_blit {
         }
     }
 
-    /// The objects made in one context: a framebuffer does not travel
-    /// between contexts, so each thread's context has its own.
+    /// What a texture of this module's holds.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Drawn {
+        Chrome,
+        AboveView,
+    }
+
+    /// The objects made in one context for one picture: a framebuffer does not
+    /// travel between contexts, so each thread's context has its own.
     struct Cached {
-        context: usize,
+        key: (usize, Drawn),
         texture: u32,
         framebuffer: u32,
         size: (u32, u32),
@@ -2615,8 +2631,7 @@ mod chrome_blit {
         let Some((width, height)) = sdl3::video::window_size_in_pixels(window) else {
             return;
         };
-        static GL: std::sync::OnceLock<Option<Gl>> = std::sync::OnceLock::new();
-        let Some(gl) = GL.get_or_init(Gl::load) else {
+        let Some(gl) = gl() else {
             return;
         };
         // SAFETY: a current context, and entry points of its GL.
@@ -2627,9 +2642,75 @@ mod chrome_blit {
                 seal(gl, width, height, top, radius);
             }
             if let Some(chrome) = &chrome {
-                blit(gl, context as usize, chrome, height);
+                let image = Image {
+                    pixels: &chrome.pixels,
+                    width: chrome.width,
+                    height: chrome.height,
+                    generation: chrome.generation,
+                };
+                let whole = Rect {
+                    x: 0,
+                    y: 0,
+                    width: i64::from(chrome.width),
+                    height: i64::from(chrome.height),
+                };
+                blit(
+                    gl,
+                    (context as usize, Drawn::Chrome),
+                    image,
+                    (0, 0),
+                    &[whole],
+                    height,
+                );
             }
         }
+    }
+
+    /// Draw what is stacked above `window`'s OpenGL view into the current
+    /// context's default framebuffer.
+    pub(super) fn draw_above(window: sdl3::Window, above: &AboveOpenGl) {
+        let context = sdl3::video::gl_current_context();
+        if context.is_null() {
+            return;
+        }
+        let Some((_, height)) = sdl3::video::window_size_in_pixels(window) else {
+            return;
+        };
+        let Some(gl) = gl() else {
+            return;
+        };
+        let store = &above.store;
+        let image = Image {
+            pixels: &store.pixels,
+            width: store.width,
+            height: store.height,
+            generation: store.instance(),
+        };
+        // SAFETY: a current context, and entry points of its GL.
+        unsafe {
+            blit(
+                gl,
+                (context as usize, Drawn::AboveView),
+                image,
+                store.origin,
+                &above.covered,
+                height,
+            );
+        }
+    }
+
+    fn gl() -> Option<&'static Gl> {
+        static GL: std::sync::OnceLock<Option<Gl>> = std::sync::OnceLock::new();
+        GL.get_or_init(Gl::load).as_ref()
+    }
+
+    /// Premultiplied B, G, R, A pixels, top row first, which `generation`
+    /// tells apart from the picture's previous ones.
+    struct Image<'a> {
+        pixels: &'a [u8],
+        width: u32,
+        height: u32,
+        generation: u64,
     }
 
     /// Give the content below the chrome's `top` rows full alpha, and clear
@@ -2697,7 +2778,16 @@ mod chrome_blit {
         }
     }
 
-    unsafe fn blit(gl: &Gl, context: usize, chrome: &crate::decor::Pixels, window_height: i32) {
+    /// Copy `rects` of `image`, whose top-left pixel belongs at `at` in the
+    /// window, into the current context's default framebuffer.
+    unsafe fn blit(
+        gl: &Gl,
+        key: (usize, Drawn),
+        image: Image<'_>,
+        at: (i64, i64),
+        rects: &[Rect],
+        window_height: i32,
+    ) {
         let get = |name| {
             let mut value = 0;
             // SAFETY: a single-valued query into a local.
@@ -2720,7 +2810,7 @@ mod chrome_blit {
 
         let ready = CACHED.with(|cached| {
             let mut cached = cached.borrow_mut();
-            let at = match cached.iter().position(|c| c.context == context) {
+            let at = match cached.iter().position(|c| c.key == key) {
                 Some(at) => at,
                 None => {
                     let (mut texture, mut framebuffer) = (0, 0);
@@ -2730,7 +2820,7 @@ mod chrome_blit {
                         (gl.GenFramebuffers)(1, &mut framebuffer);
                     }
                     cached.push(Cached {
-                        context,
+                        key,
                         texture,
                         framebuffer,
                         size: (0, 0),
@@ -2745,7 +2835,7 @@ mod chrome_blit {
             unsafe {
                 (gl.BindTexture)(TEXTURE_2D, entry.texture);
                 (gl.BindFramebuffer)(READ_FRAMEBUFFER, entry.framebuffer);
-                if entry.generation != chrome.generation {
+                if entry.generation != image.generation {
                     (gl.BindBuffer)(PIXEL_UNPACK_BUFFER, 0);
                     (gl.PixelStorei)(UNPACK_ALIGNMENT, 4);
                     (gl.PixelStorei)(UNPACK_ROW_LENGTH, 0);
@@ -2757,14 +2847,14 @@ mod chrome_blit {
                         TEXTURE_2D,
                         0,
                         RGBA8,
-                        chrome.width as i32,
-                        chrome.height as i32,
+                        image.width as i32,
+                        image.height as i32,
                         0,
                         BGRA,
                         UNSIGNED_BYTE,
-                        chrome.pixels.as_ptr().cast(),
+                        image.pixels.as_ptr().cast(),
                     );
-                    if entry.size != (chrome.width, chrome.height) {
+                    if entry.size != (image.width, image.height) {
                         (gl.FramebufferTexture2D)(
                             READ_FRAMEBUFFER,
                             COLOR_ATTACHMENT0,
@@ -2772,9 +2862,9 @@ mod chrome_blit {
                             entry.texture,
                             0,
                         );
-                        entry.size = (chrome.width, chrome.height);
+                        entry.size = (image.width, image.height);
                     }
-                    entry.generation = chrome.generation;
+                    entry.generation = image.generation;
                 }
                 (gl.CheckFramebufferStatus)(READ_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE
             }
@@ -2786,21 +2876,25 @@ mod chrome_blit {
                 (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, 0);
                 (gl.Disable)(SCISSOR_TEST);
                 (gl.Disable)(FRAMEBUFFER_SRGB);
-                let (width, height) = (chrome.width as i32, chrome.height as i32);
-                // The store's first row is the top; GL's is the bottom, so the
-                // destination runs downwards to flip it.
-                (gl.BlitFramebuffer)(
-                    0,
-                    0,
-                    width,
-                    height,
-                    0,
-                    window_height,
-                    width,
-                    window_height - height,
-                    COLOR_BUFFER_BIT,
-                    NEAREST as u32,
-                );
+                // The image's first row is the top; GL's is the bottom, so
+                // the destination runs downwards to flip it.
+                for rect in rects {
+                    let (left, top) = (rect.x as i32, rect.y as i32);
+                    let (right, bottom) = (left + rect.width as i32, top + rect.height as i32);
+                    let (x, y) = (at.0 as i32, at.1 as i32);
+                    (gl.BlitFramebuffer)(
+                        left,
+                        top,
+                        right,
+                        bottom,
+                        x + left,
+                        window_height - (y + top),
+                        x + right,
+                        window_height - (y + bottom),
+                        COLOR_BUFFER_BIT,
+                        NEAREST as u32,
+                    );
+                }
             }
             if scissor {
                 (gl.Enable)(SCISSOR_TEST);

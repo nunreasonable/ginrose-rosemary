@@ -64,6 +64,11 @@ impl Store {
         self.generation
     }
 
+    /// Tells this store apart from every other, whatever their generations.
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
+    }
+
     /// What the store shows changed, and has to be presented again.
     fn touch(&mut self) {
         self.touch_region(Rect {
@@ -1884,6 +1889,14 @@ pub fn forget_window(sdl: sdl3::Window) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|(window, _)| *window != sdl as usize);
+    OPENGL_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(window, _)| *window != sdl as usize);
+    ABOVE_OPENGL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(window, _)| *window != sdl as usize);
 }
 
 /// Layers that have written their frames into a window's SDL surface
@@ -3469,7 +3482,10 @@ fn compose_window(window: Id) {
                 .any(|p| views.contains_key(&(p.view as usize)))
         }) || placed
             .iter()
-            .any(|p| crate::coreanimation::has_tree(crate::view::layer_of(p.view)));
+            .any(|p| crate::coreanimation::has_tree(crate::view::layer_of(p.view)))
+            // A GL window's overlays are drawn from what is composed here.
+            || (crate::window::draws_with_opengl(sdl)
+                && placed.iter().any(|p| overlaid.contains(&(p.view as usize))));
         if !drawn {
             return;
         }
@@ -3918,11 +3934,182 @@ fn blackout_software_exterior(
     }
 }
 
+/// What the views stacked above a window's OpenGL view show, for
+/// `-flushBuffer` to draw over each frame.
+pub(crate) struct AboveOpenGl {
+    /// Cropped to those views; its origin is the crop's place in the window.
+    pub(crate) store: Store,
+    /// The parts of the store to draw, relative to it.
+    pub(crate) covered: Vec<Rect>,
+}
+
+/// Each window's OpenGL view, as last flushed, by address.
+static OPENGL_VIEWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+static ABOVE_OPENGL: Mutex<Vec<(usize, std::sync::Arc<AboveOpenGl>)>> = Mutex::new(Vec::new());
+
+/// A frame of `view`'s is about to reach `sdl`'s window.
+pub(crate) fn opengl_flushed(sdl: sdl3::Window, view: Id) {
+    let entry = (sdl as usize, view as usize);
+    {
+        let mut views = OPENGL_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        if views.contains(&entry) {
+            return;
+        }
+        views.retain(|(window, _)| *window != entry.0);
+        views.push(entry);
+    }
+    // What is above the view may have been drawn before it was known.
+    present_again(sdl);
+}
+
+pub(crate) fn above_opengl(sdl: sdl3::Window) -> Option<std::sync::Arc<AboveOpenGl>> {
+    ABOVE_OPENGL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(window, _)| *window == sdl as usize)
+        .map(|(_, above)| std::sync::Arc::clone(above))
+}
+
+pub(crate) fn publish_above_opengl(sdl: sdl3::Window) {
+    let above = compose_above_opengl(sdl).map(std::sync::Arc::new);
+    let mut published = ABOVE_OPENGL.lock().unwrap_or_else(|e| e.into_inner());
+    published.retain(|(window, _)| *window != sdl as usize);
+    published.extend(above.map(|above| (sdl as usize, above)));
+}
+
+fn compose_above_opengl(sdl: sdl3::Window) -> Option<AboveOpenGl> {
+    // First, so it drops last: after every lock below is released.
+    let _owed = crate::coreanimation::defer_releases();
+    let view = OPENGL_VIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(window, _)| *window == sdl as usize)
+        .map(|(_, view)| *view)?;
+    let window = crate::window::window_for(sdl);
+    if window.is_null() {
+        return None;
+    }
+    let placed = place_tree(window, sdl);
+    let at = placed.iter().position(|p| p.view as usize == view)?;
+    let views = VIEW_STORES.lock().unwrap_or_else(|e| e.into_inner());
+    let overlays = OVERLAYS.lock().unwrap_or_else(|e| e.into_inner());
+    let overlay_of = |view: Id| {
+        overlays
+            .iter()
+            .find(|(id, _)| *id == view as usize)
+            .map(|(_, overlay)| overlay)
+    };
+    let drawn: Vec<&Placed> = placed[at + 1..]
+        .iter()
+        .filter(|p| {
+            !p.clip.is_empty()
+                && (views
+                    .as_ref()
+                    .is_some_and(|stores| stores.contains_key(&(p.view as usize)))
+                    || overlay_of(p.view).is_some()
+                    || crate::coreanimation::has_tree(crate::view::layer_of(p.view)))
+        })
+        .collect();
+    let bounds = drawn.iter().map(|p| p.clip).reduce(|a, b| a.union(&b))?;
+    let mut store = Store::new(
+        u32::try_from(bounds.width).ok()?,
+        u32::try_from(bounds.height).ok()?,
+    );
+    store.origin = (bounds.x, bounds.y);
+    let within = |rect: Rect| Rect {
+        x: rect.x - bounds.x,
+        y: rect.y - bounds.y,
+        ..rect
+    };
+    for p in drawn {
+        let (rect, clip) = (within(p.rect), within(p.clip));
+        use crate::coreanimation::{Pass, render};
+        render(p.view, &mut store, rect, clip, Pass::Background);
+        if let Some(source) = views
+            .as_ref()
+            .and_then(|stores| stores.get(&(p.view as usize)))
+        {
+            blend_at(&mut store, source, rect.x, rect.y, clip, p.alpha);
+        }
+        if let Some(overlay) = overlay_of(p.view) {
+            blend_overlay_clipped(
+                &mut store,
+                overlay,
+                rect.x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                rect.y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                rect.width.clamp(0, i64::from(u32::MAX)) as u32,
+                rect.height.clamp(0, i64::from(u32::MAX)) as u32,
+                clip,
+            );
+        }
+        render(p.view, &mut store, rect, clip, Pass::Sublayers);
+    }
+    let covered = take_covered(&mut store);
+    (!covered.is_empty()).then_some(AboveOpenGl { store, covered })
+}
+
+/// The rectangles of `store` that hide what is under them, whose pixels are
+/// made opaque.
+///
+/// FIXME (ACCURACY): a framebuffer blit cannot blend, so a pixel at least half
+/// opaque is drawn opaque and any other is left out.
+fn take_covered(store: &mut Store) -> Vec<Rect> {
+    const HALF_OPAQUE: u8 = 128;
+    let width = store.width as usize;
+    let mut done = Vec::new();
+    // Rectangles reaching the previous row, which an equal run extends.
+    let mut open: Vec<Rect> = Vec::new();
+    for (y, row) in store.pixels.chunks_exact_mut(width.max(1) * 4).enumerate() {
+        let mut runs: Vec<Rect> = Vec::new();
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if pixel[3] < HALF_OPAQUE {
+                continue;
+            }
+            pixel[3] = u8::MAX;
+            match runs.last_mut() {
+                Some(run) if run.x + run.width == x as i64 => run.width += 1,
+                _ => runs.push(Rect {
+                    x: x as i64,
+                    y: y as i64,
+                    width: 1,
+                    height: 1,
+                }),
+            }
+        }
+        for run in &mut runs {
+            if let Some(at) = open
+                .iter()
+                .position(|above| above.x == run.x && above.width == run.width)
+            {
+                let above = open.swap_remove(at);
+                run.y = above.y;
+                run.height = above.height + 1;
+            }
+        }
+        done.append(&mut open);
+        open = runs;
+    }
+    done.append(&mut open);
+    done
+}
+
 fn present_dirty() {
+    for window in present_dirty_stores() {
+        publish_above_opengl(window);
+    }
+}
+
+/// Present each changed store, and return the changed windows whose guest
+/// presents them with OpenGL instead.
+fn present_dirty_stores() -> Vec<sdl3::Window> {
     let presenter = *PRESENTER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut opengl = Vec::new();
     let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(stores) = stores.as_mut() else {
-        return;
+        return opengl;
     };
     for (&window, store) in stores
         .iter_mut()
@@ -3930,6 +4117,14 @@ fn present_dirty() {
     {
         let window = window as sdl3::Window;
         store.dirty = false;
+        // The guest's own GL context owns this window's surface; see
+        // [`crate::window::draws_with_opengl`]. Its flushes draw what is
+        // above its view, and the rest of the store is left unshown.
+        if crate::window::draws_with_opengl(window) {
+            presented_through_gpu(window, false);
+            opengl.push(window);
+            continue;
+        }
         let backing = store;
         let (composed, gpu_overlays) = compose(window, backing);
         let store = composed.as_ref().unwrap_or(backing);
@@ -3962,12 +4157,6 @@ fn present_dirty() {
         }
         // The dma-buf overlays are left out of this frame; `shows_dmabufs`
         // now says no, and their views send pixels from the next one.
-        // The guest's own GL context owns this window's surface; see
-        // [`crate::window::draws_with_opengl`]. There is nothing to fall back
-        // to, so the store is left unshown rather than taking the context away.
-        if crate::window::draws_with_opengl(window) {
-            continue;
-        }
         let transparent = sdl3::video::window_flags(window) & sdl3::video::flags::TRANSPARENT != 0;
         let chrome = crate::decor::pixels(window).filter(|_| transparent);
         // A layer that draws into the surface itself keeps its last frame
@@ -4048,6 +4237,7 @@ fn present_dirty() {
             rows > 0 && columns > 0
         });
     }
+    opengl
 }
 
 /// Give every pixel from row `from` down full alpha.
@@ -6769,6 +6959,31 @@ mod tests {
         );
         // One elsewhere leaves the hole as it was.
         assert_eq!(hole.subtract(&[rect(400, 0, 5, 5)]), [hole]);
+    }
+
+    #[test]
+    fn only_mostly_opaque_pixels_are_drawn_over_an_opengl_frame() {
+        let mut store = store_of(4, 3);
+        for (x, y, alpha) in [
+            (1, 0, 255),
+            (2, 0, 128),
+            (1, 1, 255),
+            (2, 1, 200),
+            (0, 2, 127),
+        ] {
+            store.pixels[(y * 4 + x) * 4 + 3] = alpha;
+        }
+        assert_eq!(
+            take_covered(&mut store),
+            [Rect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2
+            }]
+        );
+        assert_eq!(store.pixels[2 * 4 + 3], 255);
+        assert_eq!(store.pixels[8 * 4 + 3], 127);
     }
 
     #[test]

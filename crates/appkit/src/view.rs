@@ -4639,6 +4639,68 @@ mod tests {
         objc::arc::release(window);
     }
 
+    #[test]
+    fn an_overlay_above_an_opengl_view_is_composed_for_its_flushes() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let init: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect, u64, u64, u8) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let window = unsafe {
+            init(
+                window,
+                objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                rect(0.0, 0.0, 320.0, 240.0),
+                1,
+                2,
+                0,
+            )
+        };
+        let view = |frame| unsafe {
+            init_with_frame(
+                objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0),
+                objc::sel::get("initWithFrame:"),
+                frame,
+            )
+        };
+        let content = view(rect(0.0, 0.0, 320.0, 240.0));
+        let game = view(rect(0.0, 0.0, 320.0, 240.0));
+        let page = view(rect(40.0, 35.0, 30.0, 25.0));
+        let send: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            send(window, objc::sel::get("setContentView:"), content);
+            send(content, objc::sel::get("addSubview:"), game);
+            send(content, objc::sel::get("addSubview:"), page);
+        }
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        crate::backing::set_overlay(
+            page,
+            crate::backing::Overlay {
+                width: 1,
+                height: 1,
+                picture: crate::backing::Picture::Pixels(vec![1, 2, 3, 255]),
+            },
+        );
+        crate::backing::opengl_flushed(sdl, game);
+        crate::backing::publish_above_opengl(sdl);
+        let above = crate::backing::above_opengl(sdl).expect("the page is above the game");
+        let expected = crate::backing::placed_rect_for_tests(window, page).unwrap();
+        assert_eq!(above.store.origin, (expected.x, expected.y));
+        assert_eq!(&above.store.pixels[..4], &[1, 2, 3, 255]);
+        assert_eq!(above.covered.len(), 1);
+        crate::backing::remove_overlay(page);
+        crate::backing::publish_above_opengl(sdl);
+        assert!(crate::backing::above_opengl(sdl).is_none());
+        crate::backing::forget_window(sdl);
+        objc::arc::release(window);
+    }
+
     /// A drawable larger than its layer, under a gravity other than `resize`,
     /// reaches the compositor at its own size from where the gravity puts it,
     /// as the readback path presents it.
