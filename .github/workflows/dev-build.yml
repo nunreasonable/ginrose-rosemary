@@ -1,0 +1,87 @@
+name: dev-build
+
+# Every push to dev_production rebuilds Ginrose's Rosemary and replaces the
+# files of the dev-production pre-release, which Ginrose's "ginrose-rosemary
+# dev" source downloads. tools/ginrose/ is a copy of the build script and
+# symbol list of nunreasonable/ginrose, kept here so that this repository
+# builds on its own; keep it in step with that repository's tools/.
+on:
+  push:
+    branches: [dev_production]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie
+    steps:
+      # git, so that `rosemary --version` can name its commit.
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
+      - uses: actions/checkout@v7
+        with:
+          path: src
+      - run: src/tools/ginrose/build-rosemary.sh src out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rosemary-${{ matrix.arch }}
+          path: out/rosemary-ginrose-${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # A newer push cancels this run, so an older build never replaces a newer.
+    concurrency:
+      group: dev-publish
+      cancel-in-progress: true
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          cd files
+          chmod 755 rosemary-ginrose-*
+          sha256sum rosemary-ginrose-* > SHA256SUMS
+          date=$(date -u +%Y-%m-%d)
+          short=$(printf %.8s "$SHA")
+          {
+            echo "Not an official release. This is Ginrose's Rosemary as tested in games, still being watched before it goes further. It is replaced without notice whenever \`dev_production\` changes, and it can break."
+            echo
+            echo "Built on $date from [\`$short\`](https://github.com/$GH_REPO/commit/$SHA) of \`dev_production\`: upstream plus Ginrose's fixes, not yet in a Ginrose release."
+            echo
+            echo "It is for native Ginrose installs only; the Flatpak runs the Rosemary it comes with. In Ginrose's System tab, pick ginrose-rosemary dev and press Download. To go back, pick ginrose-rosemary."
+            echo
+            echo "Built for any x86-64-v2 CPU (x86_64) or any aarch64 CPU with the \`fullnative\` profile, needing glibc 2.39 or newer. Source: this tag (\`dev-production\`)."
+          } > ../body.md
+          cd ..
+          # The tag moves to the built commit; the release is created on the
+          # first run.
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev-production" -f sha="$SHA" -F force=true >/dev/null \
+            || gh api -X POST "repos/$GH_REPO/git/refs" -f ref=refs/tags/dev-production -f sha="$SHA" >/dev/null
+          if gh release view dev-production >/dev/null 2>&1; then
+            gh release edit dev-production --prerelease --title dev-production --notes-file body.md
+          else
+            gh release create dev-production --verify-tag --prerelease --title dev-production --notes-file body.md
+          fi
+          gh release upload dev-production files/* --clobber
