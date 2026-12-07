@@ -87,7 +87,11 @@ fn main() {
         .expect("MojoAL needs SDL3's development headers, found through pkg-config");
 
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let mut header = String::from("#include <SDL3/SDL.h>\n#include <SDL3/SDL_intrin.h>\n");
+    let mut header = String::from(
+        "#include <SDL3/SDL.h>\n#include <SDL3/SDL_intrin.h>\n\
+         #if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)\n\
+         #undef SDL_TARGETING\n#define SDL_TARGETING(x)\n#endif\n",
+    );
     let mut source = header.clone();
     let mut loads = String::new();
     for name in SDL_ENTRY_POINTS {
