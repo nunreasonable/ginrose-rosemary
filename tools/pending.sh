@@ -13,6 +13,7 @@
 # Needs git and an authenticated gh. Fetches into refs/pending/*, so it leaves
 # branches and remotes alone.
 set -eu
+cd "$(dirname "$0")/.."
 
 UPSTREAM=https://github.com/microlift/rosemary.git
 QUADRA=https://github.com/QuadraHQ/rosemary-fork.git
