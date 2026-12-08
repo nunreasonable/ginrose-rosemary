@@ -2205,8 +2205,10 @@ pub mod video {
             }
             let mut raw = super::Event::default();
             // Polling pumps, and dispatching configure and frame events can
-            // commit a window.
-            let commits = crate::compositor::guard();
+            // commit a window. Never waited for: while another thread presents,
+            // SDL keeps the events for the next turn, rather than the game's
+            // frame waiting out a present the driver may block in.
+            let commits = crate::compositor::try_guard()?;
             // SAFETY: a writable event of SDL's own size.
             let polled = unsafe { poll(&mut raw) };
             drop(commits);
