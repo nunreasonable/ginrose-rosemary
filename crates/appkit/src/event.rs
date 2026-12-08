@@ -416,6 +416,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // title bar's close button is on a Mac: `-performClose:`, so the
         // delegate may refuse and `-close` does the rest.
         Event::WindowClosed { window } => {
+            crate::button::forget_delivered();
             crate::screen::release_relative_pointer(window);
             LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
                 captures.remove(&window);
@@ -549,6 +550,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // Control may be let go where this pump never hears of it.
             if !gained {
                 leave_edit_chord(0);
+                crate::button::forget_delivered();
                 LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
                     captures.remove(&window);
                 });
@@ -743,6 +745,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if crate::window::drag_moved() {
                 return;
             }
+            let buttons = crate::button::with_delivered(buttons);
             let held = crate::button::held(buttons);
             // A disassociated pointer reports the deltas and none of the
             // movement: the location a guest reads back is where the cursor was
@@ -815,11 +818,13 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // A release consumed by chrome must still end any previous
                 // guest capture; otherwise later motion could leak past the edge.
                 if !down {
+                    crate::button::note_delivered(button, false);
                     capture_mouse_button(id, button, false, false);
                     crate::dragging::release_unreported(crate::button::number(button));
                 }
                 return;
             }
+            crate::button::note_delivered(button, down);
             let kind = crate::button::event_kind(button, down);
             // The release ends a window drag. The event is still delivered: a
             // guest that started the drag from its own `-mouseDown:` is holding

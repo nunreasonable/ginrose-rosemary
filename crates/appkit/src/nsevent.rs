@@ -410,7 +410,8 @@ unsafe extern "C" fn mouse_location(_class: Id, _sel: Sel) -> NSPoint {
 /// `+[NSEvent pressedMouseButtons]`: the buttons held right now, asked of the
 /// window system for the same reason `+mouseLocation` is.
 unsafe extern "C" fn pressed_mouse_buttons(_class: Id, _sel: Sel) -> u64 {
-    sdl3::video::global_mouse_state().map_or(0, |(_, _, mask)| crate::button::pressed_mask(mask))
+    let mask = sdl3::video::global_mouse_state().map_or(0, |(_, _, mask)| mask);
+    crate::button::pressed_mask(crate::button::with_delivered(mask))
 }
 
 /// `+[NSEvent enterExitEventWithType:location:modifierFlags:timestamp:

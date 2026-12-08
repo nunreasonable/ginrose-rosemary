@@ -47,6 +47,32 @@ pub fn dragged_kind(button: Option<u8>) -> u64 {
     }
 }
 
+/// Buttons whose press was delivered and whose release was not, as an SDL mask.
+static DELIVERED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record a press or release delivered to the program.
+pub fn note_delivered(button: u8, down: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match down {
+        true => DELIVERED.fetch_or(mouse::mask(button), Relaxed),
+        false => DELIVERED.fetch_and(!mouse::mask(button), Relaxed),
+    };
+}
+
+/// Forget every delivered press, for a window that lost the pointer's buttons
+/// to another one or went away.
+pub fn forget_delivered() {
+    DELIVERED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `mask`, with the presses delivered and not yet released.
+///
+/// SDL sometimes reports a motion with no buttons while one it reported
+/// pressed is still down; AppKit's drag lasts from the press to the release.
+pub fn with_delivered(mask: u32) -> u32 {
+    mask | DELIVERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The lowest button held in an `SDL_GetMouseState` mask, as SDL numbers them.
 ///
 /// A drag carries one button, and AppKit's choice for several at once is the
@@ -59,6 +85,18 @@ pub fn held(mask: u32) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivered_press_holds_until_its_release() {
+        forget_delivered();
+        note_delivered(mouse::RIGHT, true);
+        assert_eq!(held(with_delivered(0)), Some(mouse::RIGHT), "SDL's empty mask mid-drag");
+        note_delivered(mouse::RIGHT, false);
+        assert_eq!(held(with_delivered(0)), None);
+        note_delivered(mouse::LEFT, true);
+        forget_delivered();
+        assert_eq!(with_delivered(0), 0, "focus loss ends every press");
+    }
 
     /// The swap this module exists for.
     #[test]
