@@ -22,7 +22,14 @@ fn hold_same_batch_release(
     event: sdl3::video::Event,
     pressed: &mut Vec<(u32, u32)>,
 ) -> Option<sdl3::video::Event> {
-    let sdl3::video::Event::Key { window, scancode, down, repeat, .. } = event else {
+    let sdl3::video::Event::Key {
+        window,
+        scancode,
+        down,
+        repeat,
+        ..
+    } = event
+    else {
         return Some(event);
     };
     let mut held = HELD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
@@ -32,7 +39,9 @@ fn hold_same_batch_release(
         .any(|e| matches!(e, sdl3::video::Event::Key { window: w, scancode: s, .. } if (*w, *s) == (window, scancode)));
     if key_held || (!down && pressed.contains(&(window, scancode))) {
         if tracing() && !key_held {
-            eprintln!("rosemary: input: key {scancode} released in the batch that pressed it; held for a frame");
+            eprintln!(
+                "rosemary: input: key {scancode} released in the batch that pressed it; held for a frame"
+            );
         }
         held.push(event);
         FRAME_SINCE_HOLD.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2776,7 +2785,14 @@ mod held_key_tests {
     use sdl3::video::Event;
 
     fn key(scancode: u32, down: bool) -> Event {
-        Event::Key { window: 1, scancode, key: 0, modifiers: 0, down, repeat: false }
+        Event::Key {
+            window: 1,
+            scancode,
+            key: 0,
+            modifiers: 0,
+            down,
+            repeat: false,
+        }
     }
 
     #[test]

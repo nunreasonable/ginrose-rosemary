@@ -775,18 +775,33 @@ mod layout_tests {
     #[test]
     fn symbols_follow_the_layout_and_letters_keep_their_place() {
         // ABNT2: the key beside Right Shift types `/`, the US slash key `;`.
-        assert_eq!(key_code(scancode::INTERNATIONAL1, '/' as u32, 0), vk::ANSI_SLASH);
+        assert_eq!(
+            key_code(scancode::INTERNATIONAL1, '/' as u32, 0),
+            vk::ANSI_SLASH
+        );
         assert_eq!(key_code(scancode::SLASH, ';' as u32, 0), vk::ANSI_SEMICOLON);
         // AZERTY: the key in W's place types `z`, and stays W.
         assert_eq!(key_code(scancode::W, 'z' as u32, 0), vk::ANSI_W);
         // The numpad's slash is slash too; its digits keep their place.
-        assert_eq!(key_code(scancode::KP_DIVIDE, (1 << 30) | scancode::KP_DIVIDE, 0), vk::ANSI_SLASH);
-        assert_eq!(key_code(scancode::KP_1, (1 << 30) | scancode::KP_1, 0), virtual_key(scancode::KP_1));
+        assert_eq!(
+            key_code(scancode::KP_DIVIDE, (1 << 30) | scancode::KP_DIVIDE, 0),
+            vk::ANSI_SLASH
+        );
+        assert_eq!(
+            key_code(scancode::KP_1, (1 << 30) | scancode::KP_1, 0),
+            virtual_key(scancode::KP_1)
+        );
         // The numpad types its characters, as a Mac's does.
-        assert_eq!(characters(scancode::KP_DIVIDE, (1 << 30) | scancode::KP_DIVIDE), "/");
+        assert_eq!(
+            characters(scancode::KP_DIVIDE, (1 << 30) | scancode::KP_DIVIDE),
+            "/"
+        );
         assert_eq!(characters(scancode::KP_7, (1 << 30) | scancode::KP_7), "7");
         // A key typing nothing the table knows keeps its place.
-        assert_eq!(key_code(scancode::SEMICOLON, 'ç' as u32, 0), virtual_key(scancode::SEMICOLON));
+        assert_eq!(
+            key_code(scancode::SEMICOLON, 'ç' as u32, 0),
+            virtual_key(scancode::SEMICOLON)
+        );
     }
 }
 

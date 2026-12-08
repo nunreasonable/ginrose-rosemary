@@ -346,7 +346,10 @@ pub(crate) fn coalesced(older: Id, newer: Id) -> Option<Id> {
     let (old, new) = (fields_of(older)?, fields_of(newer)?);
     let motion = matches!(
         new.kind,
-        kind::MOUSE_MOVED | kind::LEFT_MOUSE_DRAGGED | kind::RIGHT_MOUSE_DRAGGED | kind::OTHER_MOUSE_DRAGGED
+        kind::MOUSE_MOVED
+            | kind::LEFT_MOUSE_DRAGGED
+            | kind::RIGHT_MOUSE_DRAGGED
+            | kind::OTHER_MOUSE_DRAGGED
     );
     if !motion
         || old.kind != new.kind
@@ -357,7 +360,10 @@ pub(crate) fn coalesced(older: Id, newer: Id) -> Option<Id> {
     {
         return None;
     }
-    let delta = NSPoint { x: old.delta.x + new.delta.x, y: old.delta.y + new.delta.y };
+    let delta = NSPoint {
+        x: old.delta.x + new.delta.x,
+        y: old.delta.y + new.delta.y,
+    };
     Some(make(Fields { delta, ..new }))
 }
 
@@ -792,10 +798,28 @@ mod tests {
         assert_eq!(merged.location, NSPoint { x: 5.0, y: 0.0 });
         assert_eq!(merged.delta, NSPoint { x: 5.0, y: 2.0 });
 
-        let moved = make(Fields { kind: kind::MOUSE_MOVED, ..Fields::default() });
-        assert!(coalesced(drag(1.0, 2.0), moved).is_none(), "a different kind keeps its place");
-        let key = make(Fields { kind: kind::KEY_DOWN, ..Fields::default() });
-        assert!(coalesced(key, make(Fields { kind: kind::KEY_DOWN, ..Fields::default() })).is_none());
+        let moved = make(Fields {
+            kind: kind::MOUSE_MOVED,
+            ..Fields::default()
+        });
+        assert!(
+            coalesced(drag(1.0, 2.0), moved).is_none(),
+            "a different kind keeps its place"
+        );
+        let key = make(Fields {
+            kind: kind::KEY_DOWN,
+            ..Fields::default()
+        });
+        assert!(
+            coalesced(
+                key,
+                make(Fields {
+                    kind: kind::KEY_DOWN,
+                    ..Fields::default()
+                })
+            )
+            .is_none()
+        );
     }
 
     /// Shift and Option change what a key types; Command does not, and a

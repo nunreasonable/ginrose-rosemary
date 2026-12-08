@@ -2215,7 +2215,11 @@ pub mod video {
             return;
         };
         let lag = now.saturating_sub(e.timestamp) as f64 / 1e6;
-        eprintln!("rosemary: input: key {} {} read {lag:.1}ms after SDL stamped it", e.scancode, if e.down { "down" } else { "up" });
+        eprintln!(
+            "rosemary: input: key {} {} read {lag:.1}ms after SDL stamped it",
+            e.scancode,
+            if e.down { "down" } else { "up" }
+        );
     }
 
     thread_local! {
@@ -2231,7 +2235,10 @@ pub mod video {
             (true, None) => since.set(Some(std::time::Instant::now())),
             (false, Some(start)) => {
                 since.set(None);
-                eprintln!("rosemary: input: events waited {:.1}ms for a present", start.elapsed().as_secs_f64() * 1000.0);
+                eprintln!(
+                    "rosemary: input: events waited {:.1}ms for a present",
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
             }
             _ => {}
         });

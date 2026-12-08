@@ -31,8 +31,8 @@ pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
     make_with(name, move || body)
 }
 
-/// [`make`] with a body built only once its memory exists, so that a large one
-/// - an encoder's binding tables are kilobytes - is written straight into the
+/// [`make`] with a body built only once its memory exists, so that a large one,
+/// such as an encoder's kilobytes of binding tables, is written straight into the
 /// instance rather than built elsewhere and copied in.
 pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
     let class = objc::class::lookup(name).expect("Metal is bootstrapped");

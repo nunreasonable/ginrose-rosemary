@@ -90,7 +90,11 @@ mod tests {
     fn a_delivered_press_holds_until_its_release() {
         forget_delivered();
         note_delivered(mouse::RIGHT, true);
-        assert_eq!(held(with_delivered(0)), Some(mouse::RIGHT), "SDL's empty mask mid-drag");
+        assert_eq!(
+            held(with_delivered(0)),
+            Some(mouse::RIGHT),
+            "SDL's empty mask mid-drag"
+        );
         note_delivered(mouse::RIGHT, false);
         assert_eq!(held(with_delivered(0)), None);
         note_delivered(mouse::LEFT, true);

@@ -1179,7 +1179,10 @@ pub(crate) fn enqueue_input(event: Id) {
         return;
     }
     let mut queue = posted_events();
-    if let Some(merged) = queue.back().and_then(|&last| crate::nsevent::coalesced(last as Id, event)) {
+    if let Some(merged) = queue
+        .back()
+        .and_then(|&last| crate::nsevent::coalesced(last as Id, event))
+    {
         objc::arc::release(queue.pop_back().expect("just seen") as Id);
         queue.push_back(objc::arc::retain(merged) as usize);
         return;
