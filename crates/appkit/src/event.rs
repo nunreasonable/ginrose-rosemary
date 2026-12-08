@@ -42,7 +42,7 @@ pub fn pump(app: Id) -> bool {
     crate::dragging::run_pending();
     crate::application::check_last_window_closed();
     if window_system_due {
-        crate::backing::pump();
+        crate::backing::pump_if_due(delivered);
     }
     delivered
 }

@@ -43,8 +43,12 @@ mod sends {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-    /// log2 of the entry count.
-    pub(super) const BITS: u32 = 12;
+    /// log2 of the entry count. A game sends to thousands of distinct
+    /// (class, selector) pairs a frame, and one entry per index means two hot
+    /// pairs on the same index evict each other on every send: at 4096 entries
+    /// the refills were a measurable share of a game's main thread. 32768
+    /// entries is one MiB of table.
+    pub(super) const BITS: u32 = 15;
     /// Fibonacci hashing keeps the product's top bits, so the multiplier has
     /// to span all 64: a 32-bit one maps keys less than ~2^21 apart, as
     /// interned selectors and neighbouring classes are, to the same entry.
@@ -1070,18 +1074,37 @@ mod tests {
         unsafe { *(object as *const usize) }
     }
 
+    /// Selectors of one image sit within a few KiB of each other; sends to one
+    /// class with neighbouring selectors must not share entries.
+    #[test]
+    fn neighbouring_selectors_spread_over_the_table() {
+        let class = 0x6000_0123_4560_usize;
+        let base = 0x1_0040_0000_usize;
+        let mut seen: Vec<usize> = (0..64).map(|i| sends::index(class, base + i * 16)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert!(seen.len() >= 60, "{} distinct entries of 64", seen.len());
+    }
+
     #[test]
     fn a_cached_send_follows_a_replaced_implementation() {
         let sel = crate::sel::get("rosemaryCachedAnswer");
         let class = class_answering(c"RosemaryCachedSendReplaced", sel, answer_one);
         let instance = crate::object::create_instance(class, 0);
-        assert_eq!(send_answer(instance, sel), 1);
-        assert_eq!(send_answer(instance, sel), 1);
-        if cfg!(target_arch = "x86_64") {
-            assert_eq!(
-                sends::cached(isa(instance), sel as usize),
-                Some(answer_one as *const () as usize)
-            );
+        // Another test registering a class meanwhile empties the cache, so it
+        // is asked only of sends no registration came between.
+        loop {
+            let generation = crate::class::generation();
+            assert_eq!(send_answer(instance, sel), 1);
+            assert_eq!(send_answer(instance, sel), 1);
+            let cached = sends::cached(isa(instance), sel as usize);
+            if crate::class::generation() != generation {
+                continue;
+            }
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(cached, Some(answer_one as *const () as usize));
+            }
+            break;
         }
         class.replace_method(sel, answer_two as crate::class::Imp, c"Q16@0:8");
         assert_eq!(send_answer(instance, sel), 2);
