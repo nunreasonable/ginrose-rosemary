@@ -536,12 +536,30 @@ pub fn scancode_of(vk: u16) -> Option<u32> {
         .map(|(scancode, _)| *scancode)
 }
 
-/// The key code a key event reports. Symbols follow the layout, so the key
-/// that types `/` is slash wherever it sits (ABNT2 has it beside Right Shift);
-/// letters and everything else keep their place, as a Mac's do, so movement
-/// keys stay where they are on AZERTY and QWERTZ. AltGr's symbols count too
-/// (ABNT2 types `/` with AltGr+Q); Shift's do not, its key is the unshifted one.
+/// `ROSEMARY_SYMBOLS_BY_LAYOUT=1`: symbol keys report what they type, not
+/// their place.
+pub const SYMBOLS_BY_LAYOUT_ENV: &str = "ROSEMARY_SYMBOLS_BY_LAYOUT";
+
+/// The key code a key event reports: the key's place, as on a Mac, unless
+/// symbols follow the layout.
 pub fn key_code(scancode: u32, key: u32, sdl_modifiers: u16) -> u16 {
+    #[static_init::dynamic]
+    static BY_LAYOUT: bool = std::env::var_os(SYMBOLS_BY_LAYOUT_ENV).is_some_and(|v| v != "0");
+
+    match *BY_LAYOUT {
+        true => layout_key_code(scancode, key, sdl_modifiers),
+        false => virtual_key(scancode),
+    }
+}
+
+/// Symbols follow the layout, so the key that types `/` is slash wherever it
+/// sits (ABNT2 has it beside Right Shift); letters and everything else keep
+/// their place, so movement keys stay where they are on AZERTY and QWERTZ.
+/// AltGr's symbols count too (ABNT2 types `/` with AltGr+Q); Shift's do not,
+/// its key is the unshifted one.
+/// FIXME (ACCURACY): a Mac reports the key's place for symbols too; this is
+/// for players used to the symbol, not the place, opening a game's chat.
+fn layout_key_code(scancode: u32, key: u32, sdl_modifiers: u16) -> u16 {
     let key = match sdl_modifiers & keymod::MODE {
         0 => key,
         _ => typed_key(scancode, key, sdl_modifiers & !keymod::SHIFT),
@@ -773,22 +791,31 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn symbol_keys_keep_their_place_by_default() {
+        // ABNT2: the US slash place types `;` and still reports slash.
+        assert_eq!(virtual_key(scancode::SLASH), vk::ANSI_SLASH);
+    }
+
+    #[test]
     fn symbols_follow_the_layout_and_letters_keep_their_place() {
         // ABNT2: the key beside Right Shift types `/`, the US slash key `;`.
         assert_eq!(
-            key_code(scancode::INTERNATIONAL1, '/' as u32, 0),
+            layout_key_code(scancode::INTERNATIONAL1, '/' as u32, 0),
             vk::ANSI_SLASH
         );
-        assert_eq!(key_code(scancode::SLASH, ';' as u32, 0), vk::ANSI_SEMICOLON);
+        assert_eq!(
+            layout_key_code(scancode::SLASH, ';' as u32, 0),
+            vk::ANSI_SEMICOLON
+        );
         // AZERTY: the key in W's place types `z`, and stays W.
-        assert_eq!(key_code(scancode::W, 'z' as u32, 0), vk::ANSI_W);
+        assert_eq!(layout_key_code(scancode::W, 'z' as u32, 0), vk::ANSI_W);
         // The numpad's slash is slash too; its digits keep their place.
         assert_eq!(
-            key_code(scancode::KP_DIVIDE, (1 << 30) | scancode::KP_DIVIDE, 0),
+            layout_key_code(scancode::KP_DIVIDE, (1 << 30) | scancode::KP_DIVIDE, 0),
             vk::ANSI_SLASH
         );
         assert_eq!(
-            key_code(scancode::KP_1, (1 << 30) | scancode::KP_1, 0),
+            layout_key_code(scancode::KP_1, (1 << 30) | scancode::KP_1, 0),
             virtual_key(scancode::KP_1)
         );
         // The numpad types its characters, as a Mac's does.
@@ -799,7 +826,7 @@ mod layout_tests {
         assert_eq!(characters(scancode::KP_7, (1 << 30) | scancode::KP_7), "7");
         // A key typing nothing the table knows keeps its place.
         assert_eq!(
-            key_code(scancode::SEMICOLON, 'ç' as u32, 0),
+            layout_key_code(scancode::SEMICOLON, 'ç' as u32, 0),
             virtual_key(scancode::SEMICOLON)
         );
     }
