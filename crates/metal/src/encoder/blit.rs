@@ -84,6 +84,7 @@ pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, re
         .src_offset(0)
         .dst_offset(offset)
         .size(length);
+    encoder.track_copy(Operand::Buffer, Operand::Buffer);
     // SAFETY: recording into this command buffer.
     encoder.record_named("blit synchronizeResource", || unsafe {
         command

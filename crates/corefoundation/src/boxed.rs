@@ -20,25 +20,15 @@ struct Body<T> {
 /// Register a class whose instances hold a `T`, with a `-dealloc` that gives
 /// the contents back. `is_type` is [`crate::base::register`]'s.
 ///
-/// Each instance keeps its reference count in a word after the body, as
-/// Metal's objects do: arrays, dictionaries and the like are retained and
-/// released constantly, and the runtime's shared table took a lock for each.
-/// Only [`make`] (or the runtime's own allocation, zeroed) makes an instance,
-/// and no literal in an image has one of these classes, which is what
-/// [`Class::count_inline`] requires. A subclass, a guest's included, keeps
-/// counting in the table.
+/// Counted inline: arrays, dictionaries and the like are retained and
+/// released constantly. See [`crate::base::register_counted_inline`].
 pub fn register<T: 'static>(
     name: &'static std::ffi::CStr,
     superclass: Option<&'static Class>,
     is_type: bool,
 ) -> &'static Class {
-    let fresh = objc::class::lookup(name).is_none();
-    let word = size_of::<usize>();
-    let size = size_of::<Body<T>>().next_multiple_of(word) + word;
-    let class = crate::base::register(name, superclass, size, is_type);
-    if fresh && class.instance_size() == size {
-        class.count_inline();
-    }
+    let class =
+        crate::base::register_counted_inline(name, superclass, size_of::<Body<T>>(), is_type);
     unsafe extern "C" fn dealloc<T>(receiver: Id, _sel: objc::sel::Sel) {
         // SAFETY: `-dealloc` is reached with the last reference gone, and the
         // receiver is a `Body<T>` whose `contents` came from `Box::into_raw`.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::constants::{MTL_STORAGE_MODE_MANAGED, MTL_STORAGE_MODE_PRIVATE, storage_mode};
 use std::sync::Mutex;
 
 /// Every `MTLBuffer` made and destroyed, with its
@@ -11,16 +12,10 @@ pub(super) fn tracing_buffers() -> bool {
     *ON
 }
 
-/// `MTLStorageModePrivate`, as `MTLResourceOptions` carries it in bits 4-7.
-const STORAGE_MODE_PRIVATE: u64 = 2;
-/// `MTLStorageModeManaged`.
-const STORAGE_MODE_MANAGED: u64 = 1;
-
-/// The device's own copy of a managed buffer. On an adapter without unified
-/// memory, which is what this device reports, Metal keeps a managed buffer
-/// twice: the CPU writes one and `-didModifyRange:` says what to carry to the
-/// other, which the device reads from its own memory rather than across the
-/// bus on every use.
+/// The device's own copy of a managed buffer. On a device without unified
+/// memory Metal keeps a managed buffer twice: the CPU writes one and
+/// `-didModifyRange:` says what to carry to the other, which the device reads
+/// from its own memory rather than across the bus on every use.
 pub(crate) struct Mirror {
     buffer: GpuBuffer,
     /// What of `buffer` is older than the CPU's copy, as `start..end`.
@@ -42,12 +37,12 @@ fn mark_modified(receiver: Id, start: u64, end: u64) {
     if start >= end {
         return;
     }
-    let mut stale = mirror.stale.lock().expect("stale range");
+    let mut stale = mirror.stale.lock().unwrap_or_else(|e| e.into_inner());
     match stale.as_mut() {
         Some(range) => *range = (range.0.min(start), range.1.max(end)),
         None => {
             *stale = Some((start, end));
-            MODIFIED.lock().expect("modified buffers").push((
+            MODIFIED.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(body.gpu) as usize,
                 objc::arc::retain(receiver) as usize,
             ));
@@ -59,7 +54,7 @@ fn mark_modified(receiver: Id, start: u64, end: u64) {
 /// reference taken when it was marked, which the caller now owns.
 pub(crate) fn take_modified(gpu: &Gpu) -> Vec<Id> {
     let key = std::ptr::from_ref(gpu) as usize;
-    let mut modified = MODIFIED.lock().expect("modified buffers");
+    let mut modified = MODIFIED.lock().unwrap_or_else(|e| e.into_inner());
     let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *modified)
         .into_iter()
         .partition(|(owner, _)| *owner == key);
@@ -91,7 +86,7 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
             crate::live_buffers(1)
         );
     }
-    let private = (options >> 4) & 0xf == STORAGE_MODE_PRIVATE;
+    let private = storage_mode(options) == MTL_STORAGE_MODE_PRIVATE;
     let host = match private {
         true => None,
         false => gpu.create_host_pages(length as u64),
@@ -118,7 +113,8 @@ pub(crate) fn new_buffer(gpu: &'static Gpu, length: usize, options: u64, fill: g
         },
     };
     let buffer = wrap_buffer(gpu, inner, options, host);
-    if !buffer.is_null() && (options >> 4) & 0xf == STORAGE_MODE_MANAGED {
+    if !buffer.is_null() && !gpu.unified_memory && storage_mode(options) == MTL_STORAGE_MODE_MANAGED
+    {
         match gpu.create_private_buffer(length as u64, gpu::Fill::Overwritten) {
             Ok(copy) => {
                 // SAFETY: a buffer this call just made.
@@ -145,7 +141,7 @@ pub(crate) fn wrap_buffer(
 ) -> Id {
     let length = inner.length as usize;
     crate::account(length as i64);
-    if (options >> 4) & 0xf != STORAGE_MODE_PRIVATE {
+    if storage_mode(options) != MTL_STORAGE_MODE_PRIVATE {
         crate::add_shared_buffer_bytes(length as u64);
     }
     crate::stats::count(crate::stats::Counter::BuffersCreated);
@@ -208,7 +204,11 @@ impl Buffer {
     /// the caller carries it over.
     pub(crate) fn take_stale(&self) -> Option<(vk::Buffer, u64, u64)> {
         let mirror = self.mirror.as_ref()?;
-        let (start, end) = mirror.stale.lock().expect("stale range").take()?;
+        let (start, end) = mirror
+            .stale
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
         Some((mirror.buffer.buffer, start, end))
     }
 }
@@ -225,7 +225,7 @@ pub(super) unsafe extern "C" fn buffer_length(receiver: Id, _sel: Sel) -> usize 
 
 pub(super) unsafe extern "C" fn buffer_storage_mode(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    (unsafe { object::body::<Buffer>(receiver) }.options >> 4) & 0xf
+    storage_mode(unsafe { object::body::<Buffer>(receiver) }.options)
 }
 
 /// `-[MTLBuffer dealloc]`.

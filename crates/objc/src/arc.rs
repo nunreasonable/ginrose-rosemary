@@ -43,40 +43,66 @@ fn os_object_refcount(object: Id) -> Option<&'static OsObjectRefcount> {
     std::ptr::eq(class, crate::class::os_object_class()).then_some(refcount)
 }
 
-/// Where `object` of a class counted inline keeps its extra references.
-fn inline_count<'a>(
-    object: Id,
-    class: Option<&'static crate::class::Class>,
-) -> Option<&'a AtomicUsize> {
-    let offset = class?.inline_count_offset()?;
-    // SAFETY: `count_inline`'s contract: every instance of the class was made
-    // by `create_instance`, at least `offset` plus one word long, and the word
-    // is aligned because the instance size is a whole number of words.
+/// The word `object` keeps its extra references in, if its class counts
+/// inline. See [`crate::class::Class::count_inline`].
+#[inline]
+fn inline_count<'a>(object: Id) -> Option<&'a AtomicUsize> {
+    // SAFETY: a live object, whose first word is the `isa`.
+    let class = unsafe { crate::object::class_of(object) }?;
+    inline_count_in(object, class)
+}
+
+/// [`inline_count`], for `object` as an instance of `class`.
+#[inline]
+fn inline_count_in<'a>(object: Id, class: &crate::class::Class) -> Option<&'a AtomicUsize> {
+    let offset = class.inline_count_offset()?;
+    // SAFETY: `count_inline`'s contract: the instance is at least `offset`
+    // plus one word long, and the word is aligned because the instance size
+    // is a whole number of words.
     Some(unsafe { &*((object as *mut u8).add(offset) as *const AtomicUsize) })
 }
 
-/// `object`'s class, if `object` is one this runtime counts at all.
-fn counted_class(object: Id) -> Option<&'static crate::class::Class> {
-    // SAFETY: a live object, whose first word is the `isa`.
-    unsafe { crate::object::class_of(object) }
+/// Add a reference to an object counted in `word`.
+#[inline]
+fn retain_inline(object: Id, word: &AtomicUsize) {
+    if word.fetch_add(1, Ordering::Relaxed) == usize::MAX && crate::debug::enabled() {
+        crate::fail!("objc debug: retain count overflow for {object:p}");
+    }
 }
 
-/// Carry `object`'s extra references from the storage `from` counts them in
-/// to the storage `to` does, for an object whose class is being replaced.
+/// Drop a reference from an object counted in `word`, saying whether it was
+/// the last. Zero extra references is a count of one, as in the table.
+#[inline]
+fn release_inline(word: &AtomicUsize) -> bool {
+    if word.fetch_sub(1, Ordering::Release) != 0 {
+        return false;
+    }
+    // Everything every other owner did happens before the deallocation.
+    std::sync::atomic::fence(Ordering::Acquire);
+    true
+}
+
+/// Carry `object`'s extra references from where `from` counts them to where
+/// `to` does, for an object whose class is being replaced.
+///
+/// A subclass counts where its superclass does, so the swaps KVO and the like
+/// make move nothing. Between a class counted inline and one counted in the
+/// table, a retain on another thread while the class changes can be lost;
+/// nothing does that to an object other threads are using.
 pub(crate) fn move_count(
     object: Id,
     from: Option<&'static crate::class::Class>,
     to: &'static crate::class::Class,
 ) {
-    let (old, new) = (inline_count(object, from), inline_count(object, Some(to)));
-    if old.is_none() && new.is_none() {
+    let from_offset = from.and_then(|class| class.inline_count_offset());
+    if from_offset == to.inline_count_offset() {
         return;
     }
-    let extra = match old {
+    let extra = match from.and_then(|class| inline_count_in(object, class)) {
         Some(word) => word.swap(0, Ordering::AcqRel),
         None => counts(object).remove(&(object as usize)).unwrap_or(0),
     };
-    match new {
+    match inline_count_in(object, to) {
         Some(word) => word.store(extra, Ordering::Release),
         None if extra > 0 => {
             counts(object).insert(object as usize, extra);
@@ -88,7 +114,7 @@ pub(crate) fn move_count(
 /// Start a fresh copy of an inline-counted object at one reference: the
 /// bytes it was copied from carried the original's count.
 pub(crate) fn reset_inline_count(object: Id) {
-    if let Some(word) = inline_count(object, counted_class(object)) {
+    if let Some(word) = inline_count(object) {
         word.store(0, Ordering::Release);
     }
 }
@@ -109,10 +135,8 @@ pub fn retain(object: Id) -> Id {
     if unsafe { crate::block::is_block(object) } {
         return crate::block::copy(object);
     }
-    if let Some(word) = inline_count(object, counted_class(object)) {
-        if word.fetch_add(1, Ordering::Relaxed) == usize::MAX && crate::debug::enabled() {
-            crate::fail!("objc debug: retain count overflow for {object:p}");
-        }
+    if let Some(word) = inline_count(object) {
+        retain_inline(object, word);
         return object;
     }
     if let Some(refcount) = os_object_refcount(object) {
@@ -143,7 +167,7 @@ pub fn make_immortal(object: Id) {
     if unsafe { crate::block::is_block(object) } || os_object_refcount(object).is_some() {
         crate::fail!("make_immortal: {object:p} does not use this runtime's refcount");
     }
-    if let Some(word) = inline_count(object, counted_class(object)) {
+    if let Some(word) = inline_count(object) {
         word.store(usize::MAX / 2, Ordering::Release);
         return;
     }
@@ -167,14 +191,11 @@ pub fn release(object: Id) {
     if unsafe { crate::block::is_block(object) } {
         return crate::block::release(object);
     }
-    if let Some(word) = inline_count(object, counted_class(object)) {
-        // Zero extra references is a count of one, as in the table: the
-        // release which finds zero is the last.
-        if word.fetch_sub(1, Ordering::Release) != 0 {
-            return;
+    if let Some(word) = inline_count(object) {
+        if release_inline(word) {
+            deallocate(object);
         }
-        std::sync::atomic::fence(Ordering::Acquire);
-        return deallocate(object);
+        return;
     }
     if let Some(refcount) = os_object_refcount(object) {
         return (refcount.release)(object);
@@ -209,7 +230,7 @@ pub fn retain_count(object: Id) -> usize {
     if let Some(refcount) = os_object_refcount(object) {
         return (refcount.count)(object);
     }
-    if let Some(word) = inline_count(object, counted_class(object)) {
+    if let Some(word) = inline_count(object) {
         return 1 + word.load(Ordering::Acquire);
     }
     1 + counts(object).get(&(object as usize)).copied().unwrap_or(0)
@@ -219,7 +240,7 @@ pub fn retain_count(object: Id) -> usize {
 /// to, before its memory is reused for another object.
 pub(crate) fn forget_count(object: Id) {
     // An inline count goes with the memory it lives in.
-    if inline_count(object, counted_class(object)).is_some() {
+    if inline_count(object).is_some() {
         return;
     }
     counts(object).remove(&(object as usize));
@@ -718,10 +739,10 @@ mod lifetime_tests {
             inline_dealloc as crate::class::Imp,
             c"v16@0:8",
         ));
-        crate::class::register_pair(class);
         if inline {
             class.count_inline();
         }
+        crate::class::register_pair(class);
         class
     }
 
@@ -733,7 +754,7 @@ mod lifetime_tests {
         let inline = two_word_class(c"RosemaryInlineCounted", true);
         let table = two_word_class(c"RosemaryTableCounted", false);
         let object = crate::object::create_instance(inline, 0);
-        let word = inline_count(object, Some(inline)).expect("counted inline");
+        let word = inline_count(object).expect("counted inline");
 
         retain(object);
         retain(object);
@@ -760,5 +781,29 @@ mod lifetime_tests {
         release(object);
         release(copy);
         assert_eq!(INLINE_FREED.load(Ordering::SeqCst), 2);
+    }
+
+    /// A subclass made after the class counts inline - as KVO makes one of a
+    /// live object's class - counts in the same word, so swapping an object's
+    /// class to it and back moves nothing.
+    #[test]
+    fn a_subclass_counts_in_its_superclass_word() {
+        let inline = two_word_class(c"RosemaryInlineCountedBase", true);
+        let subclass = crate::class::allocate_pair(Some(inline), c"RosemaryInlineCountedSub", 0)
+            .expect("an unused name");
+        crate::class::register_pair(subclass);
+        assert_eq!(subclass.inline_count_offset(), inline.inline_count_offset());
+
+        let object = crate::object::create_instance(inline, 0);
+        let word = inline_count(object).expect("counted inline");
+        retain(object);
+        // SAFETY: a subclass adding no ivars has the same layout.
+        unsafe { crate::object::set_class(object, subclass) };
+        assert_eq!(word.load(Ordering::SeqCst), 1);
+        assert_eq!(retain_count(object), 2);
+        assert!(!counts(object).contains_key(&(object as usize)));
+        // Not freed: `INLINE_FREED` belongs to the test above.
+        release(object);
+        assert_eq!(retain_count(object), 1);
     }
 }

@@ -468,17 +468,19 @@ impl Class {
     }
 
     /// Count this class's instances in their own last word, as Apple counts in
-    /// the `isa`, rather than in [`crate::arc`]'s locked table.
+    /// the `isa`, rather than in [`crate::arc`]'s locked table. Subclasses
+    /// allocated from now on count in the same word, which their ivars follow.
     ///
     /// Only for a class the host declared with that word reserved at the end
-    /// of its instance size, before any instance exists, and whose instances
-    /// only [`crate::object::create_instance`] makes: never a static object in
-    /// an image, never memory a guest handed `objc_constructInstance`. The
-    /// word is this exact class's; a subclass is counted in the table.
+    /// of its instance size, before it is registered, so before any instance
+    /// or subclass of it exists. Every
+    /// instance must start with the word zeroed, as `class_createInstance`
+    /// and `objc_constructInstance`'s zero-filled bytes do: never a static
+    /// object in an image.
     pub fn count_inline(&self) {
         let size = self.instance_size();
         assert!(
-            self.is_registered()
+            !self.is_registered()
                 && size >= 2 * size_of::<usize>()
                 && size.is_multiple_of(size_of::<usize>()),
             "{} cannot keep its count in its instances",
@@ -489,7 +491,9 @@ impl Class {
             .store(size - size_of::<usize>(), Ordering::Release);
     }
 
-    /// The offset [`Class::count_inline`] set, if it did.
+    /// The offset [`Class::count_inline`] set for this class or the
+    /// superclass it inherited the word from, if it did.
+    #[inline]
     pub fn inline_count_offset(&self) -> Option<usize> {
         match self.data().inline_count.load(Ordering::Acquire) {
             0 => None,
@@ -1037,6 +1041,12 @@ unsafe fn pair(
             at.map(|(class, _)| class),
         )
     };
+
+    // A subclass counts where its superclass does, so an object whose class
+    // becomes a subclass of its own - as KVO makes - keeps its count in place.
+    if let Some(offset) = superclass.and_then(|s| s.inline_count_offset()) {
+        class.data().inline_count.store(offset, Ordering::Release);
+    }
 
     // The metaclass's superclass is the superclass's metaclass, and a root
     // metaclass's superclass is the root class itself - which is what makes

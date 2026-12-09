@@ -32,6 +32,9 @@ pub mod memory {
     /// The limit inaccessible reservations count against.
     pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
+    /// `MAP_ALIGNED_SUPER` only makes promotion possible; it promises nothing.
+    pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
+
     pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
         // SAFETY: a NUL-terminated name, which only labels the object.

@@ -35,6 +35,8 @@ pub mod memory {
     /// The limit inaccessible reservations count against.
     pub const RESERVATION_LIMIT: libc::c_int = libc::RLIMIT_AS;
 
+    pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
+
     pub fn exclude_from_fork(_address: usize, _len: usize) -> std::io::Result<()> {
         Err(std::io::ErrorKind::Unsupported.into())
     }

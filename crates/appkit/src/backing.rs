@@ -2111,7 +2111,6 @@ fn send(receiver: Id, name: &str) {
     }
 }
 
-/// Draw everything marked for display and present every window that changed.
 /// [`pump`], from the run loop's turn: at once when the turn delivered input
 /// or anything is waiting to be drawn, composed or presented, and otherwise at
 /// most once per refresh of the fastest display a window is on.
@@ -2194,6 +2193,7 @@ fn pending_work() -> bool {
             .is_some_and(|stores| stores.values().any(|store| store.dirty))
 }
 
+/// Draw everything marked for display and present every window that changed.
 pub fn pump() {
     for window in std::mem::take(
         &mut *GPU_ADMISSION_DAMAGE
@@ -5278,6 +5278,8 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_turn_pumps_on_input_on_pending_work_or_once_a_refresh() {
         use std::time::Duration;
@@ -5295,8 +5297,6 @@ mod tests {
         assert!(super::pump_due(false, || false, None, soon));
         assert!(super::pump_due(false, || false, refresh, None));
     }
-
-    use super::*;
 
     #[test]
     fn opaque_native_direct_capture_matches_translucent_fallback_and_crops() {

@@ -384,22 +384,21 @@ pub fn data_symbols() -> Vec<(String, u64)> {
 /// writes through one - which nothing should, but the memory is writable either
 /// way - must not disturb the others.
 fn zeroed_globals() -> &'static [(&'static str, u64)] {
-    static GLOBALS: std::sync::OnceLock<Vec<(&'static str, u64)>> = std::sync::OnceLock::new();
-    GLOBALS.get_or_init(|| {
-        vec![
-            ("_NSZeroPoint", zeroed::<geometry::NSPoint>()),
-            ("_NSZeroSize", zeroed::<geometry::NSSize>()),
-            ("_NSZeroRect", zeroed::<geometry::NSRect>()),
-            // `{top, left, bottom, right}`, four doubles.
-            ("_NSEdgeInsetsZero", zeroed::<[f64; 4]>()),
-            // The CoreGraphics spellings of the same three, which are separate
-            // symbols in a separate framework's `__DATA` even though the types
-            // are identical.
-            ("_CGPointZero", zeroed::<geometry::NSPoint>()),
-            ("_CGSizeZero", zeroed::<geometry::NSSize>()),
-            ("_CGRectZero", zeroed::<geometry::NSRect>()),
-        ]
-    })
+    #[static_init::dynamic]
+    static GLOBALS: [(&'static str, u64); 7] = [
+        ("_NSZeroPoint", zeroed::<geometry::NSPoint>()),
+        ("_NSZeroSize", zeroed::<geometry::NSSize>()),
+        ("_NSZeroRect", zeroed::<geometry::NSRect>()),
+        // `{top, left, bottom, right}`, four doubles.
+        ("_NSEdgeInsetsZero", zeroed::<[f64; 4]>()),
+        // The CoreGraphics spellings of the same three, which are separate
+        // symbols in a separate framework's `__DATA` even though the types
+        // are identical.
+        ("_CGPointZero", zeroed::<geometry::NSPoint>()),
+        ("_CGSizeZero", zeroed::<geometry::NSSize>()),
+        ("_CGRectZero", zeroed::<geometry::NSRect>()),
+    ];
+    &*GLOBALS
 }
 
 /// The address of a zeroed `T` that lives for the process.
@@ -552,6 +551,19 @@ mod tests {
         F: FnOnce(Id, Sel) -> R,
     {
         call(receiver, objc::sel::get(name))
+    }
+
+    #[test]
+    fn a_zero_geometry_global_has_one_address() {
+        let address = |name: &str| {
+            data_symbols()
+                .into_iter()
+                .find(|(symbol, _)| symbol == name)
+                .map(|(_, address)| address)
+                .expect("published")
+        };
+        assert_eq!(address("_NSZeroRect"), address("_NSZeroRect"));
+        assert_ne!(address("_NSZeroRect"), address("_CGRectZero"));
     }
 
     fn class(name: &std::ffi::CStr) -> Id {
