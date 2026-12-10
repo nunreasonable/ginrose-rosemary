@@ -432,6 +432,7 @@ queued! {
         size: MtlSize, destination: Id, destination_slice: u64, destination_level: u64,
         destination_origin: MtlOrigin);
     generate_mipmaps_q => generate_mipmaps(texture: Id);
+    synchronize_resource_q => synchronize_resource(resource: Id);
     set_buffer_q<STAGE> => set_buffer(buffer: Id, offset: u64, index: u64);
     set_buffer_offset_q<STAGE> => set_buffer_offset(offset: u64, index: u64);
     set_texture_q<STAGE> => set_texture(texture: Id, index: u64);
@@ -844,6 +845,10 @@ pub(super) fn install() {
         (
             "generateMipmapsForTexture:",
             generate_mipmaps_q as *const c_void,
+        ),
+        (
+            "synchronizeResource:",
+            synchronize_resource_q as *const c_void,
         ),
     ];
     for &(selector, wrapper) in queued {
