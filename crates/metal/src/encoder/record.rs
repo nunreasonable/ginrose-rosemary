@@ -8,11 +8,10 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::Once;
 
 use static_init::dynamic;
-
-type Job = Box<dyn FnOnce() + Send>;
 
 pub(super) fn enabled() -> bool {
     #[dynamic]
@@ -22,11 +21,114 @@ pub(super) fn enabled() -> bool {
     *ON
 }
 
+/// The words a queued call keeps inline. A call whose arguments take more is
+/// boxed, which only the larger copies need.
+const JOB_WORDS: usize = 10;
+
+/// One queued call, kept inline so queueing it allocates nothing.
+struct Job {
+    data: MaybeUninit<[u64; JOB_WORDS]>,
+    call: unsafe fn(*mut u8),
+    discard: unsafe fn(*mut u8),
+}
+
+// SAFETY: built only from `Send` closures, in `Job::new`.
+unsafe impl Send for Job {}
+
+impl Job {
+    fn new<F: FnOnce() + Send + 'static>(call: F) -> Self {
+        if Self::fits::<F>() {
+            Self::inline(call)
+        } else {
+            Self::inline(Box::new(call))
+        }
+    }
+
+    const fn fits<F>() -> bool {
+        size_of::<F>() <= size_of::<[u64; JOB_WORDS]>() && align_of::<F>() <= align_of::<u64>()
+    }
+
+    fn inline<F: FnOnce() + Send + 'static>(call: F) -> Self {
+        assert!(Self::fits::<F>());
+        unsafe fn run<F: FnOnce()>(data: *mut u8) {
+            // SAFETY: `data` holds an `F` that is read exactly once.
+            unsafe { data.cast::<F>().read()() }
+        }
+        unsafe fn discard<F>(data: *mut u8) {
+            // SAFETY: `data` holds an `F` that was never read.
+            unsafe { data.cast::<F>().drop_in_place() }
+        }
+        let mut data = MaybeUninit::<[u64; JOB_WORDS]>::uninit();
+        // SAFETY: `fits` checked the size and the alignment.
+        unsafe { data.as_mut_ptr().cast::<F>().write(call) };
+        Self {
+            data,
+            call: run::<F>,
+            discard: discard::<F>,
+        }
+    }
+
+    fn run(self) {
+        let mut job = ManuallyDrop::new(self);
+        // SAFETY: the call is read once, and `ManuallyDrop` keeps it from
+        // being dropped again.
+        unsafe { (job.call)(job.data.as_mut_ptr().cast()) }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: a job dropped without running still owns its call.
+        unsafe { (self.discard)(self.data.as_mut_ptr().cast()) }
+    }
+}
+
+/// The objects a batch's calls name, each held once until every call of the
+/// batch has been made, rather than once per call.
+const RECENT: usize = 16;
+
+/// A thread's calls as they go to the worker, with what keeps their objects
+/// alive.
+struct Batch {
+    jobs: Vec<Job>,
+    held: Vec<OwnedObjcRef>,
+    /// Objects already in `held`, by address, to skip retaining them again.
+    recent: [usize; RECENT],
+}
+
+impl Batch {
+    const fn new() -> Self {
+        Self {
+            jobs: Vec::new(),
+            held: Vec::new(),
+            recent: [0; RECENT],
+        }
+    }
+
+    fn holds(&self, address: usize) -> bool {
+        self.recent[(address >> 4) % RECENT] == address
+    }
+
+    fn add(&mut self, address: usize, reference: OwnedObjcRef) {
+        self.held.push(reference);
+        self.recent[(address >> 4) % RECENT] = address;
+    }
+
+    /// Emptied for reuse, keeping what was allocated.
+    fn clear(&mut self) {
+        self.jobs.clear();
+        self.held.clear();
+        self.recent = [0; RECENT];
+    }
+}
+
 /// Calls queued and calls made, counted so a wait can stop at the calls that
 /// were queued when it began rather than at an empty queue another thread may
 /// never leave empty.
 struct Queue {
-    jobs: VecDeque<Job>,
+    batches: VecDeque<Batch>,
+    /// Batches the worker has emptied, for the next thread that hands over.
+    spare: Vec<Batch>,
     queued: u64,
     done: u64,
     /// Whether the worker is waiting for work, the only time it needs waking.
@@ -34,7 +136,8 @@ struct Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue {
-    jobs: VecDeque::new(),
+    batches: VecDeque::new(),
+    spare: Vec::new(),
     queued: 0,
     done: 0,
     asleep: false,
@@ -47,31 +150,50 @@ static WORKER: Once = Once::new();
 /// most one wake of the worker, per this many calls rather than per call.
 const BATCH: usize = 64;
 
+/// Emptied batches kept for reuse: enough for every thread that encodes.
+const SPARE_BATCHES: usize = 16;
+
 /// This thread's calls not yet handed over. A thread that ends with some hands
 /// them over then, so none is lost.
-struct Pending(Vec<Job>);
+struct Pending(Batch);
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        hand_over(std::mem::take(&mut self.0));
+        hand_over(std::mem::replace(&mut self.0, Batch::new()));
     }
 }
 
 thread_local! {
     static ON_WORKER: Cell<bool> = const { Cell::new(false) };
-    static PENDING: RefCell<Pending> = const { RefCell::new(Pending(Vec::new())) };
+    static PENDING: RefCell<Pending> = const { RefCell::new(Pending(Batch::new())) };
+}
+
+/// Hold `object` until the calls queued with it have been made, and give its
+/// address for a call to carry. On the worker a call runs at once, while its
+/// caller still holds what it named.
+fn hold_object(object: Id) -> usize {
+    let address = object as usize;
+    if address == 0 || ON_WORKER.get() {
+        return address;
+    }
+    if !PENDING.with_borrow(|pending| pending.0.holds(address)) {
+        // Retained outside the borrow: a retain can reach a guest's code.
+        let reference = OwnedObjcRef::retain(object);
+        PENDING.with_borrow_mut(|pending| pending.0.add(address, reference));
+    }
+    address
 }
 
 fn enqueue(job: Job) {
     // A queued call can release the last reference to an object whose
     // `-dealloc` queues or waits in turn. On the worker that call simply runs.
     if ON_WORKER.get() {
-        job();
+        job.run();
         return;
     }
     let full = PENDING.with_borrow_mut(|pending| {
-        pending.0.push(job);
-        pending.0.len() >= BATCH
+        pending.0.jobs.push(job);
+        pending.0.jobs.len() >= BATCH
     });
     if full {
         send();
@@ -80,13 +202,19 @@ fn enqueue(job: Job) {
 
 /// Hand this thread's calls to the worker now.
 fn send() {
-    let batch = PENDING.with_borrow_mut(|pending| std::mem::take(&mut pending.0));
-    hand_over(batch);
+    let batch = PENDING.with_borrow_mut(|pending| {
+        (!pending.0.jobs.is_empty()).then(|| std::mem::replace(&mut pending.0, Batch::new()))
+    });
+    if let Some(spare) = batch.and_then(hand_over) {
+        PENDING.with_borrow_mut(|pending| pending.0 = spare);
+    }
 }
 
-fn hand_over(batch: Vec<Job>) {
-    if batch.is_empty() {
-        return;
+/// Queue `batch`, and give back an emptied one to collect the next calls in.
+fn hand_over(batch: Batch) -> Option<Batch> {
+    if batch.jobs.is_empty() {
+        // What a batch holds is only for its calls.
+        return None;
     }
     WORKER.call_once(|| {
         // Detached, like this crate's other workers: it runs for the life of
@@ -97,13 +225,15 @@ fn hand_over(batch: Vec<Job>) {
             .expect("a thread to record Metal encoders on");
     });
     let mut queue = QUEUE.lock().expect("the recording queue");
-    queue.queued += batch.len() as u64;
-    queue.jobs.extend(batch);
+    queue.queued += batch.jobs.len() as u64;
+    queue.batches.push_back(batch);
+    let spare = queue.spare.pop();
     let asleep = queue.asleep;
     drop(queue);
     if asleep {
         WORK.notify_one();
     }
+    spare
 }
 
 /// Wait until every call queued so far has been made. Free when nothing is
@@ -113,6 +243,10 @@ pub(super) fn drain() {
         return;
     }
     send();
+    wait();
+}
+
+fn wait() {
     let mut queue = QUEUE.lock().expect("the recording queue");
     let target = queue.queued;
     if queue.done >= target {
@@ -132,29 +266,38 @@ fn worker() {
     // guest's `-dealloc`, which reads Darwin's thread-local state.
     let _darwin = darwin::tls::DarwinThread::enter();
     loop {
-        let batch = {
+        let mut batches = {
             let mut queue = QUEUE.lock().expect("the recording queue");
-            while queue.jobs.is_empty() {
+            while queue.batches.is_empty() {
                 queue.asleep = true;
                 queue = WORK.wait(queue).expect("the recording queue");
                 queue.asleep = false;
             }
-            std::mem::take(&mut queue.jobs)
+            std::mem::take(&mut queue.batches)
         };
-        let count = batch.len() as u64;
+        let mut count = 0;
         let pool = objc::arc::pool_push();
-        for job in batch {
-            job();
+        for batch in &mut batches {
+            count += batch.jobs.len() as u64;
+            for job in batch.jobs.drain(..) {
+                job.run();
+            }
+            // Released only now that every call naming them has been made.
+            batch.clear();
         }
         objc::arc::pool_pop(pool);
         stats::add(Counter::RecordJobs, count);
-        QUEUE.lock().expect("the recording queue").done += count;
+        let mut queue = QUEUE.lock().expect("the recording queue");
+        queue.done += count;
+        let room = SPARE_BATCHES.saturating_sub(queue.spare.len());
+        queue.spare.extend(batches.into_iter().take(room));
+        drop(queue);
         IDLE.notify_all();
     }
 }
 
-/// How an argument crosses to the worker: an object as a reference held until
-/// the call has been made, anything else by value.
+/// How an argument crosses to the worker: an object as its address, held with
+/// the batch until the call has been made, anything else by value.
 trait Carry: Sized {
     type Held: Send;
     fn hold(self) -> Self::Held;
@@ -162,12 +305,12 @@ trait Carry: Sized {
 }
 
 impl Carry for Id {
-    type Held = OwnedObjcRef;
-    fn hold(self) -> OwnedObjcRef {
-        OwnedObjcRef::retain(self)
+    type Held = usize;
+    fn hold(self) -> usize {
+        hold_object(self)
     }
-    fn get(held: &OwnedObjcRef) -> Id {
-        held.as_id()
+    fn get(held: &usize) -> Id {
+        *held as Id
     }
 }
 
@@ -202,14 +345,14 @@ by_value!(
 macro_rules! queued {
     ($($name:ident $(<$stage:ident>)? => $original:ident($($arg:ident: $type:ty),*);)*) => {$(
         unsafe extern "C" fn $name $(<const $stage: usize>)? (receiver: Id, sel: Sel, $($arg: $type),*) {
-            let receiver = OwnedObjcRef::retain(receiver);
+            let receiver = hold_object(receiver);
             let sel = sel as usize;
             $(let $arg = <$type as Carry>::hold($arg);)*
-            enqueue(Box::new(move || {
+            enqueue(Job::new(move || {
                 // SAFETY: the call the guest made, with every object it named
                 // still held.
                 unsafe {
-                    $original $(::<$stage>)? (receiver.as_id(), sel as Sel, $(<$type as Carry>::get(&$arg)),*)
+                    $original $(::<$stage>)? (receiver as Id, sel as Sel, $(<$type as Carry>::get(&$arg)),*)
                 }
             }));
         }
@@ -328,16 +471,16 @@ unsafe extern "C" fn set_bytes_q<const STAGE: usize>(
     length: u64,
     index: u64,
 ) {
-    let receiver = OwnedObjcRef::retain(receiver);
+    let receiver = hold_object(receiver);
     let sel = sel as usize;
     let valid = !bytes.is_null() && length > 0 && length <= SET_BYTES_LIMIT;
     // SAFETY: the guest promised `length` readable bytes.
     let copy =
         valid.then(|| unsafe { std::slice::from_raw_parts(bytes, length as usize) }.to_vec());
-    enqueue(Box::new(move || {
+    enqueue(Job::new(move || {
         let bytes = copy.as_ref().map_or(std::ptr::null(), |copy| copy.as_ptr());
         // SAFETY: the guest's call, with its bytes copied.
-        unsafe { set_bytes::<STAGE>(receiver.as_id(), sel as Sel, bytes, length, index) }
+        unsafe { set_bytes::<STAGE>(receiver as Id, sel as Sel, bytes, length, index) }
     }));
 }
 
@@ -360,13 +503,13 @@ unsafe extern "C" fn set_viewports_q(
     viewports: *const Viewport,
     count: u64,
 ) {
-    let receiver = OwnedObjcRef::retain(receiver);
+    let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's array, `count` long.
     let copy = unsafe { copy_counted(viewports, count) };
-    enqueue(Box::new(move || {
+    enqueue(Job::new(move || {
         // SAFETY: the guest's call, with a copy of its array.
-        unsafe { set_viewports(receiver.as_id(), sel as Sel, pointer_of(&copy), count) }
+        unsafe { set_viewports(receiver as Id, sel as Sel, pointer_of(&copy), count) }
     }));
 }
 
@@ -376,13 +519,13 @@ unsafe extern "C" fn set_scissors_q(
     rectangles: *const ScissorRect,
     count: u64,
 ) {
-    let receiver = OwnedObjcRef::retain(receiver);
+    let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's array, `count` long.
     let copy = unsafe { copy_counted(rectangles, count) };
-    enqueue(Box::new(move || {
+    enqueue(Job::new(move || {
         // SAFETY: the guest's call, with a copy of its array.
-        unsafe { set_scissors(receiver.as_id(), sel as Sel, pointer_of(&copy), count) }
+        unsafe { set_scissors(receiver as Id, sel as Sel, pointer_of(&copy), count) }
     }));
 }
 
@@ -423,18 +566,18 @@ unsafe extern "C" fn set_buffers_q<const STAGE: usize>(
     offsets: *const u64,
     range: NsRange,
 ) {
-    let receiver = OwnedObjcRef::retain(receiver);
+    let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's arrays, `range.length` long.
     let held = unsafe { hold_range(buffers, range) };
     let offsets = (!offsets.is_null())
         .then(|| unsafe { std::slice::from_raw_parts(offsets, range.length as usize) }.to_vec());
-    enqueue(Box::new(move || {
+    enqueue(Job::new(move || {
         let buffers = ids(&held);
         // SAFETY: the guest's call, with copies of its arrays.
         unsafe {
             set_buffers::<STAGE>(
-                receiver.as_id(),
+                receiver as Id,
                 sel as Sel,
                 pointer_of(&buffers),
                 pointer_of(&offsets),
@@ -455,14 +598,14 @@ unsafe fn queue_ranged(
     range: NsRange,
     setter: RangedSetter,
 ) {
-    let receiver = OwnedObjcRef::retain(receiver);
+    let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's array, `range.length` long.
     let held = unsafe { hold_range(objects, range) };
-    enqueue(Box::new(move || {
+    enqueue(Job::new(move || {
         let objects = ids(&held);
         // SAFETY: the guest's call, with a copy of its array.
-        unsafe { setter(receiver.as_id(), sel as Sel, pointer_of(&objects), range) }
+        unsafe { setter(receiver as Id, sel as Sel, pointer_of(&objects), range) }
     }));
 }
 
@@ -532,7 +675,7 @@ unsafe extern "C" fn new_render_encoder_q(receiver: Id, _sel: Sel, descriptor: I
     let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
     let (pass, held) = snapshot(described);
     let encoder_held = OwnedObjcRef::retain(encoder);
-    enqueue(Box::new(move || {
+    enqueue(Job::new(move || {
         let (pass, _held) = (pass, held);
         begin_render_pass(encoder_held.as_id(), &pass.0, false);
     }));
@@ -798,4 +941,74 @@ pub(super) fn install() {
         end_parallel_encoding_d as *const c_void,
     );
     replace(parallel, "dealloc", parallel_dealloc_d as *const c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn check_job<const WORDS: usize>() {
+        let (calls, drops) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let make = || {
+            let (calls, counted, padding) = (calls.clone(), Counted(drops.clone()), [1u64; WORDS]);
+            Job::new(move || {
+                let _counted = counted;
+                calls.fetch_add(
+                    padding.iter().sum::<u64>() as usize / WORDS,
+                    Ordering::SeqCst,
+                );
+            })
+        };
+        make().run();
+        assert_eq!(
+            (calls.load(Ordering::SeqCst), drops.load(Ordering::SeqCst)),
+            (1, 1)
+        );
+        drop(make());
+        assert_eq!(
+            (calls.load(Ordering::SeqCst), drops.load(Ordering::SeqCst)),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn a_queued_job_runs_once_and_drops_what_it_captured() {
+        check_job::<2>();
+    }
+
+    #[test]
+    fn a_job_too_large_for_its_slot_still_runs() {
+        assert!(!Job::fits::<[u64; JOB_WORDS + 1]>());
+        check_job::<{ JOB_WORDS * 2 }>();
+    }
+
+    #[test]
+    fn a_batch_holds_each_object_once_until_its_calls_are_made() {
+        objc::bootstrap();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSObject").unwrap(), 0);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..3 {
+            let address = hold_object(object);
+            let seen = seen.clone();
+            enqueue(Job::new(move || {
+                let count = objc::arc::retain_count(address as Id);
+                seen.lock().unwrap().push(count);
+            }));
+        }
+        send();
+        wait();
+        assert_eq!(*seen.lock().unwrap(), [2, 2, 2]);
+        assert_eq!(objc::arc::retain_count(object), 1);
+        objc::arc::release(object);
+    }
 }
