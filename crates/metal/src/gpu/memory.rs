@@ -532,6 +532,7 @@ impl Gpu {
             unsafe { self.device.destroy_image(image, None) };
         });
         let (requirements, dedicated) = self.image_memory_requirements(*image);
+        let placed_offset = placed.as_ref().map(|(_, offset)| *offset);
         let (memory, placement) = match placed {
             None => {
                 let memory = self.bind_private_image(*image, &requirements, dedicated)?;
@@ -574,6 +575,53 @@ impl Gpu {
             true => Some(self.zero_source()?),
             false => None,
         };
+        if super::diag14::first(format!(
+            "{:?}/{:#x}/{}/{:?}",
+            description.format,
+            description.usage,
+            description.levels > 1,
+            usage
+        )) {
+            super::diag14::log(format!(
+                "kind {:?} metal-usage {:#x} mipmapped {} vk-usage {:?}",
+                description.format,
+                description.usage,
+                description.levels > 1,
+                usage
+            ));
+        }
+        if description.format == vk::Format::R8_UNORM && super::diag14::counted("image", 80) {
+            let private = memory.as_ref().map(|memory| {
+                (
+                    memory.0.is_some(),
+                    memory
+                        .1
+                        .map(|(memory_type, allocation)| (memory_type, allocation.offset())),
+                )
+            });
+            super::diag14::log(format!(
+                "image {:#x} {}x{}x{} levels {} layers {} samples {} metal-usage {:#x} \
+                 vk-usage {:?} components {:?} view-components {:?} requirements size {} \
+                 align {} types {:#x} dedicated {} placed {:?} private (dedicated, (type, offset)) {:?}",
+                vk::Handle::as_raw(*image),
+                description.width,
+                description.height,
+                description.depth,
+                description.levels,
+                description.layers,
+                description.samples,
+                description.usage,
+                usage,
+                description.components,
+                view_components(description.components, usage),
+                requirements.size,
+                requirements.alignment,
+                requirements.memory_type_bits,
+                dedicated,
+                placed_offset,
+                private
+            ));
+        }
         let view = self.create_view(*image, description, usage)?;
         let view = Guard::new(view, |view| {
             // SAFETY: a view of this device's which nothing has used.
