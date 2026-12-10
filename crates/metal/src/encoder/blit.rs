@@ -278,6 +278,18 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
     }
     let (buffer, source_offset) = command.copy_source(source, source_offset, total);
     let aspect = blit_aspect(&to.image, options);
+    if to.image.format == vk::Format::R8_UNORM && gpu::diag14::counted("blit", 60) {
+        gpu::diag14::log(format!(
+            "copyFromBuffer:toTexture image {:#x} level {} slice {} origin {:?} size {:?} \
+             bytesPerRow {bytes_per_row} rowTexels {row_texels} rows {rows} bytes {total} \
+             staged offset {source_offset}",
+            vk::Handle::as_raw(to.image.image),
+            checked.level,
+            checked.slice,
+            checked.origin,
+            checked.size
+        ));
+    }
     let region = vk::BufferImageCopy::default()
         .buffer_offset(source_offset)
         .buffer_row_length(row_texels as u32)

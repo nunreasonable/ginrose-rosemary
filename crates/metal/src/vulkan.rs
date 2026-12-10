@@ -567,6 +567,26 @@ fn query_target(
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: driver properties are core in Vulkan 1.2; the chain lives here.
         unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+        let api = properties.properties.api_version;
+        let device = properties
+            .properties
+            .device_name_as_c_str()
+            .unwrap_or_default()
+            .to_owned();
+        crate::gpu::diag14::log(format!(
+            "driver {:?} {:?} {:?} api {api:#x} device {device:?}",
+            driver.driver_id,
+            driver.driver_name_as_c_str().unwrap_or_default(),
+            driver.driver_info_as_c_str().unwrap_or_default(),
+        ));
+        for format in [vk::Format::R8_UNORM, vk::Format::R8G8B8A8_UNORM] {
+            // SAFETY: a format query on this instance's device.
+            let found = unsafe { instance.get_physical_device_format_properties(physical, format) };
+            crate::gpu::diag14::log(format!(
+                "{format:?} optimal {:?}",
+                found.optimal_tiling_features
+            ));
+        }
         target.fmix_is_metal_mix = {
             std::env::var("ROSEMARY_METAL_MAP_MIX_TO_FMIX").as_deref() == Ok("1")
                 || driver.driver_id == vk::DriverId::MOLTENVK

@@ -1,5 +1,6 @@
 mod clock;
 mod deferred;
+pub(crate) mod diag14;
 mod format;
 mod guard;
 mod host;

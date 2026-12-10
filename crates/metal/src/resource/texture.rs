@@ -588,6 +588,17 @@ pub(super) unsafe extern "C" fn replace_region(
     // blocks, and of four bytes for a depth/stencil one.
     let alignment = lcm(texel.max(1), 16);
     let image = texture.image.image;
+    if texture.image.format == vk::Format::R8_UNORM && gpu::diag14::counted("replace", 60) {
+        let nonzero = source.iter().filter(|byte| **byte != 0).count();
+        gpu::diag14::log(format!(
+            "replaceRegion image {:#x} level {level} slice {slice} origin {:?} size {:?} \
+             bytesPerRow {bytes_per_row} rowLength {row_length} imageHeight {image_height} \
+             bytes {total} nonzero {nonzero}",
+            vk::Handle::as_raw(image),
+            checked.origin,
+            checked.size
+        ));
+    }
     let aspect = texture.image.aspect;
     let heap = texture.image.placement.as_deref();
     let result = texture.gpu.defer(|gpu, batch| {
@@ -1039,6 +1050,24 @@ fn texture_view(
         gpu::trace("newTextureViewWithPixelFormat: a swizzle channel is not an MTLTextureSwizzle");
         return std::ptr::null_mut();
     };
+    if (texture.image.format == vk::Format::R8_UNORM || format == vk::Format::R8_UNORM)
+        && gpu::diag14::counted("view", 40)
+    {
+        gpu::diag14::log(format!(
+            "textureView of image {:#x} ({:?}) as pixel format {pixel_format} {format:?} \
+             swizzle {}{}{}{} components {components:?} levels {}+{} slices {}+{}",
+            vk::Handle::as_raw(texture.image.image),
+            texture.image.format,
+            swizzle.red,
+            swizzle.green,
+            swizzle.blue,
+            swizzle.alpha,
+            levels.location,
+            levels.length,
+            slices.location,
+            slices.length
+        ));
+    }
     let base_level = texture.image.base_level + levels.location as u32;
     let base_layer = texture.image.base_layer + slices.location as u32;
     let image = match texture.gpu.create_texture_view(
