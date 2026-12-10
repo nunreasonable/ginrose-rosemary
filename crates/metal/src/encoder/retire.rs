@@ -14,6 +14,11 @@ impl OwnedObjcRef {
         Self(objc::arc::retain(object) as usize)
     }
 
+    /// A reference the caller already owns, released when this is dropped.
+    pub(super) fn adopt(object: Id) -> Self {
+        Self(object as usize)
+    }
+
     pub(super) fn as_id(&self) -> Id {
         self.0 as Id
     }
@@ -75,6 +80,19 @@ impl CommandCompletion {
     pub(super) fn set(&self, status: u64) {
         self.state.lock().expect("Metal command state").status = status;
         self.changed.notify_all();
+    }
+
+    /// Move an enqueued command buffer to committed. False when it is past
+    /// that already, as a second commit finds it.
+    pub(super) fn commit(&self) -> bool {
+        let mut state = self.state.lock().expect("Metal command state");
+        if state.status != 1 {
+            // MTLCommandBufferStatusEnqueued
+            return false;
+        }
+        state.status = 2; // MTLCommandBufferStatusCommitted
+        self.changed.notify_all();
+        true
     }
 
     pub(super) fn finish(&self, status: u64, gpu_times: Option<(f64, f64)>) {

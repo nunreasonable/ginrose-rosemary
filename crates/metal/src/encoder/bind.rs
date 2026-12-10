@@ -2,12 +2,6 @@ use super::*;
 
 pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
     stats::count(Counter::Encoders);
-    if kind == Kind::Compute {
-        // Dispatches are not tracked by what they touch, so they wait for
-        // all the work before them. Blits wait copy by copy.
-        // SAFETY: an encoder is only made by a command buffer of this crate's.
-        unsafe { object::body::<CommandBuffer>(command_buffer) }.flush_hazards();
-    }
     let (bound, set_cache, wanted, dynamic_offsets, descriptor_scratch, attachments) =
         Encoder::scratch_fields(super::EncoderScratch::take());
     // An encoder is vended autoreleased, as Metal vends one, and reads its

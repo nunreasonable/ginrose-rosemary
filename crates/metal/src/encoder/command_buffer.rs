@@ -81,6 +81,7 @@ pub(super) unsafe extern "C" fn new_command_buffer(receiver: Id, _sel: Sel) -> I
             completed_handlers: Vec::new(),
             presents: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
+            host_page_copies: std::sync::atomic::AtomicBool::new(false),
             recording: true,
             profile,
             occlusion: Occlusion::default(),
@@ -189,21 +190,88 @@ pub(super) unsafe extern "C" fn command_buffer_gpu_end_time(receiver: Id, _sel: 
 }
 
 pub(super) unsafe extern "C" fn add_handler(receiver: Id, sel: Sel, block: Id) {
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
-    // SAFETY: the guest passed a block.
+    // SAFETY: the guest's block and selector.
+    if let Some((scheduled, block)) = unsafe { copy_handler(sel, block) } {
+        push_handler(receiver, scheduled, block);
+    }
+}
+
+/// The guest's handler block, copied, and whether it is a scheduled handler
+/// rather than a completed one.
+///
+/// # Safety
+///
+/// `block` is a block or null, and `sel` a selector.
+pub(super) unsafe fn copy_handler(sel: Sel, block: Id) -> Option<(bool, OwnedBlock)> {
+    // SAFETY: the caller's block, copied off the guest's stack.
     let retained = unsafe { objc::shorthand::objc_retainBlock(block) };
     if retained.is_null() {
-        return;
+        return None;
     }
     // SAFETY: a selector the runtime owns.
     let scheduled = unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() == b"addScheduledHandler:";
+    Some((scheduled, OwnedBlock::from_retained(retained)))
+}
+
+pub(super) fn push_handler(receiver: Id, scheduled: bool, block: OwnedBlock) {
+    // SAFETY: a command buffer of this crate's.
+    let command = unsafe { object::body::<CommandBuffer>(receiver) };
     match scheduled {
-        true => command
-            .scheduled_handlers
-            .push(OwnedBlock::from_retained(retained)),
-        false => command
-            .completed_handlers
-            .push(OwnedBlock::from_retained(retained)),
+        true => command.scheduled_handlers.push(block),
+        false => command.completed_handlers.push(block),
+    }
+}
+
+/// What the CPU wrote to a managed buffer since the last commit, read as the
+/// guest commits: it may write the buffer again as soon as commit returns.
+pub(super) struct CopiedRange {
+    buffer: OwnedObjcRef,
+    stale: Option<(vk::Buffer, u64, Vec<u8>)>,
+}
+
+/// Read every stale range of `gpu`'s managed buffers now, for a commit made
+/// later on another thread.
+pub(super) fn copy_modified(gpu: &Gpu) -> Vec<CopiedRange> {
+    crate::resource::take_modified(gpu)
+        .into_iter()
+        .map(|object| {
+            // SAFETY: a buffer of this crate's, with the reference taken when
+            // it was marked, which the range now owns.
+            let body = unsafe { object::body::<Buffer>(object) };
+            let stale = body.take_stale().map(|(device, start, end)| {
+                // SAFETY: the stale range lies inside the buffer's contents.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        body.inner.contents.add(start as usize),
+                        (end - start) as usize,
+                    )
+                };
+                (device, start, bytes.to_vec())
+            });
+            CopiedRange {
+                buffer: OwnedObjcRef::adopt(object),
+                stale,
+            }
+        })
+        .collect()
+}
+
+/// Copy `length` bytes at `from` into upload memory, to be carried to
+/// `device` at `start` ahead of the recorded work.
+fn carry(
+    command: &mut CommandBuffer,
+    carried: &mut Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)>,
+    (device, start): (vk::Buffer, u64),
+    from: *const u8,
+    length: u64,
+) {
+    match command.reserve_snapshot(length) {
+        Some((buffer, at, target)) => {
+            // SAFETY: `from` holds `length` bytes, and so does the reservation.
+            unsafe { std::ptr::copy_nonoverlapping(from, target, length as usize) };
+            carried.push((buffer, at, device, start, length));
+        }
+        None => gpu::trace("managed buffer upload memory failed"),
     }
 }
 
@@ -211,33 +279,43 @@ pub(super) unsafe extern "C" fn add_handler(receiver: Id, sel: Sel, block: Id) {
 /// may have written the source since the copy was encoded, or an event wait
 /// queued since may hold this work until the CPU writes more, the device
 /// copies the bytes instead, in the command buffer this returns.
-fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
+fn resolve_snapshots(
+    command: &mut CommandBuffer,
+    copied: Option<Vec<CopiedRange>>,
+) -> Option<vk::CommandBuffer> {
     // What the CPU wrote to managed buffers since the last commit, copied
-    // into upload memory now and carried to their device copies first.
+    // into upload memory now, or as the guest committed, and carried to their
+    // device copies first.
     let mut carried = Vec::new();
-    for object in crate::resource::take_modified(command.gpu) {
-        // SAFETY: the reference taken when the buffer was marked.
-        let body = unsafe { object::body::<Buffer>(object) };
-        if let Some((device, start, end)) = body.take_stale() {
-            let length = end - start;
-            match command.reserve_snapshot(length) {
-                Some((buffer, at, target)) => {
-                    // SAFETY: the stale range lies inside the buffer's
-                    // contents, and the reservation holds `length` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            body.inner.contents.add(start as usize),
-                            target,
-                            length as usize,
-                        )
-                    };
-                    carried.push((buffer, at, device, start, length));
+    match copied {
+        None => {
+            for object in crate::resource::take_modified(command.gpu) {
+                // SAFETY: the reference taken when the buffer was marked.
+                let body = unsafe { object::body::<Buffer>(object) };
+                if let Some((device, start, end)) = body.take_stale() {
+                    // SAFETY: the stale range lies inside the buffer's contents.
+                    let from = unsafe { body.inner.contents.add(start as usize) };
+                    carry(command, &mut carried, (device, start), from, end - start);
                 }
-                None => gpu::trace("managed buffer upload memory failed"),
+                command.retain(object);
+                objc::arc::release(object);
             }
         }
-        command.retain(object);
-        objc::arc::release(object);
+        Some(copied) => {
+            for range in copied {
+                if let Some((device, start, bytes)) = &range.stale {
+                    let length = bytes.len() as u64;
+                    carry(
+                        command,
+                        &mut carried,
+                        (*device, *start),
+                        bytes.as_ptr(),
+                        length,
+                    );
+                }
+                command.retain(range.buffer.as_id());
+            }
+        }
     }
     let snapshots = std::mem::take(&mut command.snapshots);
     if snapshots.is_empty() && carried.is_empty() {
@@ -363,7 +441,23 @@ fn resolve_snapshots(command: &mut CommandBuffer) -> Option<vk::CommandBuffer> {
 }
 
 /// `-[MTLCommandBuffer commit]`: end recording and submit asynchronously.
-pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
+pub(super) unsafe extern "C" fn commit(receiver: Id, sel: Sel) {
+    // SAFETY: the guest's call.
+    unsafe { commit_with(receiver, sel, None) }
+}
+
+/// [`commit`] for a guest that committed earlier, with what the CPU had
+/// written to managed buffers then.
+///
+/// # Safety
+///
+/// `receiver` is a command buffer of this crate's.
+pub(super) unsafe fn commit_copied(receiver: Id, sel: Sel, copied: Vec<CopiedRange>) {
+    // SAFETY: the caller's promise.
+    unsafe { commit_with(receiver, sel, Some(copied)) }
+}
+
+unsafe fn commit_with(receiver: Id, _sel: Sel, copied: Option<Vec<CopiedRange>>) {
     // SAFETY: commit implicitly reserves a place if enqueue was not called.
     unsafe { enqueue(receiver, _sel) };
     // SAFETY: a command buffer of this crate's.
@@ -393,7 +487,7 @@ pub(super) unsafe extern "C" fn commit(receiver: Id, _sel: Sel) {
     // is still recording, so a failure between the two would otherwise strand
     // the pool, the fence, the descriptor pools, the retained objects and
     // every handler for good.
-    let prelude = resolve_snapshots(command);
+    let prelude = resolve_snapshots(command, copied);
     let mut batches = std::mem::take(&mut command.batches);
     batches.push(gpu::Batch {
         waits: std::mem::take(&mut command.waits),
@@ -530,11 +624,16 @@ pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, drawab
     if drawable.is_null() {
         return;
     }
-    // SAFETY: a command buffer of this crate's.
-    let command = unsafe { object::body::<CommandBuffer>(receiver) };
     if crate::present::submit(drawable) {
-        command.presents.push(OwnedObjcRef::retain(drawable));
+        push_present(receiver, OwnedObjcRef::retain(drawable));
     }
+}
+
+pub(super) fn push_present(receiver: Id, drawable: OwnedObjcRef) {
+    // SAFETY: a command buffer of this crate's.
+    unsafe { object::body::<CommandBuffer>(receiver) }
+        .presents
+        .push(drawable);
 }
 
 pub(super) unsafe extern "C" fn present_drawable_at_time(

@@ -1,8 +1,10 @@
 //! `ROSEMARY_METAL_RECORD_THREAD=1`: record encoders on the `metal:record`
 //! thread, so a game that encodes on its main thread spends less of each frame
 //! here. An encoder call keeps what it needs from the guest and queues the same
-//! call. Anything that submits or waits stays on the guest's thread and first
-//! waits for the queue, so submissions keep their place and order.
+//! call. A commit takes its place in its queue on the guest's thread and is
+//! made on the worker, after the calls before it. Anything else that waits, or
+//! a commit that has to read host pages as they are then, stays on the guest's
+//! thread and first waits for the queue.
 
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -343,8 +345,10 @@ by_value!(
 /// A queued wrapper per method: the same signature, the same function called
 /// on the worker. `sel` goes as an address because some of them branch on it.
 macro_rules! queued {
-    ($($name:ident $(<$stage:ident>)? => $original:ident($($arg:ident: $type:ty),*);)*) => {$(
+    ($($name:ident $(<$stage:ident>)? => $original:ident($($arg:ident: $type:ty),*)
+        $(reads $source:ident)?;)*) => {$(
         unsafe extern "C" fn $name $(<const $stage: usize>)? (receiver: Id, sel: Sel, $($arg: $type),*) {
+            $(note_source(receiver, $source);)?
             let receiver = hold_object(receiver);
             let sel = sel as usize;
             $(let $arg = <$type as Carry>::hold($arg);)*
@@ -412,14 +416,17 @@ queued! {
         primitive: u64, index_type: u64, index_buffer: Id, index_offset: u64,
         indirect: Id, offset: u64);
     copy_buffer_to_buffer_q => copy_buffer_to_buffer(
-        source: Id, source_offset: u64, destination: Id, destination_offset: u64, size: u64);
+        source: Id, source_offset: u64, destination: Id, destination_offset: u64, size: u64)
+        reads source;
     copy_buffer_to_texture_q => copy_buffer_to_texture(
         source: Id, source_offset: u64, bytes_per_row: u64, bytes_per_image: u64,
-        size: MtlSize, destination: Id, slice: u64, level: u64, origin: MtlOrigin);
+        size: MtlSize, destination: Id, slice: u64, level: u64, origin: MtlOrigin)
+        reads source;
     copy_buffer_to_texture_options_q => copy_buffer_to_texture_options(
         source: Id, source_offset: u64, bytes_per_row: u64, bytes_per_image: u64,
         size: MtlSize, destination: Id, slice: u64, level: u64, origin: MtlOrigin,
-        options: u64);
+        options: u64)
+        reads source;
     copy_texture_to_buffer_q => copy_texture_to_buffer(
         source: Id, slice: u64, level: u64, origin: MtlOrigin, size: MtlSize,
         destination: Id, destination_offset: u64, bytes_per_row: u64, bytes_per_image: u64);
@@ -441,18 +448,112 @@ queued! {
 
 drained! {
     commit_d => commit();
-    add_handler_d => add_handler(block: Id);
-    present_drawable_d => present_drawable(drawable: Id);
-    present_drawable_at_time_d => present_drawable_at_time(drawable: Id, at: f64);
     encode_signal_event_d => encode_signal_event(event: Id, value: u64);
     encode_wait_for_event_d => encode_wait_for_event(event: Id, value: u64);
     new_parallel_encoder_d => new_parallel_encoder(descriptor: Id) -> Id;
-    new_compute_encoder_d => new_compute_encoder() -> Id;
-    new_compute_encoder_with_dispatch_type_d =>
-        new_compute_encoder_with_dispatch_type(dispatch_type: u64) -> Id;
     new_sub_encoder_d => new_sub_encoder() -> Id;
     end_parallel_encoding_d => end_parallel_encoding();
     parallel_dealloc_d => parallel_dealloc();
+}
+
+/// A blit given `source` may copy its host pages as they are at commit, which
+/// a commit made on the worker would read too late.
+fn note_source(encoder: Id, source: Id) {
+    if encoder.is_null() || source.is_null() {
+        return;
+    }
+    // SAFETY: only buffers of this crate's reach a blit encoder.
+    let buffer = unsafe { object::body_ref::<Buffer>(source) };
+    if buffer.device_copy().is_some() || buffer.host_pages().is_none() {
+        return;
+    }
+    // SAFETY: an encoder of this crate's, and the command buffer it holds.
+    let command_buffer = unsafe { object::body_ref::<Encoder>(encoder) }.command_buffer;
+    unsafe { object::body_ref::<CommandBuffer>(command_buffer) }
+        .host_page_copies
+        .store(true, Ordering::Release);
+}
+
+/// `-commit`: the command buffer takes its place in its queue and becomes
+/// committed now, and what the CPU wrote to managed buffers is read now. The
+/// rest is made on the worker, after the calls queued before it.
+unsafe extern "C" fn commit_q(receiver: Id, sel: Sel) {
+    // SAFETY: a command buffer of this crate's.
+    let command = unsafe { object::body_ref::<CommandBuffer>(receiver) };
+    if command.host_page_copies.load(Ordering::Acquire) {
+        // SAFETY: the guest's call, as before.
+        return unsafe { commit_d(receiver, sel) };
+    }
+    // SAFETY: the guest's command buffer.
+    unsafe { super::queue::enqueue(receiver, sel) };
+    if !command.completion.commit() {
+        return;
+    }
+    let copied = copy_modified(command.gpu);
+    let receiver = hold_object(receiver);
+    let sel = sel as usize;
+    enqueue(Job::new(move || {
+        // SAFETY: the command buffer the guest committed, still held.
+        unsafe { commit_copied(receiver as Id, sel as Sel, copied) }
+    }));
+    send();
+}
+
+/// `-addScheduledHandler:` and `-addCompletedHandler:`: the block is copied
+/// now, off the guest's stack, and added after the calls queued before it.
+unsafe extern "C" fn add_handler_q(receiver: Id, sel: Sel, block: Id) {
+    // SAFETY: the guest's block and selector.
+    let Some((scheduled, block)) = (unsafe { copy_handler(sel, block) }) else {
+        return;
+    };
+    let receiver = hold_object(receiver);
+    enqueue(Job::new(move || {
+        push_handler(receiver as Id, scheduled, block)
+    }));
+    // Another thread may commit the command buffer next.
+    send();
+}
+
+/// `-presentDrawable:`: the drawable is taken from its layer now, as before,
+/// and presented once the work queued before it is done.
+unsafe extern "C" fn present_drawable_q(receiver: Id, _sel: Sel, drawable: Id) {
+    if drawable.is_null() || !crate::present::submit(drawable) {
+        return;
+    }
+    let drawable = OwnedObjcRef::retain(drawable);
+    let receiver = hold_object(receiver);
+    enqueue(Job::new(move || push_present(receiver as Id, drawable)));
+    send();
+}
+
+unsafe extern "C" fn present_drawable_at_time_q(receiver: Id, sel: Sel, drawable: Id, _at: f64) {
+    // SAFETY: the runtime presents immediately, as the untimed form does.
+    unsafe { present_drawable_q(receiver, sel, drawable) }
+}
+
+/// A compute encoder is made now, and the barrier over the work before it is
+/// recorded on the worker, after that work.
+fn queue_compute_encoder(receiver: Id, concurrent: bool) -> Id {
+    let encoder = compute_encoder(receiver, concurrent);
+    if !encoder.is_null() {
+        let receiver = hold_object(receiver);
+        enqueue(Job::new(move || order_after_earlier_work(receiver as Id)));
+        // A guest may make the encoder on one thread and encode on another.
+        send();
+    }
+    encoder
+}
+
+unsafe extern "C" fn new_compute_encoder_q(receiver: Id, _sel: Sel) -> Id {
+    queue_compute_encoder(receiver, false)
+}
+
+unsafe extern "C" fn new_compute_encoder_with_dispatch_type_q(
+    receiver: Id,
+    _sel: Sel,
+    dispatch_type: u64,
+) -> Id {
+    queue_compute_encoder(receiver, is_concurrent(dispatch_type))
 }
 
 /// `-endEncoding`: the encoder's calls go to the worker together, so another
@@ -891,38 +992,36 @@ pub(super) fn install() {
         "parallelRenderCommandEncoderWithDescriptor:",
         new_parallel_encoder_d as *const c_void,
     );
-    // A compute encoder records a barrier over the work before it as it is
-    // made, so that work has to be recorded first.
     replace(
         command,
         "computeCommandEncoder",
-        new_compute_encoder_d as *const c_void,
+        new_compute_encoder_q as *const c_void,
     );
     replace(
         command,
         "computeCommandEncoderWithDispatchType:",
-        new_compute_encoder_with_dispatch_type_d as *const c_void,
+        new_compute_encoder_with_dispatch_type_q as *const c_void,
     );
-    replace(command, "commit", commit_d as *const c_void);
+    replace(command, "commit", commit_q as *const c_void);
     replace(
         command,
         "addScheduledHandler:",
-        add_handler_d as *const c_void,
+        add_handler_q as *const c_void,
     );
     replace(
         command,
         "addCompletedHandler:",
-        add_handler_d as *const c_void,
+        add_handler_q as *const c_void,
     );
     replace(
         command,
         "presentDrawable:",
-        present_drawable_d as *const c_void,
+        present_drawable_q as *const c_void,
     );
     replace(
         command,
         "presentDrawable:atTime:",
-        present_drawable_at_time_d as *const c_void,
+        present_drawable_at_time_q as *const c_void,
     );
     replace(
         command,

@@ -5722,6 +5722,45 @@ fn a_managed_buffer_carries_modified_ranges_between_its_copies() {
     }
 }
 
+#[test]
+fn a_commit_carries_what_the_cpu_wrote_before_it_and_not_after() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let words = [1u32, 2, 3, 4];
+        let managed =
+            new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, MANAGED);
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let words_of = |buffer: Id| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents as *mut u32;
+            std::slice::from_raw_parts_mut(contents, 4)
+        };
+
+        words_of(managed)[1] = 20;
+        did_modify_range(managed, 4, 4);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        copy_buffer(blit, managed, shared, 16);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        // MTLCommandBufferStatusCommitted or later.
+        assert!(send_number_result(command, "status") >= 2);
+        // Written for the next commit, once this one has returned.
+        words_of(managed)[1] = 99;
+        did_modify_range(managed, 4, 4);
+        send_void(command, "waitUntilCompleted");
+        assert_eq!(words_of(shared), [1, 20, 3, 4]);
+
+        for buffer in [managed, shared] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
 fn check_remembered_sets_keep_their_textures(device: Id) {
     let kernel = kernel_from_source(
         device,

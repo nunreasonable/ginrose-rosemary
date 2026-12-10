@@ -305,6 +305,9 @@ pub(crate) struct CommandBuffer {
     /// Drawables `-presentDrawable:` asked for, presented once the work is done.
     presents: Vec<OwnedObjcRef>,
     completion: Arc<CommandCompletion>,
+    /// Whether a blit was given a buffer whose host pages commit may copy as
+    /// they are then, which only the recording finds out.
+    host_page_copies: std::sync::atomic::AtomicBool,
     recording: bool,
     /// `ROSEMARY_METAL_PROFILE`: shared with its parallel sub-encoders.
     profile: Option<Arc<crate::profile::Profile>>,

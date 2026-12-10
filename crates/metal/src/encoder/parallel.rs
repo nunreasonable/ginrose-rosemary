@@ -100,6 +100,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
             completed_handlers: Vec::new(),
             presents: Vec::new(),
             completion: Arc::new(CommandCompletion::new()),
+            host_page_copies: std::sync::atomic::AtomicBool::new(false),
             recording: true,
             profile: parent.profile.clone(),
             occlusion: Occlusion::default(),

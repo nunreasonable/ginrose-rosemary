@@ -1818,8 +1818,26 @@ pub(super) unsafe extern "C" fn attachment_clear_depth(receiver: Id, _sel: Sel) 
     attachment_of(receiver).map_or(1.0, |a| a.clear_depth)
 }
 
+/// A compute encoder. Dispatches are not tracked by what they touch, so they
+/// wait for all the work before them; blits wait copy by copy.
+pub(super) fn compute_encoder(command_buffer: Id, concurrent: bool) -> Id {
+    let encoder = new_encoder(command_buffer, Kind::Compute);
+    if !encoder.is_null() {
+        // SAFETY: the encoder just made.
+        unsafe { object::body::<Encoder>(encoder) }.concurrent = concurrent;
+    }
+    encoder
+}
+
+/// Order what a new compute encoder records after all the work before it.
+pub(super) fn order_after_earlier_work(command_buffer: Id) {
+    // SAFETY: an encoder is only made by a command buffer of this crate's.
+    unsafe { object::body::<CommandBuffer>(command_buffer) }.flush_hazards();
+}
+
 pub(super) unsafe extern "C" fn new_compute_encoder(receiver: Id, _sel: Sel) -> Id {
-    new_encoder(receiver, Kind::Compute)
+    order_after_earlier_work(receiver);
+    compute_encoder(receiver, false)
 }
 
 /// `MTLDispatchTypeConcurrent`.
@@ -1830,13 +1848,12 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
     _sel: Sel,
     dispatch_type: u64,
 ) -> Id {
-    let encoder = new_encoder(receiver, Kind::Compute);
-    if !encoder.is_null() {
-        // SAFETY: the encoder just made.
-        unsafe { object::body::<Encoder>(encoder) }.concurrent =
-            dispatch_type == DISPATCH_CONCURRENT;
-    }
-    encoder
+    order_after_earlier_work(receiver);
+    compute_encoder(receiver, is_concurrent(dispatch_type))
+}
+
+pub(super) fn is_concurrent(dispatch_type: u64) -> bool {
+    dispatch_type == DISPATCH_CONCURRENT
 }
 
 pub(super) unsafe extern "C" fn new_blit_encoder(receiver: Id, _sel: Sel) -> Id {
