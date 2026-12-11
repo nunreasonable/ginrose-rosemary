@@ -57,9 +57,10 @@ use crate::pipeline::{
 use crate::resource::{Buffer, DepthStencilState, SamplerState, Texture};
 use crate::stats::{self, Counter};
 
-/// Wait for what the recording thread has queued, when there is one: a test
-/// that counts what was recorded has to count after it.
-#[cfg(test)]
+/// Wait for what the recording thread has queued, when there is one: work that
+/// reaches the device another way than a command buffer has to follow the
+/// commits queued before it, and a test that counts what was recorded has to
+/// count after it.
 pub(crate) fn finish_recording() {
     if record::enabled() {
         record::drain();

@@ -1173,4 +1173,22 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGABRT));
     }
+
+    #[test]
+    fn a_drawable_presented_by_hand_follows_the_calls_queued_before_it() {
+        if !sdl3::isolated::run_here_with_env(&[("ROSEMARY_METAL_RECORD_THREAD", "1")]) {
+            return;
+        }
+        let made = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = made.clone();
+        enqueue(Job::new(move || {
+            std::thread::sleep(SLOW_CALL);
+            flag.store(true, Ordering::SeqCst);
+        }));
+        // A drawable no layer vended is not presented, but still waits.
+        let drawable = std::ptr::dangling_mut::<u8>().cast();
+        // SAFETY: an address the drawable cache only compares.
+        unsafe { crate::present::drawable_present(drawable, objc::sel::get("present")) };
+        assert!(made.load(Ordering::SeqCst));
+    }
 }

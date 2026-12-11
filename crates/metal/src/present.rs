@@ -546,7 +546,10 @@ unsafe extern "C" fn drawable_layer(receiver: Id, _sel: Sel) -> Id {
     unsafe { object::body::<Drawable>(receiver) }.layer
 }
 
-unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
+pub(crate) unsafe extern "C" fn drawable_present(receiver: Id, _sel: Sel) {
+    // The guest may have committed the frame just before, and a commit made on
+    // the recording thread has not reached its queue yet.
+    crate::encoder::finish_recording();
     if submit(receiver) {
         enqueue(objc::arc::retain(receiver));
     }
