@@ -14,6 +14,11 @@ use super::{SLOTS, STAGES, ScissorRect, Viewport};
 /// An object slot no call has set yet. No object lives at this address.
 const UNSET: usize = usize::MAX;
 
+/// Objects remembered as kept by the command buffer, by a hash of the
+/// address. One that falls out is only retained again.
+const KEPT_BITS: u32 = 7;
+const KEPT: usize = 1 << KEPT_BITS;
+
 pub(crate) struct GuestState {
     render_pipeline: Cell<usize>,
     compute_pipeline: Cell<usize>,
@@ -32,6 +37,11 @@ pub(crate) struct GuestState {
     buffers: [[Cell<(usize, u64)>; SLOTS]; STAGES],
     textures: [[Cell<usize>; SLOTS]; STAGES],
     samplers: [[Cell<usize>; SLOTS]; STAGES],
+    /// Objects a setter of this encoder bound. The worker's setter makes the
+    /// command buffer retain what it binds, and the command buffer outlives
+    /// every call of the encoder, so a later call naming one needs no hold
+    /// of its own.
+    kept: [Cell<usize>; KEPT],
 }
 
 /// Store `value` and say whether it was already there.
@@ -61,7 +71,20 @@ impl GuestState {
             buffers: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new((UNSET, 0)))),
             textures: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new(UNSET))),
             samplers: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new(UNSET))),
+            kept: std::array::from_fn(|_| Cell::new(UNSET)),
         }
+    }
+
+    /// Note `object` as bound by a setter whose call has been queued, after
+    /// that call holds it.
+    pub(crate) fn note_kept(&self, object: Id) {
+        if !object.is_null() {
+            self.kept[kept_slot(object)].set(object as usize);
+        }
+    }
+
+    pub(crate) fn is_kept(&self, object: Id) -> bool {
+        self.kept[kept_slot(object)].get() == object as usize
     }
 
     pub(crate) fn same_render_pipeline(&self, pipeline: Id) -> bool {
@@ -179,6 +202,10 @@ impl GuestState {
     }
 }
 
+fn kept_slot(object: Id) -> usize {
+    (object as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> (usize::BITS - KEPT_BITS)
+}
+
 fn forget<T: Copy>(
     table: &[[Cell<T>; SLOTS]; STAGES],
     stage: usize,
@@ -249,6 +276,18 @@ mod tests {
         assert!(!state.same_texture(2, texture, past));
         state.forget_textures(2, past, 4);
         state.forget_textures(2, u64::MAX, u64::MAX);
+    }
+
+    #[test]
+    fn only_an_object_a_setter_bound_is_kept() {
+        let state = GuestState::new();
+        let (bound, other) = (0x3000 as Id, 0x4000 as Id);
+        assert!(!state.is_kept(bound));
+        state.note_kept(bound);
+        assert!(state.is_kept(bound));
+        assert!(!state.is_kept(other));
+        state.note_kept(std::ptr::null_mut());
+        assert!(!state.is_kept(std::ptr::null_mut()));
     }
 
     #[test]

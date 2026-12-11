@@ -25,6 +25,17 @@ pub(super) fn enabled() -> bool {
     *ON
 }
 
+/// `ROSEMARY_METAL_RECORD_FEWER_RETAINS=1`: a call naming an object its
+/// encoder's command buffer keeps already is queued without a hold. It halves
+/// the retains, but measured no faster, so it is off unless asked for.
+fn fewer_retains() -> bool {
+    #[dynamic]
+    static ON: bool =
+        std::env::var_os("ROSEMARY_METAL_RECORD_FEWER_RETAINS").is_some_and(|value| value != "0");
+
+    *ON
+}
+
 /// The words a queued call keeps inline. A call whose arguments take more is
 /// boxed, which only the larger copies need.
 const JOB_WORDS: usize = 10;
@@ -358,17 +369,21 @@ fn worker() {
     }
 }
 
-/// How an argument crosses to the worker: an object as its address, held with
-/// the batch until the call has been made, anything else by value.
+/// How an argument of an encoder's call crosses to the worker: an object as
+/// its address, held with the batch until the call has been made unless the
+/// encoder's command buffer keeps it already, anything else by value.
 trait Carry: Sized {
     type Held: Send;
-    fn hold(self) -> Self::Held;
+    fn hold(self, encoder: Id) -> Self::Held;
     fn get(held: &Self::Held) -> Self;
 }
 
 impl Carry for Id {
     type Held = usize;
-    fn hold(self) -> usize {
+    fn hold(self, encoder: Id) -> usize {
+        if fewer_retains() && guest(encoder).is_kept(self) {
+            return self as usize;
+        }
         hold_object(self)
     }
     fn get(held: &usize) -> Id {
@@ -380,7 +395,7 @@ macro_rules! by_value {
     ($($type:ty),*) => {$(
         impl Carry for $type {
             type Held = $type;
-            fn hold(self) -> $type {
+            fn hold(self, _encoder: Id) -> $type {
                 self
             }
             fn get(held: &$type) -> $type {
@@ -423,15 +438,18 @@ fn skipped(same: bool) -> bool {
 /// `unless` names the check that finds the call changes nothing.
 macro_rules! queued {
     ($($name:ident $(<$stage:ident>)? => $original:ident($($arg:ident: $type:ty),*)
-        $(reads $source:ident)? $(unless |$state:ident| $same:expr)?;)*) => {$(
+        $(reads $source:ident)? $(keeps $kept:ident)? $(unless |$state:ident| $same:expr)?;)*) => {$(
         unsafe extern "C" fn $name $(<const $stage: usize>)? (receiver: Id, sel: Sel, $($arg: $type),*) {
             $(if skipped({ let $state = guest(receiver); $same }) {
                 return;
             })?
             $(note_source(receiver, $source);)?
+            $(let $arg = <$type as Carry>::hold($arg, receiver);)*
+            $(if fewer_retains() {
+                guest(receiver).note_kept($kept as Id);
+            })?
             let receiver = hold_object(receiver);
             let sel = sel as usize;
-            $(let $arg = <$type as Carry>::hold($arg);)*
             enqueue(Job::new(move || {
                 // SAFETY: the call the guest made, with every object it named
                 // still held.
@@ -457,11 +475,11 @@ macro_rules! drained {
 
 queued! {
     end_encoding_queued => end_encoding();
-    set_compute_pipeline_q => set_compute_pipeline(pipeline: Id)
+    set_compute_pipeline_q => set_compute_pipeline(pipeline: Id) keeps pipeline
         unless |state| state.same_compute_pipeline(pipeline);
-    set_render_pipeline_q => set_render_pipeline(pipeline: Id)
+    set_render_pipeline_q => set_render_pipeline(pipeline: Id) keeps pipeline
         unless |state| state.same_render_pipeline(pipeline);
-    set_depth_stencil_state_q => set_depth_stencil_state(depth: Id)
+    set_depth_stencil_state_q => set_depth_stencil_state(depth: Id) keeps depth
         unless |state| state.same_depth_state(depth);
     set_stencil_reference_q => set_stencil_reference(value: u32)
         unless |state| state.same_stencil(value, value);
@@ -533,13 +551,13 @@ queued! {
         destination_origin: MtlOrigin);
     generate_mipmaps_q => generate_mipmaps(texture: Id);
     synchronize_resource_q => synchronize_resource(resource: Id);
-    set_buffer_q<STAGE> => set_buffer(buffer: Id, offset: u64, index: u64)
+    set_buffer_q<STAGE> => set_buffer(buffer: Id, offset: u64, index: u64) keeps buffer
         unless |state| state.same_buffer(STAGE, buffer, offset, index);
     set_buffer_offset_q<STAGE> => set_buffer_offset(offset: u64, index: u64)
         unless |state| state.same_buffer_offset(STAGE, offset, index);
-    set_texture_q<STAGE> => set_texture(texture: Id, index: u64)
+    set_texture_q<STAGE> => set_texture(texture: Id, index: u64) keeps texture
         unless |state| state.same_texture(STAGE, texture, index);
-    set_sampler_q<STAGE> => set_sampler(sampler: Id, index: u64)
+    set_sampler_q<STAGE> => set_sampler(sampler: Id, index: u64) keeps sampler
         unless |state| state.same_sampler(STAGE, sampler, index);
 }
 
