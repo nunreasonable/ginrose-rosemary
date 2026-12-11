@@ -3,6 +3,7 @@ mod blit;
 mod command_buffer;
 mod compute;
 mod depth_bias;
+mod guest_state;
 mod hazards;
 mod parallel;
 mod pass;
@@ -317,6 +318,20 @@ pub(crate) struct CommandBuffer {
     /// work waits for only where it conflicts.
     hazards: Hazards,
 }
+
+/// An encoder object's body: the recording, which the worker makes once the
+/// record thread is on, then what the guest's thread keeps of it. The
+/// recording comes first, so the body read as an [`Encoder`] is the recording.
+#[repr(C)]
+pub(crate) struct EncoderObject {
+    pub worker: Encoder,
+    pub guest: guest_state::GuestState,
+}
+
+const _: () = assert!(
+    std::mem::offset_of!(EncoderObject, worker) == 0
+        && align_of::<EncoderObject>() == align_of::<Encoder>()
+);
 
 pub(crate) struct Encoder {
     pub command_buffer: Id,
@@ -870,7 +885,7 @@ pub(crate) fn install() {
     parallel::install();
     object::register::<CommandQueue>(c"RosemaryMTLCommandQueue");
     object::register::<CommandBuffer>(c"RosemaryMTLCommandBuffer");
-    object::register::<Encoder>(c"RosemaryMTLCommandEncoder");
+    object::register::<EncoderObject>(c"RosemaryMTLCommandEncoder");
     let descriptor =
         object::register::<queue::CommandBufferDescriptor>(c"MTLCommandBufferDescriptor");
     methods!(descriptor, {

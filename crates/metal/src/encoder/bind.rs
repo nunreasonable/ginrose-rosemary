@@ -8,7 +8,7 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
     // command buffer for as long as it lives - so it holds a reference to it
     // rather than trusting the guest to outlive the encoder it made.
     objc::arc::autorelease(object::make_with(c"RosemaryMTLCommandEncoder", move || {
-        Encoder {
+        let worker = Encoder {
             command_buffer: objc::arc::retain(command_buffer),
             kind,
             concurrent: false,
@@ -53,6 +53,10 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
             vertex_buffers: [(vk::Buffer::null(), 0); SLOTS],
             index_buffer: (vk::Buffer::null(), 0, vk::IndexType::UINT16),
             descriptor_scratch,
+        };
+        EncoderObject {
+            worker,
+            guest: super::guest_state::GuestState::new(),
         }
     }))
 }
@@ -71,7 +75,9 @@ pub(super) unsafe extern "C" fn encoder_dealloc(receiver: Id, _sel: Sel) {
     ));
     encoder.give_back_scratch();
     // SAFETY: the body was established by `object::make` and is not read again.
-    unsafe { std::ptr::drop_in_place(encoder as *mut Encoder) };
+    unsafe {
+        std::ptr::drop_in_place(object::body::<EncoderObject>(receiver) as *mut EncoderObject)
+    };
     objc::arc::finalize(receiver);
 }
 

@@ -13,6 +13,8 @@ use std::ffi::c_void;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::Once;
 
+use super::guest_state::GuestState;
+
 use static_init::dynamic;
 
 pub(super) fn enabled() -> bool {
@@ -390,12 +392,32 @@ by_value!(
     ScissorRect
 );
 
+/// What the guest's thread keeps of `encoder`.
+fn guest<'a>(encoder: Id) -> &'a GuestState {
+    // SAFETY: an encoder of this crate's, whose guest half only the thread
+    // encoding with it touches.
+    &unsafe { object::body_ref::<EncoderObject>(encoder) }.guest
+}
+
+/// A call that only sets again what the guest set last is not queued: the
+/// worker would find nothing to change.
+fn skipped(same: bool) -> bool {
+    if same {
+        stats::count(Counter::RecordSkipped);
+    }
+    same
+}
+
 /// A queued wrapper per method: the same signature, the same function called
 /// on the worker. `sel` goes as an address because some of them branch on it.
+/// `unless` names the check that finds the call changes nothing.
 macro_rules! queued {
     ($($name:ident $(<$stage:ident>)? => $original:ident($($arg:ident: $type:ty),*)
-        $(reads $source:ident)?;)*) => {$(
+        $(reads $source:ident)? $(unless |$state:ident| $same:expr)?;)*) => {$(
         unsafe extern "C" fn $name $(<const $stage: usize>)? (receiver: Id, sel: Sel, $($arg: $type),*) {
+            $(if skipped({ let $state = guest(receiver); $same }) {
+                return;
+            })?
             $(note_source(receiver, $source);)?
             let receiver = hold_object(receiver);
             let sel = sel as usize;
@@ -425,19 +447,32 @@ macro_rules! drained {
 
 queued! {
     end_encoding_queued => end_encoding();
-    set_compute_pipeline_q => set_compute_pipeline(pipeline: Id);
-    set_render_pipeline_q => set_render_pipeline(pipeline: Id);
-    set_depth_stencil_state_q => set_depth_stencil_state(state: Id);
-    set_stencil_reference_q => set_stencil_reference(value: u32);
-    set_stencil_references_q => set_stencil_references(front: u32, back: u32);
-    set_viewport_q => set_viewport(viewport: Viewport);
-    set_scissor_q => set_scissor(rect: ScissorRect);
-    set_depth_bias_q => set_depth_bias(bias: f32, slope_scale: f32, clamp: f32);
-    set_blend_color_q => set_blend_color(red: f32, green: f32, blue: f32, alpha: f32);
-    set_cull_mode_q => set_cull_mode(value: u64);
-    set_front_facing_winding_q => set_front_facing_winding(value: u64);
-    set_triangle_fill_mode_q => set_triangle_fill_mode(value: u64);
-    set_depth_clip_mode_q => set_depth_clip_mode(value: u64);
+    set_compute_pipeline_q => set_compute_pipeline(pipeline: Id)
+        unless |state| state.same_compute_pipeline(pipeline);
+    set_render_pipeline_q => set_render_pipeline(pipeline: Id)
+        unless |state| state.same_render_pipeline(pipeline);
+    set_depth_stencil_state_q => set_depth_stencil_state(depth: Id)
+        unless |state| state.same_depth_state(depth);
+    set_stencil_reference_q => set_stencil_reference(value: u32)
+        unless |state| state.same_stencil(value, value);
+    set_stencil_references_q => set_stencil_references(front: u32, back: u32)
+        unless |state| state.same_stencil(front, back);
+    set_viewport_q => set_viewport(viewport: Viewport)
+        unless |state| state.same_viewport(viewport);
+    set_scissor_q => set_scissor(rect: ScissorRect)
+        unless |state| state.same_scissor(rect);
+    set_depth_bias_q => set_depth_bias(bias: f32, slope_scale: f32, clamp: f32)
+        unless |state| state.same_depth_bias(bias, slope_scale, clamp);
+    set_blend_color_q => set_blend_color(red: f32, green: f32, blue: f32, alpha: f32)
+        unless |state| state.same_blend_color(red, green, blue, alpha);
+    set_cull_mode_q => set_cull_mode(value: u64)
+        unless |state| state.same_cull_mode(value);
+    set_front_facing_winding_q => set_front_facing_winding(value: u64)
+        unless |state| state.same_winding(value);
+    set_triangle_fill_mode_q => set_triangle_fill_mode(value: u64)
+        unless |state| state.same_fill_mode(value);
+    set_depth_clip_mode_q => set_depth_clip_mode(value: u64)
+        unless |state| state.same_depth_clip(value);
     order_after_earlier_passes_q => order_after_earlier_passes();
     set_visibility_result_mode_q => set_visibility_result_mode(mode: u64, offset: u64);
     memory_barrier_q => memory_barrier();
@@ -488,10 +523,14 @@ queued! {
         destination_origin: MtlOrigin);
     generate_mipmaps_q => generate_mipmaps(texture: Id);
     synchronize_resource_q => synchronize_resource(resource: Id);
-    set_buffer_q<STAGE> => set_buffer(buffer: Id, offset: u64, index: u64);
-    set_buffer_offset_q<STAGE> => set_buffer_offset(offset: u64, index: u64);
-    set_texture_q<STAGE> => set_texture(texture: Id, index: u64);
-    set_sampler_q<STAGE> => set_sampler(sampler: Id, index: u64);
+    set_buffer_q<STAGE> => set_buffer(buffer: Id, offset: u64, index: u64)
+        unless |state| state.same_buffer(STAGE, buffer, offset, index);
+    set_buffer_offset_q<STAGE> => set_buffer_offset(offset: u64, index: u64)
+        unless |state| state.same_buffer_offset(STAGE, offset, index);
+    set_texture_q<STAGE> => set_texture(texture: Id, index: u64)
+        unless |state| state.same_texture(STAGE, texture, index);
+    set_sampler_q<STAGE> => set_sampler(sampler: Id, index: u64)
+        unless |state| state.same_sampler(STAGE, sampler, index);
 }
 
 drained! {
@@ -621,6 +660,7 @@ unsafe extern "C" fn set_bytes_q<const STAGE: usize>(
     length: u64,
     index: u64,
 ) {
+    guest(receiver).forget_buffers(STAGE, index, 1);
     let receiver = hold_object(receiver);
     let sel = sel as usize;
     let valid = !bytes.is_null() && length > 0 && length <= SET_BYTES_LIMIT;
@@ -653,6 +693,7 @@ unsafe extern "C" fn set_viewports_q(
     viewports: *const Viewport,
     count: u64,
 ) {
+    guest(receiver).forget_viewport();
     let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's array, `count` long.
@@ -669,6 +710,7 @@ unsafe extern "C" fn set_scissors_q(
     rectangles: *const ScissorRect,
     count: u64,
 ) {
+    guest(receiver).forget_scissor();
     let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's array, `count` long.
@@ -716,6 +758,7 @@ unsafe extern "C" fn set_buffers_q<const STAGE: usize>(
     offsets: *const u64,
     range: NsRange,
 ) {
+    guest(receiver).forget_buffers(STAGE, range.location, range.length);
     let receiver = hold_object(receiver);
     let sel = sel as usize;
     // SAFETY: the guest's arrays, `range.length` long.
@@ -765,6 +808,7 @@ unsafe extern "C" fn set_textures_q<const STAGE: usize>(
     textures: *const Id,
     range: NsRange,
 ) {
+    guest(receiver).forget_textures(STAGE, range.location, range.length);
     unsafe { queue_ranged(receiver, sel, textures, range, set_textures::<STAGE>) }
 }
 
@@ -774,6 +818,7 @@ unsafe extern "C" fn set_samplers_q<const STAGE: usize>(
     samplers: *const Id,
     range: NsRange,
 ) {
+    guest(receiver).forget_samplers(STAGE, range.location, range.length);
     unsafe { queue_ranged(receiver, sel, samplers, range, set_samplers::<STAGE>) }
 }
 
