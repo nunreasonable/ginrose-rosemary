@@ -10,6 +10,7 @@ mod engine;
 mod gtk;
 mod js;
 mod keys;
+mod large_stack;
 mod legacy;
 mod web_view;
 

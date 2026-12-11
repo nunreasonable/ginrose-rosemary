@@ -1074,7 +1074,9 @@ fn make_window(engine: &Engine, gtk: Ptr, width: c_int, height: c_int) -> Option
         (api.gtk_widget_grab_focus)(gtk);
         // Realized, the window has its `wl_surface`, whose id is what the
         // compositor knows it by; presented, it becomes a toplevel.
-        if let Err(error) = engine::with_large_stack(|| (api.gtk_widget_realize)(window)) {
+        if let Err(error) =
+            crate::large_stack::with_large_stack(|| (api.gtk_widget_realize)(window))
+        {
             engine::warn_once(&format!(
                 "could not allocate a larger stack for GTK: {error}"
             ));
