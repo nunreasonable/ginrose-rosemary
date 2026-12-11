@@ -437,10 +437,9 @@ pub fn apply() {
         return;
     }
     let current = CURRENT.load(std::sync::atomic::Ordering::Acquire) as Id;
-    let chosen = match rects_enabled() {
-        true => holding_rect().unwrap_or(current),
-        false => current,
-    };
+    let holding = holding_rect();
+    *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = holding;
+    let chosen = holding.map_or(current, |(_, cursor)| cursor as Id);
     if tracing() {
         // Only on a change: this runs on every mouse move.
         static LAST: std::sync::atomic::AtomicUsize =
@@ -459,15 +458,32 @@ pub fn apply() {
     show(chosen);
 }
 
-/// The cursor of the last rectangle installed that holds the pointer, which is
-/// AppKit's order for overlapping rectangles.
-fn holding_rect() -> Option<Id> {
+/// The rectangle [`apply`] last found the pointer in, as its view and cursor.
+static ENTERED: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+
+/// A mouse move. AppKit puts a rectangle's cursor up as the pointer enters the
+/// rectangle, so a `-set` made inside it, such as a hand over a button the
+/// program draws itself, holds until the pointer crosses into another one.
+pub fn pointer_moved() {
+    if holding_rect() == *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) {
+        sync_visibility();
+        return;
+    }
+    apply();
+}
+
+/// The view and cursor of the last rectangle installed that holds the pointer,
+/// which is AppKit's order for overlapping rectangles.
+fn holding_rect() -> Option<(usize, usize)> {
+    if !rects_enabled() {
+        return None;
+    }
     let rects = RECTS.lock().unwrap_or_else(|e| e.into_inner());
     rects.iter().rev().find_map(|entry| {
         let view = entry.view as Id;
         // SAFETY: a live view; its `-dealloc` removes the entry.
         let point = unsafe { crate::view::pointer_in(view) }?;
-        crate::view::holds(view, entry.rect, point).then_some(entry.cursor as Id)
+        crate::view::holds(view, entry.rect, point).then_some((entry.view, entry.cursor))
     })
 }
 
@@ -1269,6 +1285,49 @@ mod tests {
             shape(position::TOP | position::BOTTOM, directions::ALL),
             None
         );
+    }
+
+    #[test]
+    fn a_cursor_set_inside_a_rectangle_holds_until_the_pointer_leaves_it() {
+        // What the pointer shows is process-wide.
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let rect = |x: f64, width: f64| NSRect {
+            origin: NSPoint { x, y: 0.0 },
+            size: NSSize {
+                width,
+                height: 100.0,
+            },
+        };
+        let new = |class| objc::object::create_instance(objc::class::lookup(class).unwrap(), 0);
+        let (window, view) = (new(c"NSWindow"), new(c"NSView"));
+        let [fallback, left, right, button] = [0, 1, 2, 3].map(cursor_for);
+        let set = objc::sel::get("set");
+        // SAFETY: objects this test made, and the signatures of the methods.
+        unsafe {
+            let init = objc::sel::get("initWithFrame:");
+            objc::msg_send!(view, init, rect(0.0, 200.0) => NSRect; Id);
+            objc::msg_send!(window, objc::sel::get("setContentView:"), view => Id; ());
+            super::set(fallback, set);
+        }
+        let move_to = |x| {
+            crate::window::TEST_POINTER.set(Some(NSPoint { x, y: 10.0 }));
+            pointer_moved();
+            SHOWN_OBJECT.load(std::sync::atomic::Ordering::Acquire) as Id
+        };
+        move_to(250.0);
+        add_rect(view, rect(0.0, 100.0), left);
+        add_rect(view, rect(100.0, 100.0), right);
+
+        assert_eq!(move_to(10.0), left, "entering puts the rectangle's up");
+        // SAFETY: a cursor.
+        unsafe { super::set(button, set) };
+        assert_eq!(move_to(20.0), button, "a move inside keeps what was set");
+        assert_eq!(move_to(110.0), right, "crossing into another");
+        assert_eq!(move_to(250.0), button, "outside all of them");
+        crate::window::TEST_POINTER.set(None);
     }
 
     /// The hide state is process-wide, so the tests that touch it take turns.
