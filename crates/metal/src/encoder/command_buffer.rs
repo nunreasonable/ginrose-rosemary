@@ -226,7 +226,8 @@ pub(super) fn push_handler(receiver: Id, scheduled: bool, block: OwnedBlock) {
 /// guest commits: it may write the buffer again as soon as commit returns.
 pub(super) struct CopiedRange {
     buffer: OwnedObjcRef,
-    stale: Option<(vk::Buffer, u64, Vec<u8>)>,
+    /// The device copy, and each stale range's start with its bytes.
+    stale: Option<(vk::Buffer, Vec<(u64, Vec<u8>)>)>,
 }
 
 /// Read every stale range of `gpu`'s managed buffers now, for a commit made
@@ -238,15 +239,22 @@ pub(super) fn copy_modified(gpu: &Gpu) -> Vec<CopiedRange> {
             // SAFETY: a buffer of this crate's, with the reference taken when
             // it was marked, which the range now owns.
             let body = unsafe { object::body::<Buffer>(object) };
-            let stale = body.take_stale().map(|(device, start, end)| {
-                // SAFETY: the stale range lies inside the buffer's contents.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        body.inner.contents.add(start as usize),
-                        (end - start) as usize,
-                    )
-                };
-                (device, start, bytes.to_vec())
+            let stale = body.take_stale().map(|(device, stale)| {
+                let ranges = stale
+                    .as_slice()
+                    .iter()
+                    .map(|&(start, end)| {
+                        // SAFETY: a stale range lies inside the buffer's contents.
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                body.inner.contents.add(start as usize),
+                                (end - start) as usize,
+                            )
+                        };
+                        (start, bytes.to_vec())
+                    })
+                    .collect();
+                (device, ranges)
             });
             CopiedRange {
                 buffer: OwnedObjcRef::adopt(object),
@@ -292,10 +300,12 @@ fn resolve_snapshots(
             for object in crate::resource::take_modified(command.gpu) {
                 // SAFETY: the reference taken when the buffer was marked.
                 let body = unsafe { object::body::<Buffer>(object) };
-                if let Some((device, start, end)) = body.take_stale() {
-                    // SAFETY: the stale range lies inside the buffer's contents.
-                    let from = unsafe { body.inner.contents.add(start as usize) };
-                    carry(command, &mut carried, (device, start), from, end - start);
+                if let Some((device, stale)) = body.take_stale() {
+                    for &(start, end) in stale.as_slice() {
+                        // SAFETY: a stale range lies inside the buffer's contents.
+                        let from = unsafe { body.inner.contents.add(start as usize) };
+                        carry(command, &mut carried, (device, start), from, end - start);
+                    }
                 }
                 command.retain(object);
                 objc::arc::release(object);
@@ -303,15 +313,17 @@ fn resolve_snapshots(
         }
         Some(copied) => {
             for range in copied {
-                if let Some((device, start, bytes)) = &range.stale {
-                    let length = bytes.len() as u64;
-                    carry(
-                        command,
-                        &mut carried,
-                        (*device, *start),
-                        bytes.as_ptr(),
-                        length,
-                    );
+                if let Some((device, ranges)) = &range.stale {
+                    for (start, bytes) in ranges {
+                        let length = bytes.len() as u64;
+                        carry(
+                            command,
+                            &mut carried,
+                            (*device, *start),
+                            bytes.as_ptr(),
+                            length,
+                        );
+                    }
                 }
                 command.retain(range.buffer.as_id());
             }
