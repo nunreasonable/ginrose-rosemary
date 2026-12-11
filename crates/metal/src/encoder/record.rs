@@ -269,6 +269,14 @@ fn wait() {
 }
 
 fn worker() {
+    // A panic here would leave every thread that waits for the queue waiting.
+    struct Abort;
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            std::process::abort();
+        }
+    }
+    let _abort = Abort;
     ON_WORKER.set(true);
     // The calls are this crate's own, but releasing what they held can reach a
     // guest's `-dealloc`, which reads Darwin's thread-local state.
@@ -1123,5 +1131,46 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [2, 2, 2]);
         assert_eq!(objc::arc::retain_count(object), 1);
         objc::arc::release(object);
+    }
+
+    /// How long a queued call keeps the worker busy, to see who waits for it.
+    const SLOW_CALL: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// Set in the child that `a_panic_on_the_worker_ends_the_process` starts.
+    const PANIC_CHILD: &str = "ROSEMARY_TEST_RECORD_PANIC";
+
+    #[test]
+    fn a_panic_on_the_worker_ends_the_process() {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            enqueue(Job::new(|| panic!("a call that fails on the worker")));
+            send();
+            wait();
+            return;
+        }
+        let name = std::thread::current()
+            .name()
+            .expect("a libtest thread")
+            .to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1"])
+            .env(PANIC_CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the test in its own process");
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > LIMIT {
+                let _ = child.kill();
+                panic!("the process waited for a worker that had panicked");
+            }
+            std::thread::sleep(SLOW_CALL);
+        };
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGABRT));
     }
 }
