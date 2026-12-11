@@ -1,0 +1,125 @@
+name: ginrose-release
+
+# Pushing a tag ginrose-AA.X.Y.Z releases Ginrose's Rosemary on its own: the
+# launcher lists these releases and downloads the one picked, so a Rosemary fix
+# does not need a Ginrose release. Run by hand, it releases a tag that is
+# already pushed, built with this workflow's scripts.
+#
+# tools/ginrose/needs-ginrose, when the tag has it, holds the oldest Ginrose
+# version that can run this Rosemary; the launcher reads it from the line
+# "Needs Ginrose <version> or later." of the notes. tools/ginrose/notes.md,
+# when the tag has it, goes at the top of the notes.
+on:
+  push:
+    tags: ["ginrose-[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release, ginrose-AA.X.Y.Z
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie
+    steps:
+      # git, so that `rosemary --version` can name its commit.
+      - run: apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
+      - uses: actions/checkout@v7
+        with:
+          path: ci
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+      - run: ci/tools/ginrose/build-rosemary.sh src out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rosemary-${{ matrix.arch }}
+          path: out/rosemary-ginrose-${{ matrix.arch }}
+          if-no-files-found: error
+
+  freebsd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+      # Built on the oldest FreeBSD release still supported, so it runs on that
+      # release and later ones.
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.4"
+          mem: 12288
+          prepare: |
+            pkg install -y sdl3 curl libxkbcommon pkgconf cmake gmake bash git rustup-init
+          run: |
+            set -eu
+            rustup-init -y -q --profile minimal --default-toolchain 1.99
+            . "$HOME/.cargo/env"
+            git config --global --add safe.directory '*'
+            cd src
+            RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --bin rosemary --profile fullnative
+            install -m755 target/fullnative/rosemary ../rosemary-ginrose-x86_64-freebsd
+            # The workspace is copied back to the runner: leave the build out.
+            rm -rf target
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rosemary-freebsd
+          path: rosemary-ginrose-x86_64-freebsd
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, freebsd]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: src
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          case "$TAG" in
+            ginrose-[0-9]*) version=${TAG#ginrose-} ;;
+            *) echo "::error::$TAG is not ginrose-AA.X.Y.Z"; exit 1 ;;
+          esac
+          cd files
+          chmod 755 rosemary-ginrose-*
+          sha256sum rosemary-ginrose-* > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          {
+            [ ! -f src/tools/ginrose/notes.md ] || { cat src/tools/ginrose/notes.md; echo; }
+            echo "The Rosemary that Ginrose and Ginrose Studio download. In the launcher's System tab, pick ginrose-rosemary, choose this version and press Download. The Flatpak runs the Rosemary it comes with."
+            echo
+            if [ -f src/tools/ginrose/needs-ginrose ]; then
+              echo "Needs Ginrose $(tr -d '[:space:]' < src/tools/ginrose/needs-ginrose) or later."
+              echo
+            fi
+            echo "Built for any x86-64-v2 CPU (x86_64) or any aarch64 CPU, needing glibc 2.39 or newer, and for FreeBSD 14.4 or later on x86_64. Source: this tag."
+          } > body.md
+          gh release create "$TAG" --verify-tag --latest \
+            --title "ginrose-rosemary $version" --notes-file body.md files/*
