@@ -82,6 +82,7 @@ counters!(
     HandlerRunMicros = "completion_handler_run_micros",
     RecordJobs = "record_jobs",
     RecordDrainMicros = "record_drain_micros",
+    RecordWakes = "record_wakes",
 );
 
 #[allow(clippy::declare_interior_mutable_const)]

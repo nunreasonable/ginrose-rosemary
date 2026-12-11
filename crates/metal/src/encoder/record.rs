@@ -135,6 +135,8 @@ struct Queue {
     done: u64,
     /// Whether the worker is waiting for work, the only time it needs waking.
     asleep: bool,
+    /// Threads waiting for calls to be made, the only time `IDLE` is notified.
+    waiting: usize,
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue {
@@ -143,6 +145,7 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue {
     queued: 0,
     done: 0,
     asleep: false,
+    waiting: 0,
 });
 static WORK: Condvar = Condvar::new();
 static IDLE: Condvar = Condvar::new();
@@ -233,6 +236,7 @@ fn hand_over(batch: Batch) -> Option<Batch> {
     let asleep = queue.asleep;
     drop(queue);
     if asleep {
+        stats::count(Counter::RecordWakes);
         WORK.notify_one();
     }
     spare
@@ -255,9 +259,11 @@ fn wait() {
         return;
     }
     let start = stats::timer();
+    queue.waiting += 1;
     while queue.done < target {
         queue = IDLE.wait(queue).expect("the recording queue");
     }
+    queue.waiting -= 1;
     drop(queue);
     stats::finish_timer(Counter::RecordDrainMicros, start);
 }
@@ -293,8 +299,11 @@ fn worker() {
         queue.done += count;
         let room = SPARE_BATCHES.saturating_sub(queue.spare.len());
         queue.spare.extend(batches.into_iter().take(room));
+        let waiting = queue.waiting > 0;
         drop(queue);
-        IDLE.notify_all();
+        if waiting {
+            IDLE.notify_all();
+        }
     }
 }
 
