@@ -137,6 +137,8 @@ struct Queue {
     asleep: bool,
     /// Threads waiting for calls to be made, the only time `IDLE` is notified.
     waiting: usize,
+    /// Set as the process exits, after which nothing more is queued.
+    closed: bool,
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue {
@@ -146,10 +148,14 @@ static QUEUE: Mutex<Queue> = Mutex::new(Queue {
     done: 0,
     asleep: false,
     waiting: 0,
+    closed: false,
 });
 static WORK: Condvar = Condvar::new();
 static IDLE: Condvar = Condvar::new();
 static WORKER: Once = Once::new();
+
+/// How long exit waits for the worker to make what was queued before it.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Calls a thread collects before it hands them over: one handover, and at
 /// most one wake of the worker, per this many calls rather than per call.
@@ -228,8 +234,17 @@ fn hand_over(batch: Batch) -> Option<Batch> {
             .name("metal:record".to_string())
             .spawn(worker)
             .expect("a thread to record Metal encoders on");
+        // SAFETY: registers a function that lives as long as the process.
+        if unsafe { libc::atexit(close_at_exit) } != 0 {
+            gpu::trace("Metal recording: atexit registration failed");
+        }
     });
     let mut queue = QUEUE.lock().expect("the recording queue");
+    if queue.closed {
+        // Its objects are the exiting process's to reclaim.
+        std::mem::forget(batch);
+        return None;
+    }
     queue.queued += batch.jobs.len() as u64;
     queue.batches.push_back(batch);
     let spare = queue.spare.pop();
@@ -266,6 +281,22 @@ fn wait() {
     queue.waiting -= 1;
     drop(queue);
     stats::finish_timer(Counter::RecordDrainMicros, start);
+}
+
+/// Have the worker out of the driver before `exit` runs the driver's own
+/// handlers, which were registered when it was loaded and so run after this.
+extern "C" fn close_at_exit() {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.closed = true;
+    if ON_WORKER.get() {
+        return;
+    }
+    let target = queue.queued;
+    queue.waiting += 1;
+    let (mut queue, _) = IDLE
+        .wait_timeout_while(queue, EXIT_WAIT, |queue| queue.done < target)
+        .unwrap_or_else(|e| e.into_inner());
+    queue.waiting -= 1;
 }
 
 fn worker() {
