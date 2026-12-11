@@ -1,16 +1,20 @@
 //! Calls into GTK that need the stack room of a host main thread.
 
-/// Run `f` on the calling thread, on a fresh stack the size of a host main
-/// thread's.
+/// Run `f` on the calling thread: with `ROSEMARY_WEBKIT_LARGE_STACK` set, on
+/// a fresh stack the size of a host main thread's.
 ///
 /// GTK's Vulkan device enumeration can exhaust the smaller stacks an app's
-/// fibers and Darwin threads run on.
-#[cfg(target_os = "linux")]
-pub(crate) use linux::with_large_stack;
-
-/// Web views run only on Linux hosts, so nothing here reaches GTK.
-#[cfg(not(target_os = "linux"))]
+/// fibers and Darwin threads run on. Web views run only on Linux hosts.
 pub(crate) fn with_large_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
+    #[cfg(target_os = "linux")]
+    {
+        const LARGE_STACK_ENV: &str = "ROSEMARY_WEBKIT_LARGE_STACK";
+        #[static_init::dynamic]
+        static ENABLED: bool = std::env::var_os(LARGE_STACK_ENV).is_some_and(|value| value != "0");
+        if *ENABLED {
+            return linux::on_new_stack(f);
+        }
+    }
     Ok(f())
 }
 
@@ -98,7 +102,7 @@ mod linux {
         if task.is_null() {
             std::process::abort();
         }
-        // SAFETY: `with_large_stack` publishes a live task until this returns.
+        // SAFETY: `on_new_stack` publishes a live task until this returns.
         unsafe { ((*task).invoke)((*task).context) };
     }
 
@@ -109,7 +113,7 @@ mod linux {
 
     /// # Safety
     ///
-    /// `context` points to the live `Call<T>` in `with_large_stack`.
+    /// `context` points to the live `Call<T>` in `on_new_stack`.
     unsafe fn invoke<T>(context: *mut c_void) {
         // SAFETY: as the caller promises.
         let call = unsafe { &mut *context.cast::<Call<'_, T>>() };
@@ -118,7 +122,7 @@ mod linux {
         call.result.write(catch_unwind(AssertUnwindSafe(f)));
     }
 
-    pub(crate) fn with_large_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
+    pub(super) fn on_new_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
         let stack = Stack::new()?;
         let mut caller = MaybeUninit::<libc::ucontext_t>::zeroed();
         let mut callee = MaybeUninit::<libc::ucontext_t>::zeroed();
@@ -183,7 +187,7 @@ mod linux {
         fn a_call_runs_on_another_stack_of_the_same_thread() {
             let thread = unsafe { libc::pthread_self() };
             let caller = stack_marker();
-            let result = with_large_stack(|| {
+            let result = on_new_stack(|| {
                 assert_eq!(unsafe { libc::pthread_self() }, thread);
                 assert_ne!(stack_marker(), caller);
                 42
@@ -199,7 +203,7 @@ mod linux {
             const DEEP: usize = 4 * 1024 * 1024;
             std::thread::Builder::new()
                 .stack_size(SMALL_STACK)
-                .spawn(|| with_large_stack(|| use_stack(DEEP)).expect("switch stacks"))
+                .spawn(|| on_new_stack(|| use_stack(DEEP)).expect("switch stacks"))
                 .expect("start a small-stack thread")
                 .join()
                 .expect("the deep call fits");
@@ -207,9 +211,9 @@ mod linux {
 
         #[test]
         fn a_call_can_switch_again_from_a_switched_stack() {
-            let result = with_large_stack(|| {
+            let result = on_new_stack(|| {
                 let outer = stack_marker();
-                with_large_stack(|| {
+                on_new_stack(|| {
                     assert_ne!(stack_marker(), outer);
                     42
                 })
@@ -222,7 +226,7 @@ mod linux {
         #[test]
         fn a_panic_resumes_on_the_callers_stack() {
             let caught = catch_unwind(AssertUnwindSafe(|| {
-                with_large_stack::<()>(|| panic!("test panic")).expect("switch stacks");
+                on_new_stack::<()>(|| panic!("test panic")).expect("switch stacks");
             }));
             assert!(caught.is_err());
         }

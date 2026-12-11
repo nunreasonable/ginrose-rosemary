@@ -4046,6 +4046,7 @@ dependencies = [
  "prefix",
  "sdl3",
  "smithay",
+ "static_init",
  "wayland-client",
  "wayland-protocols",
 ]

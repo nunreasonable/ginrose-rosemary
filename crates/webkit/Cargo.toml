@@ -14,6 +14,7 @@ prefix.workspace = true
 darwin.workspace = true
 foundation.workspace = true
 libc.workspace = true
+static_init.workspace = true
 sdl3.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
