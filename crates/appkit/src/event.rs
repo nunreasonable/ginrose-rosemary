@@ -766,9 +766,8 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 return;
             }
             // Before the drop below: a cursor rectangle applies whether or not
-            // anything asked for `-mouseMoved:`, and AppKit re-decides the
-            // pointer on every move rather than only when a rectangle changes.
-            crate::cursor::apply();
+            // anything asked for `-mouseMoved:`.
+            crate::cursor::pointer_moved();
             crate::cursor::update_tracking(object_for(id), held.is_some());
             let fields = |window, location| Fields {
                 kind: crate::button::dragged_kind(held),

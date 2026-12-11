@@ -437,10 +437,9 @@ pub fn apply() {
         return;
     }
     let current = CURRENT.load(std::sync::atomic::Ordering::Acquire) as Id;
-    let chosen = match rects_enabled() {
-        true => holding_rect().unwrap_or(current),
-        false => current,
-    };
+    let holding = holding_rect();
+    *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = holding;
+    let chosen = holding.map_or(current, |(_, cursor)| cursor as Id);
     if tracing() {
         // Only on a change: this runs on every mouse move.
         static LAST: std::sync::atomic::AtomicUsize =
@@ -459,15 +458,32 @@ pub fn apply() {
     show(chosen);
 }
 
-/// The cursor of the last rectangle installed that holds the pointer, which is
-/// AppKit's order for overlapping rectangles.
-fn holding_rect() -> Option<Id> {
+/// The rectangle [`apply`] last found the pointer in, as its view and cursor.
+static ENTERED: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+
+/// A mouse move. AppKit puts a rectangle's cursor up as the pointer enters the
+/// rectangle, so a `-set` made inside it, such as a hand over a button the
+/// program draws itself, holds until the pointer crosses into another one.
+pub fn pointer_moved() {
+    if holding_rect() == *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) {
+        sync_visibility();
+        return;
+    }
+    apply();
+}
+
+/// The view and cursor of the last rectangle installed that holds the pointer,
+/// which is AppKit's order for overlapping rectangles.
+fn holding_rect() -> Option<(usize, usize)> {
+    if !rects_enabled() {
+        return None;
+    }
     let rects = RECTS.lock().unwrap_or_else(|e| e.into_inner());
     rects.iter().rev().find_map(|entry| {
         let view = entry.view as Id;
         // SAFETY: a live view; its `-dealloc` removes the entry.
         let point = unsafe { crate::view::pointer_in(view) }?;
-        crate::view::holds(view, entry.rect, point).then_some(entry.cursor as Id)
+        crate::view::holds(view, entry.rect, point).then_some((entry.view, entry.cursor))
     })
 }
 
