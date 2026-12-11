@@ -44,6 +44,7 @@ impl Job {
         if Self::fits::<F>() {
             Self::inline(call)
         } else {
+            stats::count(Counter::RecordBoxed);
             Self::inline(Box::new(call))
         }
     }
@@ -190,6 +191,7 @@ fn hold_object(object: Id) -> usize {
         return address;
     }
     if !PENDING.with_borrow(|pending| pending.0.holds(address)) {
+        stats::count(Counter::RecordHolds);
         // Retained outside the borrow: a retain can reach a guest's code.
         let reference = OwnedObjcRef::retain(object);
         PENDING.with_borrow_mut(|pending| pending.0.add(address, reference));
