@@ -90,7 +90,15 @@ impl Drop for Job {
 
 /// The objects a batch's calls name, each held once until every call of the
 /// batch has been made, rather than once per call.
-const RECENT: usize = 16;
+const RECENT_BITS: u32 = 6;
+const RECENT: usize = 1 << RECENT_BITS;
+
+/// The slot of `recent` an object's address goes in. Objects of one class sit
+/// at addresses that share their low bits, so those alone would put every
+/// encoder, or every buffer, in one slot.
+fn recent_slot(address: usize) -> usize {
+    (address as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> (usize::BITS - RECENT_BITS)
+}
 
 /// A thread's calls as they go to the worker, with what keeps their objects
 /// alive.
@@ -111,12 +119,12 @@ impl Batch {
     }
 
     fn holds(&self, address: usize) -> bool {
-        self.recent[(address >> 4) % RECENT] == address
+        self.recent[recent_slot(address)] == address
     }
 
     fn add(&mut self, address: usize, reference: OwnedObjcRef) {
         self.held.push(reference);
-        self.recent[(address >> 4) % RECENT] = address;
+        self.recent[recent_slot(address)] = address;
     }
 
     /// Emptied for reuse, keeping what was allocated.
@@ -1189,6 +1197,19 @@ mod tests {
     fn a_job_too_large_for_its_slot_still_runs() {
         assert!(!Job::fits::<[u64; JOB_WORDS + 1]>());
         check_job::<{ JOB_WORDS * 2 }>();
+    }
+
+    #[test]
+    fn objects_at_aligned_addresses_spread_over_the_recent_slots() {
+        for stride in [0x100, 0x1000, 0x4000] {
+            let slots: std::collections::HashSet<_> =
+                (1..=16).map(|at| recent_slot(at * stride)).collect();
+            assert!(
+                slots.len() >= 12,
+                "stride {stride:#x}: {} slots",
+                slots.len()
+            );
+        }
     }
 
     #[test]
