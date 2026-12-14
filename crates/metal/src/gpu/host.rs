@@ -212,7 +212,12 @@ impl Gpu {
         let Some(pages) = self.create_host_pages(HOST_BACKED_MIN) else {
             return;
         };
-        match self.import(&pages, 0, pages.size) {
+        let tried = self.import(&pages, 0, pages.size);
+        super::diag14::log15(format!(
+            "host import check: {:?}",
+            tried.as_ref().map(|_| "works")
+        ));
+        match tried {
             Ok(import) => pages.imports.lock().expect("host imports").push(import),
             Err(reason) => {
                 super::trace(format!(
