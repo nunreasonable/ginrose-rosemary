@@ -848,6 +848,13 @@ impl Gpu {
         entry: &str,
     ) -> Result<vk::ShaderModule, String> {
         dump_spirv(entry, words);
+        if entry == "blitTexture2D_R8" && super::diag14::first(format!("spirv/{entry}")) {
+            super::diag14::log15(format!("spirv {entry} {} words", words.len()));
+            for (i, chunk) in words.chunks(64).enumerate() {
+                let hex: String = chunk.iter().map(|w| format!("{w:08x}")).collect();
+                super::diag14::log15(format!("spirv {i:03} {hex}"));
+            }
+        }
         let info = vk::ShaderModuleCreateInfo::default().code(words);
         // SAFETY: `words` lives across the call and is SPIR-V this process emitted.
         unsafe { self.device.create_shader_module(&info, None) }

@@ -73,12 +73,21 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups(
         .into()
     });
     encoder.order_dispatches();
+    let watched = diag15::watched(state).map(|n| {
+        (
+            n,
+            diag15::before(encoder, state, n, groups, per_group, counts),
+        )
+    });
     encoder.record_as(label, || unsafe {
         command
             .gpu
             .device
             .cmd_dispatch(command.command_buffer, counts[0], counts[1], counts[2])
     });
+    if let Some((n, region)) = watched {
+        diag15::after(encoder, n, region);
+    }
     // A serial encoder's next dispatch sees everything this one wrote.
     if !encoder.concurrent {
         encoder.ordered.set(Ordered::DispatchesOwed);

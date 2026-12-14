@@ -107,6 +107,11 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
     stats::add(Counter::SetBytesBytes, length);
     // SAFETY: the guest promised `length` readable bytes.
     let source = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+    if STAGE == COMPUTE && index == 0 {
+        *super::diag15::PARAMS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = source.to_vec();
+    }
     let Some((buffer, offset)) = encoder.command().upload(source) else {
         return;
     };

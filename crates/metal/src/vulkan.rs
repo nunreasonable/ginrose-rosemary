@@ -645,6 +645,11 @@ fn query_target(
                 demote.shader_demote_to_helper_invocation == vk::TRUE;
         }
     }
+    crate::gpu::diag14::log15(format!(
+        "target {target:?} minStorageBufferOffsetAlignment {} minUniformBufferOffsetAlignment {}",
+        properties.limits.min_storage_buffer_offset_alignment,
+        properties.limits.min_uniform_buffer_offset_alignment
+    ));
     target
 }
 

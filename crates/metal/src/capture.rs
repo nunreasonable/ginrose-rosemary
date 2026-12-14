@@ -195,8 +195,51 @@ fn worker() {
     }
 }
 
+/// Log what a diag15 read-back of a one-channel atlas holds: all of it, and
+/// the region the dispatch wrote.
+fn atlas15(capture: &Capture) {
+    let fields: Vec<u64> = capture
+        .name
+        .split(':')
+        .skip(1)
+        .filter_map(|f| f.parse().ok())
+        .collect();
+    let [n, x, y, w, h, width] = fields[..] else {
+        return;
+    };
+    // SAFETY: the submission completed and the mapping covers the buffer.
+    let pixels = unsafe {
+        std::slice::from_raw_parts(capture.buffer.contents, capture.buffer.length as usize)
+    };
+    let all = pixels.iter().filter(|&&p| p != 0).count();
+    let (mut inside, mut head) = (0usize, Vec::new());
+    for row in y..y + h {
+        for column in x..x + w {
+            let Some(&p) = pixels.get((row * width + column) as usize) else {
+                continue;
+            };
+            inside += usize::from(p != 0);
+            if head.len() < 24 {
+                head.push(p);
+            }
+        }
+    }
+    crate::gpu::diag14::log15(format!(
+        "dispatch {n} read-back nonzero {all} of {} in atlas, {inside} of {} in region, first {head:02x?}",
+        pixels.len(),
+        w * h
+    ));
+}
+
 fn write(batch: Batch) {
     let Batch { gpu, captures } = batch;
+    let (diag, captures): (Vec<_>, Vec<_>) = captures
+        .into_iter()
+        .partition(|capture| capture.name.starts_with("diag15:"));
+    for capture in diag {
+        atlas15(&capture);
+        gpu.destroy_buffer(capture.buffer);
+    }
     let Some(directory) = directory() else {
         for capture in captures {
             gpu.destroy_buffer(capture.buffer);

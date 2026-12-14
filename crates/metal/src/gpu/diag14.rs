@@ -18,6 +18,17 @@ pub fn log(message: impl std::fmt::Display) {
     }
 }
 
+/// The second test build's lines, with a limit of their own.
+pub fn log15(message: impl std::fmt::Display) {
+    static LINES15: AtomicU32 = AtomicU32::new(0);
+    let line = LINES15.fetch_add(1, Ordering::Relaxed);
+    if line < LIMIT {
+        eprintln!("rosemary: diag15: {message}");
+    } else if line == LIMIT {
+        eprintln!("rosemary: diag15: line limit reached");
+    }
+}
+
 /// True for the first `max` events of `kind`.
 pub fn counted(kind: &'static str, max: u32) -> bool {
     static COUNTS: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
