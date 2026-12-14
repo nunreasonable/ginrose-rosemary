@@ -3,6 +3,7 @@ mod blit;
 mod command_buffer;
 mod compute;
 mod depth_bias;
+mod diag15;
 mod guest_state;
 mod hazards;
 mod parallel;
