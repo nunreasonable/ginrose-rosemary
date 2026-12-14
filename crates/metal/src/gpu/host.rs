@@ -242,6 +242,25 @@ impl Gpu {
         }
     }
 
+    /// Drop host memory import where the driver lists it but refuses it, as
+    /// amdgpu does on FreeBSD, which has no userptr. A buffer on host pages
+    /// would otherwise be bound as a null buffer, and read as zeros.
+    pub(super) fn check_host_import(&mut self) {
+        let Some(pages) = self.create_host_pages(HOST_BACKED_MIN) else {
+            return;
+        };
+        match self.import(&pages, 0, pages.size) {
+            Ok(import) => pages.imports.lock().expect("host imports").push(import),
+            Err(reason) => {
+                super::trace(format!(
+                    "host memory import refused ({reason}); shared buffers use device memory"
+                ));
+                self.host_import = None;
+            }
+        }
+        self.destroy_host_pages(pages);
+    }
+
     fn import(&self, pages: &HostPages, start: u64, end: u64) -> Result<Import, String> {
         // SAFETY: inside the mapping, which lives as long as `pages`, whose
         // imports go before it does.
@@ -271,6 +290,10 @@ impl Gpu {
         usage: vk::BufferUsageFlags,
     ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         let host = self.host_import.as_ref().ok_or("no host memory import")?;
+        #[cfg(test)]
+        if self.refuse_host_import {
+            return Err("refused for a test".into());
+        }
         if !(pointer as u64).is_multiple_of(host.alignment) || !size.is_multiple_of(host.alignment)
         {
             return Err("host memory not aligned for import".into());
