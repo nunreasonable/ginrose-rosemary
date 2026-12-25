@@ -2763,6 +2763,17 @@ pub mod video {
         assert!(!libdecor_wanted(Some("server"), true));
     }
 
+    #[cfg(test)]
+    #[test]
+    fn starting_video_leaves_gtk_to_the_tray() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        assert!(init_video());
+        assert_eq!(get_hint(HINT_WAYLAND_ALLOW_LIBDECOR), Some(c"0"));
+        assert_eq!(get_hint(HINT_ENABLE_GTK), Some(c"1"));
+    }
+
     pub fn init_video() -> bool {
         let mut up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
         if !*up {
@@ -2777,12 +2788,17 @@ pub mod video {
             }
             // Video can start before AppKit reads how windows are decorated,
             // so libdecor is turned off here, before SDL can load it.
-            if !libdecor_wanted(
+            let libdecor = libdecor_wanted(
                 std::env::var("ROSEMARY_DECORATIONS").ok().as_deref(),
                 crate::desktop::active(),
-            ) {
+            );
+            if !libdecor {
                 set_hint(HINT_WAYLAND_ALLOW_LIBDECOR, c"0");
                 set_hint(HINT_WAYLAND_PREFER_LIBDECOR, c"0");
+                // From 3.4.2 on, an SDL linked to libdecor, as the Flatpak
+                // runtimes' is, loads it whatever the hints above say. Without
+                // GTK it passes over the plugin which brings GTK 3 in.
+                set_hint(HINT_ENABLE_GTK, c"0");
             }
             // Two warps to the centre with the cursor hidden - a game's mouse
             // look - would put a window into relative mode behind the
@@ -2800,6 +2816,10 @@ pub mod video {
                 if background { c"1" } else { c"0" },
             );
             *up = super::init(super::init::VIDEO).is_ok();
+            if !libdecor {
+                // SDL's tray icons are GTK's.
+                set_hint(HINT_ENABLE_GTK, c"1");
+            }
             if *up {
                 // This thread now owns the event queue: see [`super::pump`].
                 super::claim_video_thread();
@@ -6269,6 +6289,10 @@ pub mod video {
     /// GTK 3, which cannot share a process with the GTK 4 WebKit uses, so
     /// [`init_video`] turns it off unless server decorations are asked for.
     pub const HINT_WAYLAND_ALLOW_LIBDECOR: &CStr = c"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR";
+
+    /// Whether SDL may use GTK 3. SDL reads it by this name and declares no
+    /// constant for it.
+    const HINT_ENABLE_GTK: &CStr = c"SDL_ENABLE_GTK";
 
     /// `SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED`.
     pub const HINT_ACTIVATE_WHEN_RAISED: &CStr = c"SDL_WINDOW_ACTIVATE_WHEN_RAISED";
