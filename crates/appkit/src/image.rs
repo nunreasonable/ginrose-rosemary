@@ -1524,6 +1524,9 @@ pub mod bitmap {
         declared: NSSize,
         /// `NSBitmapFormat`, as the initialiser was given it.
         format: usize,
+        /// The colour space name the initialiser was given, retained, or null
+        /// for a rep made from an image, whose samples are calibrated RGB.
+        space_name: Id,
     }
 
     pub const INSTANCE_SIZE: usize = size_of::<BitmapRep>();
@@ -1628,7 +1631,7 @@ pub mod bitmap {
         samples: isize,
         has_alpha: u8,
         is_planar: u8,
-        _colour_space: Id,
+        colour_space: Id,
         format: usize,
         bytes_per_row: isize,
         bits_per_pixel: isize,
@@ -1653,6 +1656,7 @@ pub mod bitmap {
         rep.bits_per_sample = 8;
         rep.has_alpha = (has_alpha != 0) as usize;
         rep.format = format;
+        rep.space_name = objc::arc::retain(colour_space);
         rep.bits_per_pixel = match bits_per_pixel > 0 {
             true => bits_per_pixel as usize,
             false => samples as usize * 8,
@@ -1836,6 +1840,38 @@ pub mod bitmap {
         0
     }
 
+    /// `-colorSpaceName`: the name the rep was made with.
+    unsafe extern "C" fn color_space_name(receiver: Id, sel: Sel) -> Id {
+        let name = rep_of(receiver).space_name;
+        match name.is_null() {
+            // SAFETY: `id (id, SEL)`, which reads neither argument.
+            true => unsafe { crate::color::color_space_name(receiver, sel) },
+            false => name,
+        }
+    }
+
+    /// `-colorSpace`: the one RGB space, for a rep of RGB samples. A rep made
+    /// as anything else, such as four samples of CMYK, has no space here to
+    /// answer with, and calling its samples RGB would be wrong.
+    ///
+    /// FIXME (ACCURACY): the image decoder drops an embedded ICC profile, so a
+    /// rep made from a wide-gamut image answers this space too.
+    unsafe extern "C" fn color_space(receiver: Id, sel: Sel) -> Id {
+        let name = rep_of(receiver).space_name;
+        // SAFETY: null or the string the initialiser retained.
+        if !unsafe { crate::color::is_rgb_space_name(name) } {
+            // SAFETY: as above.
+            let name = unsafe { foundation::string::bytes(name) };
+            objc::fail!(
+                "-[NSBitmapImageRep colorSpace]: this runtime only has an RGB colour space, \
+                 not {}",
+                String::from_utf8_lossy(&name)
+            );
+        }
+        // SAFETY: `id (id, SEL)`, which reads neither argument.
+        unsafe { crate::backing::shared_color_space(receiver, sel) }
+    }
+
     /// `-size`: what the rep was told it measures, in points, and the pixel
     /// count until it is told. A rep whose size differs from its pixels is a
     /// scaled one, and only `-setSize:` can say so - nothing here reads a DPI
@@ -1905,6 +1941,8 @@ pub mod bitmap {
             "bytesPerRow" => bytes_per_row, c"q16@0:8";
             "hasAlpha" => has_alpha, c"c16@0:8";
             "isPlanar" => is_planar, c"c16@0:8";
+            "colorSpace" => color_space, c"@16@0:8";
+            "colorSpaceName" => color_space_name, c"@16@0:8";
             "size" => rep_size, c"{CGSize=dd}16@0:8";
             "setSize:" => set_rep_size, c"v32@0:8{CGSize=dd}16";
             "TIFFRepresentation" => tiff_representation, c"@16@0:8";
@@ -2079,6 +2117,64 @@ pub mod bitmap {
                         height: 32.0
                     }
                 );
+            }
+        }
+
+        /// A rep of RGB samples is in the window's own colour space, asked for
+        /// by selector as a program does, and keeps the name it was made with.
+        #[test]
+        fn a_rep_answers_its_colour_space() {
+            crate::bootstrap();
+            let class = objc::class::lookup(c"NSBitmapImageRep").expect("NSBitmapImageRep");
+            let named = |name: &'static str| {
+                let name = foundation::notification::name_object(name) as Id;
+                // SAFETY: the designated initialiser's prototype, allocating
+                // its own pixels.
+                let rep = unsafe {
+                    init_with_planes(
+                        objc::object::create_instance(class, 0),
+                        objc::sel::get("initWithBitmapDataPlanes:"),
+                        std::ptr::null_mut(),
+                        1,
+                        1,
+                        8,
+                        4,
+                        1,
+                        0,
+                        name,
+                        0,
+                        4,
+                        32,
+                    )
+                };
+                (rep, name)
+            };
+            let decoded = adopt(
+                objc::object::create_instance(class, 0),
+                crate::raster::Bitmap::new(1, 1),
+            );
+            let (device, device_name) = named("NSDeviceRGBColorSpace");
+            let (cmyk, cmyk_name) = named("NSDeviceCMYKColorSpace");
+            let space = objc::sel::get("colorSpace");
+            let space_name = objc::sel::get("colorSpaceName");
+            // SAFETY: both are `id (id, SEL)`, and every receiver is live.
+            unsafe {
+                let send: unsafe extern "C" fn(Id, Sel) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                let shared = crate::backing::shared_color_space(std::ptr::null_mut(), space);
+                assert!(!shared.is_null());
+                assert_eq!(send(decoded, space), shared);
+                assert_eq!(send(device, space), shared);
+                assert_eq!(
+                    send(decoded, space_name),
+                    foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id
+                );
+                assert_eq!(send(device, space_name), device_name);
+                // CMYK keeps its name, and is not one of the names `-colorSpace`
+                // answers the RGB space for.
+                assert_eq!(send(cmyk, space_name), cmyk_name);
+                assert!(crate::color::is_rgb_space_name(device_name));
+                assert!(!crate::color::is_rgb_space_name(cmyk_name));
             }
         }
 

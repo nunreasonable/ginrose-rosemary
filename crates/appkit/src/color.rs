@@ -408,11 +408,29 @@ unsafe extern "C" fn color_using_type(receiver: Id, _sel: Sel, kind: isize) -> I
 /// space the module note describes. A caller compares the result against
 /// `NSDeviceCMYKColorSpace` before reaching for the CMYK accessors, and this sends
 /// it down the RGB branch - which is the one that can be answered.
-unsafe extern "C" fn color_space_name(_receiver: Id, _sel: Sel) -> Id {
+pub(crate) unsafe extern "C" fn color_space_name(_receiver: Id, _sel: Sel) -> Id {
     // The same interned object the `_NSCalibratedRGBColorSpace` global holds, so a
     // caller comparing the two with `==` - which is what a space-name check is
     // written as - finds them identical as well as equal.
     foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id
+}
+
+/// Whether a colour space name is one of the RGB ones, which are all the one
+/// space here, or is null or empty, which leaves the choice to AppKit.
+///
+/// # Safety
+///
+/// `name` is an `NSString` or nil.
+pub(crate) unsafe fn is_rgb_space_name(name: Id) -> bool {
+    const RGB: [&str; 4] = [
+        "NSCalibratedRGBColorSpace",
+        "NSDeviceRGBColorSpace",
+        "NSCustomColorSpace",
+        "kCGColorSpaceSRGB",
+    ];
+    // SAFETY: the caller's guarantee.
+    let name = unsafe { foundation::string::bytes(name) };
+    name.is_empty() || RGB.iter().any(|space| space.as_bytes() == name.as_slice())
 }
 
 /// `-colorUsingColorSpaceName:`
@@ -430,18 +448,8 @@ unsafe extern "C" fn color_space_name(_receiver: Id, _sel: Sel) -> Id {
 ///
 /// `name` is an `NSString` or nil.
 unsafe extern "C" fn color_using_color_space_name(receiver: Id, _sel: Sel, name: Id) -> Id {
-    let name = unsafe { foundation::string::bytes(name) };
-    // A null or empty name means "the most appropriate space", which is this one.
-    if name.is_empty() {
-        return receiver;
-    }
-    const RGB: [&str; 4] = [
-        "NSCalibratedRGBColorSpace",
-        "NSDeviceRGBColorSpace",
-        "NSCustomColorSpace",
-        "kCGColorSpaceSRGB",
-    ];
-    match RGB.iter().any(|space| space.as_bytes() == name.as_slice()) {
+    // SAFETY: the caller's guarantee.
+    match unsafe { is_rgb_space_name(name) } {
         true => receiver,
         false => std::ptr::null_mut(),
     }
