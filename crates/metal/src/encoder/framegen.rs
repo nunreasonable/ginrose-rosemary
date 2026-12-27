@@ -99,6 +99,10 @@ pub(super) fn pass(
     encoder.picture_pass = false;
     encoder.scene_color = std::ptr::null_mut();
     encoder.viewports.aside = Aside::default();
+    let attached = descriptor.colors.iter().map(|color| color.texture);
+    let attached = attached
+        .chain([depth.texture])
+        .filter(|texture| !texture.is_null());
     let written = descriptor.colors.iter().map(|color| (color, color.texture));
     let written = written.chain([(depth, depth.texture)]);
     let written =
@@ -113,6 +117,11 @@ pub(super) fn pass(
     let pictures = written
         .map(|(_, texture)| texture)
         .filter(|&texture| one_sample(texture));
+    encoder.reads_drawn_on = false;
+    encoder.after_scene.clear();
+    if framegen::scene_finished() {
+        encoder.after_scene.extend(pictures.clone());
+    }
     framegen::picture_pass(pictures.clone());
     if SOURCE.is_some() && framegen::reads_scene(pictures) {
         encoder.picture_pass = true;
@@ -142,6 +151,7 @@ pub(super) fn pass(
         encoder.viewports.aside = aside(framegen::scene_offset(), width, height);
         encoder.fraction_stale = encoder.viewports.aside.smaller();
         framegen::scene_pass(
+            attached,
             descriptor
                 .colors
                 .iter()
@@ -181,28 +191,38 @@ fn aside(offset: [f32; 2], width: u32, height: u32) -> Aside {
 /// a mask of what to outline, and those must land where the scene is.
 pub(super) fn place_draw(encoder: &mut Encoder, state: &RenderPipeline) {
     if !encoder.viewports.aside.smaller() {
+        // FIXME (ACCURACY): a draw that also reads a picture at full size
+        // gets that one stretched too.
+        if !encoder.after_scene.is_empty() && state.covers_picture && !encoder.reads_drawn_on {
+            encoder.reads_drawn_on = framegen::reads_drawn_on(fragment_textures(encoder, state));
+        }
         return encoder.viewports.draws(Drawn::Scene);
     }
     let drawn = if encoder.picture_pass {
         let scene = !state.covers_picture && camera(encoder).is_some_and(framegen::is_camera);
         if scene { Drawn::Scene } else { Drawn::Whole }
     } else {
-        let textures = state.resources.iter().filter(|binding| {
-            binding.stage == metal_translate::ir::Stage::Fragment
-                && binding.kind == ResourceKind::Texture
-        });
-        let covers = state.covers_picture
-            && framegen::reads_scene(textures.filter_map(|binding| {
-                encoder.textures[FRAGMENT]
-                    .get(binding.metal_index as usize)
-                    .copied()
-            }));
+        let covers =
+            state.covers_picture && framegen::reads_scene(fragment_textures(encoder, state));
         if covers { Drawn::Cover } else { Drawn::Scene }
     };
     if drawn == Drawn::Whole {
         put_back(encoder);
     }
     encoder.viewports.draws(drawn);
+}
+
+/// The textures bound where a fragment function reads one.
+fn fragment_textures(encoder: &Encoder, state: &RenderPipeline) -> impl Iterator<Item = Id> {
+    let textures = state.resources.iter().filter(|binding| {
+        binding.stage == metal_translate::ir::Stage::Fragment
+            && binding.kind == ResourceKind::Texture
+    });
+    textures.filter_map(|binding| {
+        encoder.textures[FRAGMENT]
+            .get(binding.metal_index as usize)
+            .copied()
+    })
 }
 
 /// A pass recorded by several encoders draws at full size only.
@@ -286,6 +306,14 @@ fn camera(encoder: &Encoder) -> Option<framegen::Matrix> {
 /// The scene pass has ended: clean up the picture it resolved, or copy its
 /// depth.
 pub(super) fn pass_ended(encoder: &mut Encoder) {
+    if std::mem::take(&mut encoder.reads_drawn_on) {
+        let textures = std::mem::take(&mut encoder.after_scene);
+        let command = encoder.command();
+        // SAFETY: recording into this command buffer, outside any pass;
+        // images stay in GENERAL, and the pass's textures are retained by it.
+        let used = unsafe { framegen::stretch(command.gpu, command.command_buffer, &textures) };
+        command.scene_depths.extend(used);
+    }
     let color = std::mem::replace(&mut encoder.scene_color, std::ptr::null_mut());
     if !color.is_null() {
         // SAFETY: the pass's textures are retained by its command buffer.

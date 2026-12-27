@@ -4,7 +4,9 @@
 //! full-size textures. Passes that work on the picture between them cover
 //! whole textures, so what they write keeps the scene in that same part.
 //! Once DLSS has put the finished scene back at full size, those other
-//! textures are stretched to match, for whatever is drawn next.
+//! textures are stretched to match, for whatever is drawn next. What the
+//! scene was drawn on has more than one sample and cannot be: a pass that
+//! reads it again after that has what it wrote stretched instead.
 
 use ash::vk;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,11 +30,14 @@ static NOW: AtomicBool = AtomicBool::new(false);
 struct Smaller {
     drawing: bool,
     textures: Vec<usize>,
+    /// What the scene's passes drew on, smaller until the frame ends.
+    drawn_on: Vec<vk::Image>,
 }
 
 static SMALLER: Mutex<Smaller> = Mutex::new(Smaller {
     drawing: false,
     textures: Vec::new(),
+    drawn_on: Vec::new(),
 });
 
 /// Copies to stretch from, one for each kind of texture: work on the queue
@@ -53,6 +58,7 @@ pub(super) fn frame_begins(smaller: bool) {
     let left = {
         let mut state = lock(&SMALLER);
         state.drawing = false;
+        state.drawn_on.clear();
         std::mem::take(&mut state.textures)
     };
     for texture in left {
@@ -66,11 +72,22 @@ pub(super) fn drawn_size((width, height): (u32, u32), ratio: f32) -> (u32, u32) 
     (axis(width), axis(height))
 }
 
-/// A pass draws the scene, resolving it into `textures`.
-pub(super) fn scene_pass(textures: impl Iterator<Item = Id>) {
+/// A pass draws the scene on `drawn_on`, resolving it into `textures`.
+pub(super) fn scene_pass(drawn_on: impl Iterator<Item = Id>, textures: impl Iterator<Item = Id>) {
     let mut state = lock(&SMALLER);
     state.drawing = true;
+    for texture in drawn_on {
+        let image = image_of(texture);
+        if !state.drawn_on.contains(&image) {
+            state.drawn_on.push(image);
+        }
+    }
     textures.for_each(|texture| state.add(texture));
+}
+
+fn image_of(texture: Id) -> vk::Image {
+    // SAFETY: only textures of this crate's are attached, bound or listed.
+    unsafe { object::body_ref::<Texture>(texture) }.image.image
 }
 
 /// Whether a texture of `size` is the shown size, or it halved.
@@ -104,16 +121,26 @@ impl Smaller {
 
 /// Whether any of `textures`, or what one is a view of, holds the scene.
 pub(super) fn any_holds(mut textures: impl Iterator<Item = Id>) -> bool {
-    // SAFETY: only textures of this crate's are bound or listed.
-    let image = |texture: Id| unsafe { object::body_ref::<Texture>(texture) }.image.image;
     let state = lock(&SMALLER);
     textures.any(|texture| {
         !texture.is_null()
             && state
                 .textures
                 .iter()
-                .any(|&held| image(held as Id) == image(texture))
+                .any(|&held| image_of(held as Id) == image_of(texture))
     })
+}
+
+/// Whether any of `textures` is what the scene was drawn on.
+pub(super) fn any_drawn_on(mut textures: impl Iterator<Item = Id>) -> bool {
+    let state = lock(&SMALLER);
+    textures.any(|texture| !texture.is_null() && state.drawn_on.contains(&image_of(texture)))
+}
+
+/// Whether the scene is finished, with what it was drawn on still smaller.
+pub(super) fn finished() -> bool {
+    let state = lock(&SMALLER);
+    !state.drawing && !state.drawn_on.is_empty()
 }
 
 /// Whether anything still holds a smaller scene.
@@ -128,12 +155,7 @@ pub(super) fn finish(done: vk::Image) -> Vec<Id> {
     state.drawing = false;
     let mut left = Vec::new();
     for texture in std::mem::take(&mut state.textures) {
-        // SAFETY: a texture of this crate's, retained when it was added.
-        if unsafe { object::body_ref::<Texture>(texture as Id) }
-            .image
-            .image
-            == done
-        {
+        if image_of(texture as Id) == done {
             objc::arc::release(texture as Id);
         } else {
             left.push(texture as Id);
@@ -367,23 +389,48 @@ mod tests {
             .unwrap()
             .gpu()
             .expect("logical device");
+        for (format, scene) in [
+            (vk::Format::B8G8R8A8_UNORM, [0, 0, 255, 255]),
+            (vk::Format::D32_SFLOAT, 1.0f32.to_ne_bytes()),
+        ] {
+            for pixel in stretched(gpu, format).as_chunks::<4>().0 {
+                assert_eq!(*pixel, scene, "the scene's {format:?} everywhere");
+            }
+        }
+    }
+
+    /// A texture whose top-left quarter is red, or at a depth of 1, and the
+    /// rest is not, once that is stretched over it.
+    #[cfg(not(target_os = "macos"))]
+    fn stretched(gpu: &'static Gpu, format: vk::Format) -> Vec<u8> {
         let usage = gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET;
         let made = |size| {
-            gpu.create_image(&description(vk::Format::B8G8R8A8_UNORM, size, size, usage))
+            gpu.create_image(&description(format, size, size, usage))
                 .expect("image")
         };
         let (whole, scene) = (made(8), made(4));
         let buffer = gpu.create_buffer(8 * 8 * 4).expect("readback");
         let general = vk::ImageLayout::GENERAL;
         gpu.one_shot(|device, cb| {
-            let clear = |image: &GpuImage, float32| {
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+            let clear = |image: &GpuImage, float32: [f32; 4]| {
+                let aspect = gpu::aspect_of(format);
+                let ranges = [vk::ImageSubresourceRange::default()
+                    .aspect_mask(aspect)
                     .level_count(1)
-                    .layer_count(1);
+                    .layer_count(1)];
+                let depth = vk::ClearDepthStencilValue::default().depth(float32[0]);
                 let color = vk::ClearColorValue { float32 };
-                // SAFETY: a live color image in GENERAL.
-                unsafe { device.cmd_clear_color_image(cb, image.image, general, &color, &[range]) };
+                let image = image.image;
+                // SAFETY: a live image of that aspect in GENERAL.
+                unsafe {
+                    match aspect {
+                        vk::ImageAspectFlags::COLOR => {
+                            device.cmd_clear_color_image(cb, image, general, &color, &ranges)
+                        }
+                        _ => device
+                            .cmd_clear_depth_stencil_image(cb, image, general, &depth, &ranges),
+                    }
+                };
             };
             clear(&whole, [0.0, 0.0, 1.0, 1.0]);
             clear(&scene, [1.0, 0.0, 0.0, 1.0]);
@@ -409,13 +456,11 @@ mod tests {
         })
         .expect("stretch");
         // SAFETY: the buffer is mapped and the work on it is complete.
-        let pixels = unsafe { std::slice::from_raw_parts(buffer.contents, 8 * 8 * 4) };
-        for pixel in pixels.as_chunks::<4>().0 {
-            assert_eq!(*pixel, [0, 0, 255, 255], "the scene's red everywhere");
-        }
+        let pixels = unsafe { std::slice::from_raw_parts(buffer.contents, 8 * 8 * 4) }.to_vec();
         gpu.destroy_buffer(buffer);
         gpu.destroy_image(whole);
         gpu.destroy_image(scene);
+        pixels
     }
 
     #[test]

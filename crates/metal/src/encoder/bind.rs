@@ -41,6 +41,8 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
             scene_pass: false,
             picture_pass: false,
             scene_depth: None,
+            after_scene: Vec::new(),
+            reads_drawn_on: false,
             scene_color: std::ptr::null_mut(),
             scene_bytes: None,
             fraction_stale: false,

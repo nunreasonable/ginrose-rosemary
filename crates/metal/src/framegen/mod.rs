@@ -372,10 +372,10 @@ fn ratio_drawn() -> f32 {
         .map_or(1.0, |mode| mode.ratio)
 }
 
-/// A pass draws the scene, resolving it into `textures`.
-pub(crate) fn scene_pass(textures: impl Iterator<Item = Id>) {
+/// A pass draws the scene on `drawn_on`, resolving it into `textures`.
+pub(crate) fn scene_pass(drawn_on: impl Iterator<Item = Id>, textures: impl Iterator<Item = Id>) {
     if smaller::now() {
-        smaller::scene_pass(textures);
+        smaller::scene_pass(drawn_on, textures);
     }
 }
 
@@ -398,6 +398,16 @@ pub(crate) fn picture_pass(textures: impl Iterator<Item = Id>) {
 /// Whether any of `textures` holds this frame's scene drawn smaller.
 pub(crate) fn reads_scene(textures: impl Iterator<Item = Id>) -> bool {
     smaller::now() && smaller::any_holds(textures)
+}
+
+/// Whether this frame's scene is at full size, but not what it was drawn on.
+pub(crate) fn scene_finished() -> bool {
+    smaller::now() && smaller::finished()
+}
+
+/// Whether any of `textures` is what this frame's scene was drawn on.
+pub(crate) fn reads_drawn_on(textures: impl Iterator<Item = Id>) -> bool {
+    smaller::any_drawn_on(textures)
 }
 
 /// Whether the scene is still smaller than what is about to show it.
@@ -433,9 +443,25 @@ pub(crate) unsafe fn finish_scene(
     done: vk::Image,
 ) -> Finished {
     let textures = smaller::finish(done);
+    // SAFETY: as the caller promises; `textures` keeps each alive.
+    let images = unsafe { stretch(gpu, command_buffer, &textures) };
+    Finished { images, textures }
+}
+
+/// Stretch `textures`, which hold the scene smaller, to its full size.
+/// Returns images the work uses, which must live until it completes.
+///
+/// # Safety
+///
+/// As [`finish_scene`], with every texture live.
+pub(crate) unsafe fn stretch(
+    gpu: &'static Gpu,
+    command_buffer: vk::CommandBuffer,
+    textures: &[Id],
+) -> Vec<Arc<BackingImageLease>> {
     let mut images = Vec::new();
-    for &texture in &textures {
-        // SAFETY: a texture of this crate's, which `textures` keeps alive.
+    for &texture in textures {
+        // SAFETY: a live texture of this crate's.
         let image = &unsafe { object::body_ref::<Texture>(texture) }.image;
         // SAFETY: as the caller promises.
         match unsafe { smaller::stretch(gpu, command_buffer, image, ratio_drawn()) } {
@@ -443,7 +469,7 @@ pub(crate) unsafe fn finish_scene(
             Err(reason) => keep_full_size(&reason),
         }
     }
-    Finished { images, textures }
+    images
 }
 
 /// A frame's scene: its depth, and the camera that drew it.

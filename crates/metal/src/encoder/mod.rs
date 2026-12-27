@@ -399,6 +399,10 @@ pub(crate) struct Encoder {
     /// smaller, where only what its camera draws is part of the scene.
     picture_pass: bool,
     scene_depth: Option<framegen::SceneDepth>,
+    /// What this pass writes, if the scene is at full size already.
+    after_scene: Vec<Id>,
+    /// Whether it works on what the scene was drawn on, which is not.
+    reads_drawn_on: bool,
     /// The texture this pass resolves the scene into, or null.
     scene_color: Id,
     scene_bytes: Option<Vec<u8>>,
