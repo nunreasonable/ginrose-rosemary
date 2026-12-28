@@ -159,6 +159,9 @@ pub struct Gpu {
     /// buffer needs a copy of its own in device memory.
     pub(crate) unified_memory: bool,
     pub(crate) max_viewports: u32,
+    /// Whether shaders write storage images of every core format, and ones
+    /// they do not name the format of.
+    pub(crate) stores_any_image: bool,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
     layouts: Mutex<DescriptorLayouts>,
@@ -1050,6 +1053,8 @@ impl Gpu {
             occlusion_pools: Mutex::new(Vec::new()),
             occlusion_precise: features.occlusion_query_precise == vk::TRUE,
             alpha_to_one: features.alpha_to_one == vk::TRUE,
+            stores_any_image: features.shader_storage_image_extended_formats == vk::TRUE
+                && features.shader_storage_image_write_without_format == vk::TRUE,
             max_viewports: if features.multi_viewport == vk::TRUE {
                 properties.limits.max_viewports
             } else {

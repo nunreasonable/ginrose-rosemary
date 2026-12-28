@@ -1,7 +1,9 @@
 //! Frame generation: frames made between each two a program presents
 //! (`ROSEMARY_DLSSG_FRAMES`: 2x, 3x or 4x), by
 //! NVIDIA DLSS Frame Generation, reached through a bridge library a launcher
-//! builds on the player's machine (`ROSEMARY_DLSSG_LIBRARY`).
+//! builds on the player's machine (`ROSEMARY_DLSSG_LIBRARY`). AMD FSR makes
+//! one between each two (`between`, `ROSEMARY_FSR_FRAMES`) on any device and
+//! without the bridge.
 //!
 //! The generator needs each frame's depth and camera. Render passes that
 //! write single-sample depth at the window's size copy it, with the camera
@@ -10,12 +12,17 @@
 //!
 //! The same bridge can clean up the drawn scene itself (`picture`), with
 //! `ROSEMARY_DLSS_PICTURE`, with or without frames being made, and enlarge
-//! one drawn smaller (`smaller`).
+//! one drawn smaller (`smaller`). So can AMD FSR (`fsr`), with
+//! `ROSEMARY_FSR_PICTURE`, on any device and without the bridge.
 
+mod between;
 mod bridge;
 mod camera;
+mod flow;
+mod fsr;
 mod motion;
 mod pace;
+mod pass;
 mod picture;
 mod smaller;
 mod trust;
@@ -57,17 +64,37 @@ const JUMP_IN_NEARS: f64 = 1000.0;
 const STATUS_PERIOD: Duration = Duration::from_secs(1);
 
 struct Config {
-    library: CString,
+    /// The bridge, which everything of NVIDIA's needs.
+    library: Option<CString>,
     /// Frames made between each two drawn, as asked: 1 for 2x, 0 for none.
     made: u32,
-    /// Whether DLSS cleans up the scene, and how it is drawn for that.
-    picture: Option<Mode>,
+    /// What makes them.
+    maker: Family,
+    /// What cleans up the scene, if anything, and how it is drawn for that.
+    picture: Option<(Family, Mode)>,
     status: Option<PathBuf>,
     log_dir: CString,
 }
 
-/// How the scene is drawn for DLSS, by NVIDIA's names: at the size it is
-/// shown, or at a share of each side of it.
+/// Whose work makes frames, or cleans up the scene and enlarges one drawn
+/// smaller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Family {
+    Dlss,
+    Fsr,
+}
+
+impl Family {
+    fn name(self) -> &'static str {
+        match self {
+            Family::Dlss => "DLSS",
+            Family::Fsr => "FSR",
+        }
+    }
+}
+
+/// How the scene is drawn for the upscaler, by the names NVIDIA and AMD share:
+/// at the size it is shown, or at a share of each side of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Mode {
     /// What the status file says.
@@ -77,7 +104,7 @@ struct Mode {
 
 fn mode(name: &str) -> Option<Mode> {
     let (name, ratio) = match name {
-        "native" => ("DLAA", 1.0),
+        "native" => ("Native", 1.0),
         "quality" => ("Quality", 1.0 / 1.5),
         "balanced" => ("Balanced", 0.58),
         "performance" => ("Performance", 0.5),
@@ -89,54 +116,72 @@ fn mode(name: &str) -> Option<Mode> {
 #[static_init::dynamic]
 static CONFIG: Option<Config> = config();
 
+/// The mode `variable` asks for.
+fn mode_from(variable: &str) -> Option<Mode> {
+    let name = std::env::var(variable).ok()?;
+    let mode = mode(&name);
+    if mode.is_none() {
+        eprintln!(
+            "rosemary: Metal: {variable}={name} is not native, quality, balanced or performance; it stays off"
+        );
+    }
+    mode
+}
+
+/// Frames shown for each one drawn, from 1 to `most`, that `variable` asks
+/// for.
+fn frames_from(variable: &str, most: u32) -> Option<u32> {
+    let asked = std::env::var(variable).ok()?;
+    Some(match asked.trim().parse() {
+        Ok(frames) if (1..=most).contains(&frames) => frames,
+        _ => {
+            eprintln!("rosemary: Metal: {variable}={asked} is not from 1 to {most}; using 2");
+            2
+        }
+    })
+}
+
 fn config() -> Option<Config> {
-    let library = std::env::var_os("ROSEMARY_DLSSG_LIBRARY")?;
-    let camera = std::env::var_os("ROSEMARY_DLSSG_CAMERA");
-    if camera.is_none() {
-        eprintln!("rosemary: Metal: frame generation needs ROSEMARY_DLSSG_CAMERA; it stays off");
+    use std::os::unix::ffi::OsStrExt;
+    let library = std::env::var_os("ROSEMARY_DLSSG_LIBRARY")
+        .and_then(|library| CString::new(library.as_bytes()).ok());
+    let (maker, made) = match frames_from("ROSEMARY_FSR_FRAMES", 2) {
+        Some(frames @ 2..) => (Family::Fsr, frames - 1),
+        _ if library.is_none() => (Family::Dlss, 0),
+        _ => {
+            let frames = frames_from("ROSEMARY_DLSSG_FRAMES", MOST_MADE + 1);
+            (Family::Dlss, frames.unwrap_or(2) - 1)
+        }
+    };
+    let fsr = mode_from("ROSEMARY_FSR_PICTURE").map(|mode| (Family::Fsr, mode));
+    let dlss = || {
+        library.as_ref()?;
+        Some((Family::Dlss, mode_from("ROSEMARY_DLSS_PICTURE")?))
+    };
+    let picture = fsr.or_else(dlss);
+    if made == 0 && picture.is_none() {
+        return None;
+    }
+    if std::env::var_os("ROSEMARY_DLSSG_CAMERA").is_none() {
+        eprintln!(
+            "rosemary: Metal: frame generation and upscaling need ROSEMARY_DLSSG_CAMERA; they stay off"
+        );
         return None;
     }
     let log_dir = std::env::var_os("ROSEMARY_DLSSG_LOG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let made = match std::env::var("ROSEMARY_DLSSG_FRAMES") {
-        Err(_) => 1,
-        Ok(frames) => match frames.trim().parse::<u32>() {
-            Ok(frames @ 1..=4) => frames - 1,
-            _ => {
-                eprintln!(
-                    "rosemary: Metal: ROSEMARY_DLSSG_FRAMES={frames} is not from 1 to 4; using 2"
-                );
-                1
-            }
-        },
-    };
-    let picture = match std::env::var("ROSEMARY_DLSS_PICTURE").as_deref() {
-        Err(_) => None,
-        Ok(name) => {
-            let mode = mode(name);
-            if mode.is_none() {
-                eprintln!(
-                    "rosemary: Metal: ROSEMARY_DLSS_PICTURE={name} is not native, quality, balanced or performance; it stays off"
-                );
-            }
-            mode
-        }
-    };
-    if made == 0 && picture.is_none() {
-        return None;
-    }
-    use std::os::unix::ffi::OsStrExt;
     Some(Config {
-        library: CString::new(library.as_bytes()).ok()?,
+        library,
         made,
+        maker,
         picture,
         status: std::env::var_os("ROSEMARY_DLSSG_STATUS").map(PathBuf::from),
         log_dir: CString::new(log_dir.as_os_str().as_bytes()).ok()?,
     })
 }
 
-/// Set once anything frame generation needs fails; it stays off after.
+/// Set once anything the bridge needs fails; it stays off after.
 static OFF: AtomicBool = AtomicBool::new(false);
 
 /// Loaded when the instance is made, not at startup: the bridge pulls in
@@ -155,13 +200,23 @@ fn disable(reason: &str) {
 /// Set once cleaning up the scene fails, which leaves frames being made.
 static PICTURE_OFF: AtomicBool = AtomicBool::new(false);
 
-/// Whether DLSS was asked to clean up the scene and has not failed.
+/// Whether the scene was asked to be cleaned up, and that has not failed.
 pub(crate) fn picture_requested() -> bool {
-    CONFIG
-        .as_ref()
-        .is_some_and(|config| config.picture.is_some())
-        && !PICTURE_OFF.load(Ordering::Acquire)
-        && !OFF.load(Ordering::Acquire)
+    !PICTURE_OFF.load(Ordering::Acquire)
+        && match upscaler() {
+            Some(Family::Dlss) => !OFF.load(Ordering::Acquire),
+            Some(Family::Fsr) => true,
+            None => false,
+        }
+}
+
+fn upscaler() -> Option<Family> {
+    Some(CONFIG.as_ref()?.picture?.0)
+}
+
+/// Whether the scene can be cleaned up on `gpu`.
+fn picture_runs_on(gpu: &Gpu) -> bool {
+    picture_requested() && (upscaler() == Some(Family::Fsr) || runs_on(gpu))
 }
 
 /// Whether anything here was asked for and has not failed.
@@ -177,7 +232,9 @@ static SMALLER_OFF: AtomicBool = AtomicBool::new(false);
 fn ratio() -> f32 {
     let mode = CONFIG.as_ref().and_then(|config| config.picture);
     match mode {
-        Some(mode) if picture_requested() && !SMALLER_OFF.load(Ordering::Acquire) => mode.ratio,
+        Some((_, mode)) if picture_requested() && !SMALLER_OFF.load(Ordering::Acquire) => {
+            mode.ratio
+        }
         _ => 1.0,
     }
 }
@@ -190,18 +247,17 @@ pub(crate) fn lod_bias() -> f32 {
 
 fn bridge() -> Option<&'static Bridge> {
     let config = CONFIG.as_ref()?;
-    if OFF.load(Ordering::Acquire) {
+    let library = config.library.as_ref()?;
+    let dlss = upscaler() == Some(Family::Dlss);
+    let makes = config.made > 0 && config.maker == Family::Dlss;
+    if OFF.load(Ordering::Acquire) || !(makes || dlss) {
         return None;
     }
     BRIDGE
         .get_or_init(|| {
-            let frames = if config.made > 0 { bridge::FRAMES } else { 0 };
-            let picture = if config.picture.is_some() {
-                bridge::PICTURE
-            } else {
-                0
-            };
-            Bridge::open(&config.library, frames | picture)
+            let frames = if makes { bridge::FRAMES } else { 0 };
+            let picture = if dlss { bridge::PICTURE } else { 0 };
+            Bridge::open(library, frames | picture)
                 .map_err(|reason| disable(&reason))
                 .ok()
         })
@@ -252,8 +308,9 @@ pub(crate) fn device_created(device: vk::Device) {
     DEVICE.store(device.as_raw(), Ordering::Release);
 }
 
+/// Whether the bridge can be used on `gpu`.
 fn runs_on(gpu: &Gpu) -> bool {
-    requested() && DEVICE.load(Ordering::Acquire) == gpu.device.handle().as_raw()
+    !OFF.load(Ordering::Acquire) && DEVICE.load(Ordering::Acquire) == gpu.device.handle().as_raw()
 }
 
 /// Where scenes' depth is copied to: one image per frame in flight, at the
@@ -364,12 +421,12 @@ pub(crate) fn drawn_size(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// The ratio of a frame that is drawn smaller, which stays what it was if
-/// DLSS fails in the middle of it.
+/// the upscaler fails in the middle of it.
 fn ratio_drawn() -> f32 {
     CONFIG
         .as_ref()
         .and_then(|config| config.picture)
-        .map_or(1.0, |mode| mode.ratio)
+        .map_or(1.0, |(_, mode)| mode.ratio)
 }
 
 /// A pass draws the scene on `drawn_on`, resolving it into `textures`.
@@ -418,7 +475,7 @@ pub(crate) fn scene_unfinished() -> bool {
 /// Scenes cannot be drawn smaller by this program after all.
 pub(crate) fn keep_full_size(reason: &str) {
     if ratio() < 1.0 && !SMALLER_OFF.swap(true, Ordering::AcqRel) {
-        eprintln!("rosemary: Metal: DLSS picture: the scene stays at full size: {reason}");
+        eprintln!("rosemary: Metal: upscaling: the scene stays at full size: {reason}");
     }
 }
 
@@ -574,12 +631,16 @@ pub(crate) unsafe fn scene_resolved(
     command_buffer: vk::CommandBuffer,
     color: &GpuImage,
 ) -> Vec<Arc<BackingImageLease>> {
-    let (Some(config), Some(bridge)) = (CONFIG.as_ref(), bridge()) else {
+    let (Some(config), Some(upscaler)) = (CONFIG.as_ref(), upscaler()) else {
         return Vec::new();
     };
-    if !picture_requested() || !runs_on(gpu) {
+    if !picture_runs_on(gpu) {
         return Vec::new();
     }
+    let bridge = match upscaler {
+        Family::Dlss => bridge(),
+        Family::Fsr => None,
+    };
     let scene = || {
         let latest = LATEST.lock().unwrap_or_else(|error| error.into_inner());
         latest
@@ -589,12 +650,12 @@ pub(crate) unsafe fn scene_resolved(
     // SAFETY: as the caller promises.
     let made = unsafe {
         picture::resolved(gpu, bridge, command_buffer, color, scene, || {
-            start(gpu, bridge, config)
+            bridge.map_or(Ok(()), |bridge| start(gpu, bridge, config))
         })
     };
     made.unwrap_or_else(|reason| {
         if !PICTURE_OFF.swap(true, Ordering::AcqRel) {
-            eprintln!("rosemary: Metal: DLSS picture off: {reason}");
+            eprintln!("rosemary: Metal: {} picture off: {reason}", upscaler.name());
         }
         Vec::new()
     })
@@ -704,8 +765,14 @@ fn prepare_target(gpu: &'static Gpu, width: u32, height: u32) -> Result<(), Stri
     Ok(())
 }
 
+/// What makes frames of one size and format.
+enum Maker {
+    Dlss(*mut c_void),
+    Fsr(Box<between::Between>),
+}
+
 struct Feature {
-    handle: *mut c_void,
+    maker: Maker,
     width: u32,
     height: u32,
     format: vk::Format,
@@ -733,9 +800,20 @@ unsafe impl Send for Generator {}
 
 static GENERATOR: Mutex<Option<Generator>> = Mutex::new(None);
 
+/// How a frame's camera moved since the last one.
+struct Moved {
+    view: camera::View,
+    clip_to_prev: Matrix,
+    /// There is nothing to blend with.
+    reset: bool,
+}
+
 impl Generator {
-    fn start(gpu: &'static Gpu, bridge: &Bridge, config: &Config) -> Result<Self, String> {
-        start(gpu, bridge, config)?;
+    /// Without a bridge, FSR makes the frames.
+    fn start(gpu: &'static Gpu, bridge: Option<&Bridge>, config: &Config) -> Result<Self, String> {
+        if let Some(bridge) = bridge {
+            start(gpu, bridge, config)?;
+        }
         Ok(Self {
             gpu,
             motion: motion::Motion::new(gpu, 1)?,
@@ -760,14 +838,16 @@ impl Generator {
     }
 
     /// The feature and motion image at the frame's size, remade on a change.
-    fn prepare(&mut self, bridge: &Bridge, source: &GpuImage) -> Result<(), String> {
+    fn prepare(&mut self, bridge: Option<&Bridge>, source: &GpuImage) -> Result<(), String> {
         let (width, height, format) = (source.width, source.height, source.format);
         let fits = |f: &Feature| (f.width, f.height, f.format) == (width, height, format);
         if self.feature.as_ref().is_some_and(|f| !fits(f)) {
             self.gpu.wait_queue_idle();
             let old = self.feature.take().expect("checked above");
-            // SAFETY: the queue is idle, so nothing uses it.
-            unsafe { bridge.release(old.handle) };
+            if let (Maker::Dlss(handle), Some(bridge)) = (old.maker, bridge) {
+                // SAFETY: the queue is idle, so nothing uses it.
+                unsafe { bridge.release(handle) };
+            }
             if let Some(image) = self.motion_image.take() {
                 self.gpu.destroy_image(image);
             }
@@ -776,14 +856,25 @@ impl Generator {
         }
         if self.feature.is_none() {
             eprintln!("rosemary: Metal: frame generation: made for {width}x{height} {format:?}");
-            let mut made = Err(0);
-            self.gpu.one_shot_owned((), |_, command_buffer, _| {
-                // SAFETY: recording into the call's command buffer after init.
-                made = unsafe { bridge.create(command_buffer, width, height, format) };
-            })?;
-            let handle = made.map_err(|result| format!("DLSS-G was not created ({result:#x})"))?;
+            let maker = match bridge {
+                Some(bridge) => {
+                    let mut made = Err(0);
+                    self.gpu.one_shot_owned((), |_, command_buffer, _| {
+                        // SAFETY: recording into the call's command buffer
+                        // after init.
+                        made = unsafe { bridge.create(command_buffer, width, height, format) };
+                    })?;
+                    Maker::Dlss(
+                        made.map_err(|result| format!("DLSS-G was not created ({result:#x})"))?,
+                    )
+                }
+                None => {
+                    let between = between::Between::new(self.gpu, (width, height), format)?;
+                    Maker::Fsr(Box::new(between))
+                }
+            };
             if self.made == 0 {
-                let most = bridge.multi_frame_max();
+                let most = bridge.map_or(1, Bridge::multi_frame_max);
                 self.made = self.wanted.min(most).min(MOST_MADE);
                 if self.made < self.wanted {
                     eprintln!(
@@ -793,7 +884,7 @@ impl Generator {
                 }
             }
             self.feature = Some(Feature {
-                handle,
+                maker,
                 width,
                 height,
                 format,
@@ -847,7 +938,7 @@ impl Generator {
     /// to blend with yet. `show` says whether the window took the frame.
     fn generate(
         &mut self,
-        bridge: &Bridge,
+        bridge: Option<&Bridge>,
         source: &GpuImage,
         scene: &Scene,
         mut show: impl FnMut(Arc<BackingImageLease>) -> bool,
@@ -860,82 +951,26 @@ impl Generator {
         let previous_matrix = previous.map_or(scene.view_projection, |(matrix, _)| matrix);
         let inverse =
             camera::invert(&scene.view_projection).ok_or("the camera matrix is singular")?;
-        let clip_to_prev = camera::multiply(&previous_matrix, &inverse);
-        let prev_to_clip = camera::invert(&clip_to_prev).ok_or("the camera motion is singular")?;
-        let clip_to_view =
-            camera::invert(&view.view_to_clip).ok_or("the projection is singular")?;
+        let moved = Moved {
+            view,
+            clip_to_prev: camera::multiply(&previous_matrix, &inverse),
+            reset,
+        };
         let Some(outputs) = self.free_outputs(source, self.made as usize)? else {
             // Without outputs the history breaks: start again next frame.
             self.previous = None;
             return Ok(());
         };
-        let feature = self.feature.as_ref().expect("prepared").handle;
-        let motion_image = self.motion_image.as_ref().expect("prepared");
         let depth = &scene.depth.shown.image;
-        let image = bridge::Image::of;
-        let to_f32 = |v: [f64; 3]| v.map(|x| x as f32);
-        let mut frame = bridge::Frame {
-            backbuffer: image(source),
-            depth: image(depth),
-            motion: image(motion_image),
-            hudless: bridge::Image::default(),
-            output: bridge::Image::default(),
-            view_to_clip: camera::flat(&view.view_to_clip),
-            clip_to_view: camera::flat(&clip_to_view),
-            clip_to_prev_clip: camera::flat(&clip_to_prev),
-            prev_clip_to_clip: camera::flat(&prev_to_clip),
-            camera_position: to_f32(view.position),
-            camera_up: to_f32(view.up),
-            camera_right: to_f32(view.right),
-            camera_forward: to_f32(view.forward),
-            camera_near: view.near as f32,
-            camera_far: view.far as f32,
-            camera_fov: view.fov as f32,
-            aspect_ratio: view.aspect as f32,
-            depth_inverted: u32::from(view.inverted),
-            reset: u32::from(reset),
-            multi_frame_count: self.made,
-            multi_frame_index: 0,
-        };
-        let shape = motion::Shape::new(&clip_to_prev, source.width, source.height);
         // Each in its own submission: the first is shown while the next is
         // being made.
         for (index, output) in (1..).zip(outputs) {
-            frame.multi_frame_index = index;
-            frame.output = image(&output.image);
-            let motion_image = self.motion_image.as_ref().expect("prepared");
-            let device = &self.gpu.device;
-            let mut evaluated = Ok(());
-            self.gpu.one_shot_owned((), |_, command_buffer, _| {
-                let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-                let general = vk::ImageLayout::GENERAL;
-                // SAFETY: recording into the call's command buffer; every
-                // image is live and in GENERAL, written by work submitted
-                // before.
-                unsafe {
-                    barrier(
-                        device,
-                        command_buffer,
-                        &[(source, general, read), (depth, general, read)],
-                    );
-                    if index == 1 {
-                        self.motion
-                            .record(command_buffer, depth.view, motion_image.view, shape);
-                    }
-                    barrier(device, command_buffer, &[(motion_image, general, read)]);
-                    evaluated = bridge.evaluate(feature, command_buffer, &frame);
-                    barrier(
-                        device,
-                        command_buffer,
-                        &[
-                            (source, read, general),
-                            (depth, read, general),
-                            (motion_image, read, general),
-                        ],
-                    );
+            match bridge {
+                Some(bridge) => {
+                    self.make_dlss(bridge, source, depth, &moved, index, &output.image)?;
                 }
-            })?;
-            evaluated.map_err(|result| format!("DLSS-G evaluation failed ({result:#x})"))?;
+                None => self.make_fsr(source, depth, &moved, &output.image)?,
+            }
             if !reset {
                 self.hold();
                 if show(output) {
@@ -946,10 +981,139 @@ impl Generator {
         Ok(())
     }
 
+    /// Make `output`, the frame `index` of those between the last and this.
+    fn make_dlss(
+        &self,
+        bridge: &Bridge,
+        source: &GpuImage,
+        depth: &GpuImage,
+        moved: &Moved,
+        index: u32,
+        output: &GpuImage,
+    ) -> Result<(), String> {
+        let Some(Maker::Dlss(feature)) = self.feature.as_ref().map(|feature| &feature.maker) else {
+            return Err("DLSS-G is not there".into());
+        };
+        let (view, clip_to_prev) = (&moved.view, &moved.clip_to_prev);
+        let prev_to_clip = camera::invert(clip_to_prev).ok_or("the camera motion is singular")?;
+        let clip_to_view =
+            camera::invert(&view.view_to_clip).ok_or("the projection is singular")?;
+        let motion_image = self.motion_image.as_ref().expect("prepared");
+        let image = bridge::Image::of;
+        let to_f32 = |v: [f64; 3]| v.map(|x| x as f32);
+        let frame = bridge::Frame {
+            backbuffer: image(source),
+            depth: image(depth),
+            motion: image(motion_image),
+            hudless: bridge::Image::default(),
+            output: image(output),
+            view_to_clip: camera::flat(&view.view_to_clip),
+            clip_to_view: camera::flat(&clip_to_view),
+            clip_to_prev_clip: camera::flat(clip_to_prev),
+            prev_clip_to_clip: camera::flat(&prev_to_clip),
+            camera_position: to_f32(view.position),
+            camera_up: to_f32(view.up),
+            camera_right: to_f32(view.right),
+            camera_forward: to_f32(view.forward),
+            camera_near: view.near as f32,
+            camera_far: view.far as f32,
+            camera_fov: view.fov as f32,
+            aspect_ratio: view.aspect as f32,
+            depth_inverted: u32::from(view.inverted),
+            reset: u32::from(moved.reset),
+            multi_frame_count: self.made,
+            multi_frame_index: index,
+        };
+        let shape = motion::Shape::new(clip_to_prev, source.width, source.height);
+        let device = &self.gpu.device;
+        let mut evaluated = Ok(());
+        self.gpu.one_shot_owned((), |_, command_buffer, _| {
+            let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let general = vk::ImageLayout::GENERAL;
+            // SAFETY: recording into the call's command buffer; every image
+            // is live and in GENERAL, written by work submitted before.
+            unsafe {
+                barrier(
+                    device,
+                    command_buffer,
+                    &[(source, general, read), (depth, general, read)],
+                );
+                if index == 1 {
+                    self.motion
+                        .record(command_buffer, depth.view, motion_image.view, shape);
+                }
+                barrier(device, command_buffer, &[(motion_image, general, read)]);
+                evaluated = bridge.evaluate(*feature, command_buffer, &frame);
+                barrier(
+                    device,
+                    command_buffer,
+                    &[
+                        (source, read, general),
+                        (depth, read, general),
+                        (motion_image, read, general),
+                    ],
+                );
+            }
+        })?;
+        evaluated.map_err(|result| format!("DLSS-G evaluation failed ({result:#x})"))
+    }
+
+    /// Make `output`, the frame half way between the last and this.
+    fn make_fsr(
+        &mut self,
+        source: &GpuImage,
+        depth: &GpuImage,
+        moved: &Moved,
+        output: &GpuImage,
+    ) -> Result<(), String> {
+        let Some(Maker::Fsr(between)) = self.feature.as_mut().map(|feature| &mut feature.maker)
+        else {
+            return Err("FSR is not there".into());
+        };
+        let view = &moved.view;
+        if !view.inverted {
+            return Err("FSR needs a scene whose depth falls with distance".into());
+        }
+        let motion_image = self.motion_image.as_ref().expect("prepared");
+        let shape = motion::Shape::new(&moved.clip_to_prev, source.width, source.height);
+        let inputs = between::Inputs {
+            color: source,
+            depth: depth.view,
+            camera: motion_image.view,
+            output,
+        };
+        let shot = between::Shot {
+            near: view.near as f32,
+            far: view.far as f32,
+            fov: view.fov as f32,
+            aspect: view.aspect as f32,
+            reset: moved.reset,
+        };
+        let motion = &self.motion;
+        self.gpu.one_shot_owned((), |device, command_buffer, _| {
+            let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let general = vk::ImageLayout::GENERAL;
+            // SAFETY: recording into the call's command buffer, which is
+            // waited for before the next; every image is live and in
+            // GENERAL, written by work submitted before.
+            unsafe {
+                barrier(device, command_buffer, &[(depth, general, read)]);
+                motion.record(command_buffer, depth.view, motion_image.view, shape);
+                between.record(command_buffer, &inputs, &shot);
+                barrier(device, command_buffer, &[(depth, read, general)]);
+            }
+        })
+    }
+
     fn count_made(&mut self) {
         if !self.announced {
             self.announced = true;
-            eprintln!("rosemary: Metal: DLSS frame generation on");
+            let maker = self.feature.as_ref().map(|feature| &feature.maker);
+            let name = match maker {
+                Some(Maker::Fsr(_)) => Family::Fsr.name(),
+                _ => Family::Dlss.name(),
+            };
+            eprintln!("rosemary: Metal: {name} frame generation on");
         }
         MADE.fetch_add(1, Ordering::Relaxed);
     }
@@ -957,6 +1121,15 @@ impl Generator {
 
 /// Generated frames shown since the status was last written.
 static MADE: AtomicU32 = AtomicU32::new(0);
+
+/// What the status file calls a way to clean up the scene.
+fn picture_label((upscaler, mode): (Family, Mode)) -> String {
+    match upscaler {
+        Family::Dlss if mode.ratio == 1.0 => "DLAA".into(),
+        Family::Dlss => mode.name.into(),
+        Family::Fsr => format!("FSR {}", mode.name),
+    }
+}
 
 /// What the status file is written from, on the present thread.
 struct Status {
@@ -983,7 +1156,7 @@ impl Status {
         let mode = CONFIG.as_ref().and_then(|config| config.picture);
         let picture = match (picture::MADE.swap(0, Ordering::Relaxed), mode) {
             (0, _) | (_, None) => String::new(),
-            (_, Some(mode)) => format!(", {}", mode.name),
+            (_, Some(asked)) => format!(", {}", picture_label(asked)),
         };
         self.since = Instant::now();
         if let Some(file) = file {
@@ -1051,20 +1224,26 @@ pub(crate) fn before_present(
     source: &GpuImage,
     show: impl FnMut(Arc<BackingImageLease>) -> bool,
 ) {
-    let (Some(config), Some(bridge)) = (CONFIG.as_ref(), bridge()) else {
+    let Some(config) = CONFIG.as_ref() else {
         return;
     };
-    if !runs_on(gpu) {
+    let fsr = config.maker == Family::Fsr;
+    let bridge = bridge().filter(|_| !fsr && runs_on(gpu));
+    let makes = config.made > 0 && !OFF.load(Ordering::Acquire) && (fsr || bridge.is_some());
+    if !makes && !picture_runs_on(gpu) {
         return;
     }
-    if let Err(reason) = before_present_inner(gpu, bridge, config, drawable, source, show) {
+    let maker = makes.then_some(bridge);
+    if let Err(reason) = before_present_inner(gpu, maker, config, drawable, source, show) {
         disable(&reason);
     }
 }
 
+/// `maker` is nothing when no frames are made, and holds no bridge when FSR
+/// makes them.
 fn before_present_inner(
     gpu: &'static Gpu,
-    bridge: &Bridge,
+    maker: Option<Option<&Bridge>>,
     config: &Config,
     drawable: usize,
     source: &GpuImage,
@@ -1083,10 +1262,10 @@ fn before_present_inner(
         return Ok(());
     }
     status.real += 1;
-    if config.made == 0 {
+    let Some(bridge) = maker else {
         status.report(config.status.as_ref(), 1);
         return Ok(());
-    }
+    };
     let mut generator = GENERATOR.lock().unwrap_or_else(|error| error.into_inner());
     let generator = match &mut *generator {
         Some(generator) => generator,
@@ -1129,5 +1308,14 @@ mod tests {
         assert_eq!(mode("performance").expect("known").ratio, 0.5);
         assert!(mode("quality").expect("known").ratio > mode("balanced").expect("known").ratio);
         assert!(mode("ultra").is_none());
+    }
+
+    #[test]
+    fn the_status_says_what_cleans_up_the_scene() {
+        let label = |upscaler, name| picture_label((upscaler, mode(name).expect("known")));
+        assert_eq!(label(Family::Dlss, "native"), "DLAA");
+        assert_eq!(label(Family::Dlss, "quality"), "Quality");
+        assert_eq!(label(Family::Fsr, "native"), "FSR Native");
+        assert_eq!(label(Family::Fsr, "performance"), "FSR Performance");
     }
 }

@@ -1,4 +1,4 @@
-//! The scene drawn smaller than it is shown, for DLSS to enlarge.
+//! The scene drawn smaller than it is shown, for the upscaler to enlarge.
 //!
 //! Every pass that draws the scene is given the top-left part of its
 //! full-size textures. Passes that work on the picture between them cover

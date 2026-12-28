@@ -1,8 +1,8 @@
-//! The scene's own picture, cleaned up by DLSS at the size it was drawn
-//! (DLAA) before the program draws its interface over it.
+//! The scene's own picture, cleaned up by DLSS or FSR at the size it was
+//! drawn, or enlarged by it, before the program draws its interface over it.
 //!
-//! DLSS builds each picture from the ones before, so the scene is drawn a
-//! fraction of a pixel aside each frame. That is only done while DLSS runs:
+//! Both build each picture from the ones before, so the scene is drawn a
+//! fraction of a pixel aside each frame. That is only done while one runs:
 //! without it the picture would shake.
 
 use ash::vk;
@@ -11,11 +11,14 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::bridge::{self, Bridge};
-use super::{DEPTH_SLOTS, FRAME, Matrix, barrier, camera, description, motion, smaller, trust};
+use super::{
+    DEPTH_SLOTS, FRAME, Matrix, barrier, camera, description, fsr, motion, smaller, trust,
+};
 use crate::gpu::{self, Gpu, GpuImage};
 use crate::swapchain::BackingImageLease;
 
-/// Offsets before they repeat, for each pixel shown: what NVIDIA asks for.
+/// Offsets before they repeat, for each pixel shown: what NVIDIA and AMD ask
+/// for.
 const PHASES: f32 = 8.0;
 
 /// Frames after which nothing the GPU runs still uses a feature.
@@ -24,7 +27,7 @@ const RETIRE_AFTER: u64 = 2 * DEPTH_SLOTS as u64;
 /// Pictures made since the status was last written.
 pub(super) static MADE: AtomicU32 = AtomicU32::new(0);
 
-/// The frame after the last one DLSS made a picture for; 0 for none.
+/// The frame after the last one a picture was made for; 0 for none.
 static RAN: AtomicU64 = AtomicU64::new(0);
 
 /// How far aside this frame's scene is drawn, in pixels, right and down.
@@ -79,7 +82,7 @@ pub(super) fn offset() -> [f32; 2] {
 }
 
 /// `ended` was the last frame; the one after it is recorded next. Returns
-/// whether DLSS can go on from it.
+/// whether the next picture can go on from it.
 pub(super) fn frame_ended(ended: u64) -> bool {
     RESOLVES
         .lock()
@@ -94,8 +97,14 @@ pub(super) fn frame_ended(ended: u64) -> bool {
     ran
 }
 
+/// What makes the pictures of one size: DLSS's handle, or what FSR keeps.
+enum Made {
+    Dlss(*mut c_void),
+    Fsr(fsr::History),
+}
+
 struct Feature {
-    handle: *mut c_void,
+    made: Made,
     drawn: (u32, u32),
     width: u32,
     height: u32,
@@ -121,9 +130,11 @@ struct Images {
 pub(super) struct Picture {
     motion: motion::Motion,
     trust: trust::Trust,
+    /// Without it, DLSS makes the pictures.
+    fsr: Option<fsr::Fsr>,
     feature: Option<Feature>,
-    /// Features of another size, and the frame each was last used in.
-    retired: Vec<(u64, *mut c_void)>,
+    /// What made pictures of another size, and the frame it last did in.
+    retired: Vec<(u64, Made)>,
     previous: Option<(Matrix, [f64; 3])>,
     /// How far aside the last frame was drawn.
     aside: [f32; 2],
@@ -142,18 +153,18 @@ impl Picture {
     unsafe fn prepare(
         &mut self,
         gpu: &'static Gpu,
-        bridge: &Bridge,
+        bridge: Option<&Bridge>,
         command_buffer: vk::CommandBuffer,
         color: &GpuImage,
         drawn: (u32, u32),
         inverted: bool,
     ) -> Result<(), String> {
         let frame = FRAME.load(Ordering::Acquire);
-        self.retired.retain(|&(used, handle)| {
+        self.retired.retain(|(used, made)| {
             let done = frame > used + RETIRE_AFTER;
-            if done {
+            if done && let (Made::Dlss(handle), Some(bridge)) = (made, bridge) {
                 // SAFETY: the frames that used it have long finished.
-                unsafe { bridge.release(handle) };
+                unsafe { bridge.release(*handle) };
             }
             !done
         });
@@ -165,7 +176,7 @@ impl Picture {
             return Ok(());
         }
         if let Some(old) = self.feature.take() {
-            self.retired.push((frame, old.handle));
+            self.retired.push((frame, old.made));
         }
         self.previous = None;
         let usage = gpu::USAGE_SHADER_READ | gpu::USAGE_SHADER_WRITE;
@@ -179,18 +190,27 @@ impl Picture {
             motion: image(motion::FORMAT, drawn)?,
             distrust: image(trust::DISTRUST, drawn)?,
             drawn: [image(format, drawn)?, image(format, drawn)?],
-            output: image(format, whole)?,
+            output: image(bridge.map_or(fsr::OUTPUT, |_| format), whole)?,
             settled: image(trust::SETTLED, whole)?,
         };
-        // SAFETY: as the caller promises.
-        let handle = unsafe { bridge.create_picture(command_buffer, drawn, whole, inverted) }
-            .map_err(|result| format!("DLSS was not created ({result:#x})"))?;
+        let made = match bridge {
+            Some(bridge) => {
+                // SAFETY: as the caller promises.
+                let made = unsafe { bridge.create_picture(command_buffer, drawn, whole, inverted) };
+                Made::Dlss(made.map_err(|result| format!("DLSS was not created ({result:#x})"))?)
+            }
+            None if inverted => Made::Fsr(fsr::History::new(gpu, drawn, whole)?),
+            // FIXME (ACCURACY): AMD's shaders can be built for the other way.
+            None => return Err("FSR needs depth that falls with distance".into()),
+        };
         eprintln!(
-            "rosemary: Metal: DLSS picture: made for {width}x{height} {format:?}, drawn at {}x{}",
-            drawn.0, drawn.1
+            "rosemary: Metal: {} picture: made for {width}x{height} {format:?}, drawn at {}x{}",
+            name(bridge),
+            drawn.0,
+            drawn.1
         );
         self.feature = Some(Feature {
-            handle,
+            made,
             drawn,
             width,
             height,
@@ -202,9 +222,18 @@ impl Picture {
     }
 }
 
+/// What makes the pictures, with a bridge or without.
+fn name(bridge: Option<&Bridge>) -> &'static str {
+    match bridge {
+        Some(_) => super::Family::Dlss,
+        None => super::Family::Fsr,
+    }
+    .name()
+}
+
 /// A pass has resolved the scene into `color`: when that is the finished
-/// scene, record DLSS over it. Returns what the recorded work uses, which
-/// must live until it completes.
+/// scene, record DLSS over it, or FSR without a `bridge`. Returns what the
+/// recorded work uses, which must live until it completes.
 ///
 /// # Safety
 ///
@@ -212,7 +241,7 @@ impl Picture {
 /// `GENERAL`.
 pub(super) unsafe fn resolved(
     gpu: &'static Gpu,
-    bridge: &Bridge,
+    bridge: Option<&Bridge>,
     command_buffer: vk::CommandBuffer,
     color: &GpuImage,
     scene: impl FnOnce() -> Option<(Arc<BackingImageLease>, Matrix)>,
@@ -235,6 +264,10 @@ pub(super) unsafe fn resolved(
         none => none.insert(Picture {
             motion: motion::Motion::new(gpu, DEPTH_SLOTS)?,
             trust: trust::Trust::new(gpu, DEPTH_SLOTS)?,
+            fsr: match bridge {
+                Some(_) => None,
+                None => Some(fsr::Fsr::new(gpu, DEPTH_SLOTS)?),
+            },
             feature: None,
             retired: Vec::new(),
             previous: None,
@@ -256,7 +289,7 @@ pub(super) unsafe fn resolved(
     let camera = camera::view(&view_projection).ok_or("the camera matrix is singular")?;
     // SAFETY: as the caller promises.
     unsafe { picture.prepare(gpu, bridge, command_buffer, color, drawn, camera.inverted)? };
-    // A frame without a picture leaves DLSS nothing to go on from.
+    // A frame without a picture leaves nothing to go on from.
     let followed = RAN.load(Ordering::Acquire) == frame;
     let previous = picture
         .previous
@@ -266,7 +299,7 @@ pub(super) unsafe fn resolved(
     let previous = previous.map_or(view_projection, |(matrix, _)| matrix);
     let inverse = camera::invert(&view_projection).ok_or("the camera matrix is singular")?;
     let clip_to_prev = camera::multiply(&previous, &inverse);
-    let feature = picture.feature.as_ref().expect("prepared");
+    let feature = picture.feature.as_mut().expect("prepared");
     let images = feature.images.clone();
     // The scene as drawn is kept for the frame after to compare with.
     let [now, before] = match frame % 2 {
@@ -280,15 +313,6 @@ pub(super) unsafe fn resolved(
     let last = std::mem::replace(&mut picture.aside, aside);
     let shift = [last[0] - aside[0], last[1] - aside[1]];
     let whole = (color.width, color.height);
-    let inputs = bridge::Picture {
-        color: bridge::Image::of(now),
-        depth: bridge::Image::of(&depth.image),
-        motion: bridge::Image::of(motion),
-        output: bridge::Image::of(output),
-        jitter_x: aside[0],
-        jitter_y: aside[1],
-        reset: u32::from(reset),
-    };
     let device = &gpu.device;
     let read = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
     let general = vk::ImageLayout::GENERAL;
@@ -321,7 +345,42 @@ pub(super) unsafe fn resolved(
             command_buffer,
             &[(now, general, read), (motion, general, read)],
         );
-        let evaluated = bridge.evaluate_picture(feature.handle, command_buffer, &inputs);
+        let evaluated = match (&mut feature.made, bridge, &picture.fsr) {
+            (Made::Dlss(handle), Some(bridge), _) => {
+                let inputs = bridge::Picture {
+                    color: bridge::Image::of(now),
+                    depth: bridge::Image::of(&depth.image),
+                    motion: bridge::Image::of(motion),
+                    output: bridge::Image::of(output),
+                    jitter_x: aside[0],
+                    jitter_y: aside[1],
+                    reset: u32::from(reset),
+                };
+                bridge.evaluate_picture(*handle, command_buffer, &inputs)
+            }
+            (Made::Fsr(history), _, Some(fsr)) => {
+                let inputs = fsr::Inputs {
+                    color: now.view,
+                    depth: depth.image.view,
+                    motion: motion.view,
+                    distrust: distrust.view,
+                    output: output.view,
+                };
+                let shot = fsr::Shot {
+                    aside,
+                    last_aside: last,
+                    phases: phases(super::ratio()),
+                    near: camera.near as f32,
+                    far: camera.far as f32,
+                    fov: camera.fov as f32,
+                    aspect: camera.aspect as f32,
+                    reset,
+                };
+                fsr.record(command_buffer, history, &inputs, &shot);
+                Ok(())
+            }
+            _ => unreachable!("one or the other for as long as the program runs"),
+        };
         barrier(
             device,
             command_buffer,
@@ -356,7 +415,7 @@ pub(super) unsafe fn resolved(
     MADE.fetch_add(1, Ordering::AcqRel);
     if !picture.announced {
         picture.announced = true;
-        eprintln!("rosemary: Metal: DLSS picture on");
+        eprintln!("rosemary: Metal: {} picture on", name(bridge));
     }
     Ok([
         depth,
