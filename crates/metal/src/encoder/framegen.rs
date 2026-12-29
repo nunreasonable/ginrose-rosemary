@@ -122,6 +122,10 @@ pub(super) fn pass(
     if framegen::scene_finished() {
         encoder.after_scene.extend(pictures.clone());
     }
+    encoder.shown = pictures
+        .clone()
+        .find(|&texture| body(texture).drawable)
+        .unwrap_or(std::ptr::null_mut());
     framegen::picture_pass(pictures.clone());
     if SOURCE.is_some() && framegen::reads_scene(pictures) {
         encoder.picture_pass = true;
@@ -190,6 +194,9 @@ fn aside(offset: [f32; 2], width: u32, height: u32) -> Aside {
 /// but one may also draw things of the scene again with its camera, such as
 /// a mask of what to outline, and those must land where the scene is.
 pub(super) fn place_draw(encoder: &mut Encoder, state: &RenderPipeline) {
+    if !encoder.shown.is_null() {
+        encoder.keeps_shown = framegen::drawing_shown(state.covers_picture);
+    }
     if !encoder.viewports.aside.smaller() {
         // FIXME (ACCURACY): a draw that also reads a picture at full size
         // gets that one stretched too.
@@ -301,6 +308,18 @@ fn camera(encoder: &Encoder) -> Option<framegen::Matrix> {
         })
     };
     framegen::matrix_from_bytes(&bytes?, source.columns)
+}
+
+/// Keep what the window will show, before the interface is drawn on it.
+/// Recorded between passes, with all work before waited for.
+pub(super) fn keep_shown(encoder: &mut Encoder) {
+    // SAFETY: the pass's textures are retained by its command buffer.
+    let texture = unsafe { object::body_ref::<Texture>(encoder.shown) };
+    let command = encoder.command();
+    // SAFETY: recording into this command buffer, outside any pass; images
+    // stay in GENERAL.
+    let used = unsafe { framegen::keep_plain(command.gpu, command.command_buffer, &texture.image) };
+    command.scene_depths.extend(used);
 }
 
 /// The scene pass has ended: clean up the picture it resolved, or copy its

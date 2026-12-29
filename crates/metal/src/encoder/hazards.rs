@@ -464,7 +464,9 @@ impl Encoder {
         let Some(lazy) = self.lazy.as_ref() else {
             return true;
         };
-        let must_flush = self.must_flush(lazy);
+        let keeps_shown = self.keeps_shown;
+        let must_flush = keeps_shown || self.must_flush(lazy);
+        self.keeps_shown = false;
         let command = self.command();
         if lazy.begun {
             if !must_flush {
@@ -478,6 +480,10 @@ impl Encoder {
                     .note_written(image, aspect, ATTACHMENT_WRITES);
             }
             command.flush_hazards();
+            if keeps_shown {
+                super::framegen::keep_shown(self);
+            }
+            let command = self.command();
             let lazy = self.lazy.as_mut().expect("a lazy pass");
             lazy.read_hazard = false;
             let resumed = lazy
@@ -523,6 +529,10 @@ impl Encoder {
                 command.order_attachment_writes(&rewritten);
             }
         }
+        if keeps_shown {
+            super::framegen::keep_shown(self);
+        }
+        let command = self.command();
         let lazy = self.lazy.as_mut().expect("a lazy pass");
         lazy.read_hazard = false;
         lazy.begun = true;

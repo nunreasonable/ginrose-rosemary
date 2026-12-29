@@ -708,15 +708,22 @@ impl Gpu {
         }
         let generation = crate::framegen::device_extensions(instance, physical);
         let generates = !generation.is_empty() && generation.iter().all(|name| has(name));
-        if generates {
-            for name in &generation {
-                // SAFETY: every pointer in the list is a live C string.
-                let listed = enabled
-                    .iter()
-                    .any(|&other| unsafe { std::ffi::CStr::from_ptr(other) } == *name);
-                if !listed {
-                    enabled.push(name.as_ptr());
-                }
+        let headset = crate::framegen::headset::device_extensions(instance, physical);
+        let headset = headset.filter(|names| {
+            let missing = names.iter().find(|name| !has(name));
+            if let Some(name) = missing {
+                crate::framegen::headset::device_lacks(name);
+            }
+            missing.is_none()
+        });
+        let generation = generation.iter().filter(|_| generates);
+        for name in generation.chain(headset.iter().flatten()) {
+            // SAFETY: every pointer in the list is a live C string.
+            let listed = enabled
+                .iter()
+                .any(|&other| unsafe { std::ffi::CStr::from_ptr(other) } == *name);
+            if !listed {
+                enabled.push(name.as_ptr());
             }
         }
         if target.vulkan_version < (1, 2) {
@@ -962,6 +969,9 @@ impl Gpu {
         )?;
         if generates {
             crate::framegen::device_created(device.handle());
+        }
+        if headset.is_some() {
+            crate::framegen::headset::device_created(device.handle());
         }
         // SAFETY: the family was requested above with one queue.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };

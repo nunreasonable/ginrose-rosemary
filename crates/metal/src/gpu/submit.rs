@@ -339,6 +339,14 @@ impl Gpu {
         .unwrap_or(false)
     }
 
+    /// Run `body` with the queue held and all that was committed to it
+    /// submitted, for a library that submits to it by itself.
+    pub(crate) fn with_queue<T>(&self, body: impl FnOnce() -> T) -> T {
+        let queue = self.lock_queue();
+        self.flush_deferred(*queue);
+        body()
+    }
+
     /// Submit one command buffer with the semaphores presentation needs.
     ///
     /// [`Self::submit`] is the path a guest's command buffer takes and has no

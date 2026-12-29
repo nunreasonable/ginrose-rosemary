@@ -1,0 +1,79 @@
+#version 450
+// Built with: glslang -V --target-env vulkan1.1 stereo.comp -o stereo.spv
+// One eye's picture of the scene on a virtual screen, from the one picture
+// drawn and its depth. A surface at `u` lands on u + side * shift(u), so this
+// walks the row from the nearest a surface could be to the farthest, and
+// takes the first one that covers the pixel.
+//
+// The interface has no depth, and would bend with what is behind it. It is
+// what differs between the picture shown and the one before it was drawn, and
+// goes in front of everything as it is.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Push {
+    vec2 size;
+    // -0.5 for the left eye, 0.5 for the right.
+    float side;
+    // The shift between the eyes, in pixels: far + slope * depth, and no less
+    // than nearest.
+    float far, slope, nearest;
+    // Whether the eye's picture has blue where red is.
+    uint blueFirst;
+} pc;
+layout(binding = 0) uniform sampler2D shown;
+layout(binding = 1) uniform sampler2D plain;
+layout(binding = 2) uniform sampler2D depth;
+layout(binding = 3, rgba8) uniform writeonly image2D eye;
+
+const int STEPS = 24;
+// Pixels to each side that an edge is wide.
+const int EDGE = 2;
+
+// The farthest shift is the smallest of the pixels around: an edge pixel mixes
+// the colors of both sides, and has to go with the nearer one or it stays
+// behind as an outline.
+float shift(float x, int y) {
+    int at = int(floor(x)), last = int(pc.size.x) - 1;
+    float least = pc.far;
+    for (int i = -EDGE; i <= EDGE; i++) {
+        float d = texelFetch(depth, ivec2(clamp(at + i, 0, last), y), 0).r;
+        least = min(least, pc.far + pc.slope * d);
+    }
+    return max(least, pc.nearest);
+}
+
+void store(ivec2 pixel, vec3 color) {
+    imageStore(eye, pixel, vec4(pc.blueFirst != 0 ? color.bgr : color, 1.0));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(vec2(pixel), pc.size))) return;
+    // By whole pixels: text must stay sharp.
+    ivec2 over = pixel - ivec2(int(round(pc.side * pc.nearest)), 0);
+    if (over.x >= 0 && over.x < int(pc.size.x)) {
+        vec3 color = texelFetch(shown, over, 0).rgb;
+        vec3 drawn = abs(color - texelFetch(plain, over, 0).rgb);
+        if (max(drawn.r, max(drawn.g, drawn.b)) > 0.001) {
+            store(pixel, color);
+            return;
+        }
+    }
+    float x = float(pixel.x) + 0.5;
+    float stride = (pc.far - pc.nearest) / float(STEPS);
+    float before = pc.nearest, gapBefore = 0.0, found = pc.far;
+    for (int i = 0; i <= STEPS; i++) {
+        float s = pc.nearest + stride * float(i);
+        float gap = shift(x - pc.side * s, pixel.y) - s;
+        if (gap <= 0.0) {
+            found = i == 0 ? s : mix(before, s, gapBefore / (gapBefore - gap));
+            // No surface is there when the walk went behind a nearer one:
+            // what it hides is most like the last thing seen beside it.
+            if (abs(shift(x - pc.side * found, pixel.y) - found) > 1.5 * stride) found = before;
+            break;
+        }
+        before = s;
+        gapBefore = gap;
+    }
+    vec2 from = vec2(x - pc.side * found, float(pixel.y) + 0.5) / pc.size;
+    store(pixel, textureLod(plain, from, 0.0).rgb);
+}

@@ -14,24 +14,30 @@
 //! `ROSEMARY_DLSS_PICTURE`, with or without frames being made, and enlarge
 //! one drawn smaller (`smaller`). So can AMD FSR (`fsr`), with
 //! `ROSEMARY_FSR_PICTURE`, on any device and without the bridge.
+//!
+//! The same scenes give the window's picture depth on a screen in a headset
+//! (`headset`, `ROSEMARY_VR_SCREEN`).
 
 mod between;
 mod bridge;
 mod camera;
 mod flow;
 mod fsr;
+pub(crate) mod headset;
 mod motion;
 mod pace;
 mod pass;
 mod picture;
 mod smaller;
+mod stereo;
 mod trust;
+mod xr;
 
 use ash::vk;
 use ash::vk::Handle;
 use std::ffi::{CStr, CString, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -159,12 +165,12 @@ fn config() -> Option<Config> {
         Some((Family::Dlss, mode_from("ROSEMARY_DLSS_PICTURE")?))
     };
     let picture = fsr.or_else(dlss);
-    if made == 0 && picture.is_none() {
+    if made == 0 && picture.is_none() && !headset::requested() {
         return None;
     }
     if std::env::var_os("ROSEMARY_DLSSG_CAMERA").is_none() {
         eprintln!(
-            "rosemary: Metal: frame generation and upscaling need ROSEMARY_DLSSG_CAMERA; they stay off"
+            "rosemary: Metal: frame generation, upscaling and the VR screen need ROSEMARY_DLSSG_CAMERA; they stay off"
         );
         return None;
     }
@@ -223,6 +229,12 @@ fn picture_runs_on(gpu: &Gpu) -> bool {
 pub(crate) fn requested() -> bool {
     CONFIG.as_ref().is_some_and(|config| config.made > 0) && !OFF.load(Ordering::Acquire)
         || picture_requested()
+        || shows_scenes_in_headset()
+}
+
+/// Whether a headset is to be given scenes with their depth.
+fn shows_scenes_in_headset() -> bool {
+    CONFIG.is_some() && headset::requested()
 }
 
 /// Set when the scene is drawn in a way that cannot be made smaller.
@@ -264,17 +276,21 @@ fn bridge() -> Option<&'static Bridge> {
         .as_ref()
 }
 
-/// Instance extensions the generator needs.
+/// Instance extensions the generator and the headset need.
 pub(crate) fn instance_extensions() -> Vec<&'static CStr> {
-    let Some(bridge) = bridge() else {
-        return Vec::new();
+    let mut names = match shows_scenes_in_headset() {
+        true => headset::instance_extensions(),
+        false => Vec::new(),
     };
-    bridge.instance_extensions().unwrap_or_else(|result| {
-        disable(&format!(
-            "the bridge's instance extensions failed with {result:#x}"
-        ));
-        Vec::new()
-    })
+    if let Some(bridge) = bridge() {
+        match bridge.instance_extensions() {
+            Ok(needed) => names.extend(needed),
+            Err(result) => disable(&format!(
+                "the bridge's instance extensions failed with {result:#x}"
+            )),
+        }
+    }
+    names
 }
 
 /// Device extensions the generator needs on `physical`, which is empty for
@@ -325,6 +341,9 @@ struct Target {
     slots: Vec<Arc<BackingImageLease>>,
     /// As `slots`, of scenes drawn smaller.
     drawn: Vec<Arc<BackingImageLease>>,
+    /// As `slots`, of pictures before the interface is drawn on them, for a
+    /// headset.
+    plain: Vec<Arc<BackingImageLease>>,
 }
 
 static TARGET: Mutex<Option<Target>> = Mutex::new(None);
@@ -398,7 +417,7 @@ pub(crate) unsafe fn copy_depth(
     if Arc::ptr_eq(&depth.drawn, &depth.shown) {
         return vec![Arc::clone(&depth.drawn)];
     }
-    if CONFIG.as_ref().is_some_and(|config| config.made > 0) {
+    if CONFIG.as_ref().is_some_and(|config| config.made > 0) || headset::requested() {
         // Frames are made at the size shown.
         // SAFETY: as above.
         unsafe {
@@ -533,6 +552,84 @@ pub(crate) unsafe fn stretch(
 struct Scene {
     depth: Depth,
     view_projection: Matrix,
+    /// The picture that shows it, before the interface was drawn there.
+    plain: Plain,
+}
+
+/// How far the picture that shows a scene is.
+enum Plain {
+    /// The scene is not in it.
+    Undrawn,
+    /// The scene covers it, and nothing was drawn on it since.
+    Covered,
+    /// The interface is being drawn over what was there before.
+    Lost,
+    /// As above, and this is what was there.
+    Kept(Arc<BackingImageLease>),
+}
+
+impl Plain {
+    /// The next draw is a shape that covers the picture or not. Returns
+    /// whether to keep what is there first.
+    fn draws(&mut self, covers: bool) -> bool {
+        match (&self, covers) {
+            (Plain::Undrawn, true) => *self = Plain::Covered,
+            (Plain::Covered, false) => {
+                // Once: each copy ends the pass and begins it again.
+                *self = Plain::Lost;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// A pass at the presented size draws on what the window will show, with a
+/// shape that covers the picture or not. Returns whether what is there must
+/// be kept with [`keep_plain`] first: the scene is whole, and the interface
+/// is what comes next.
+pub(crate) fn drawing_shown(covers: bool) -> bool {
+    if !headset::requested() {
+        return false;
+    }
+    let mut latest = LATEST.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(scene) = latest.as_mut() else {
+        return false;
+    };
+    scene.plain.draws(covers)
+}
+
+/// Keep a copy of `shown` as it is before the interface is drawn on it.
+/// Returns what the recorded work uses, which must live until it completes.
+///
+/// # Safety
+///
+/// Recording into `command_buffer`, outside any pass, with `shown` live and
+/// in `GENERAL`.
+pub(crate) unsafe fn keep_plain(
+    gpu: &Gpu,
+    command_buffer: vk::CommandBuffer,
+    shown: &GpuImage,
+) -> Option<Arc<BackingImageLease>> {
+    let plain = {
+        let target = TARGET.lock().unwrap_or_else(|error| error.into_inner());
+        let target = target.as_ref()?;
+        let slot = FRAME.load(Ordering::Acquire) as usize % DEPTH_SLOTS;
+        Arc::clone(target.plain.get(slot)?)
+    };
+    let like = |image: &GpuImage| (image.format, image.width, image.height);
+    if like(&plain.image) != like(shown) {
+        return None;
+    }
+    let size = (shown.width, shown.height);
+    // SAFETY: as the caller promises.
+    unsafe { smaller::copy_corner(&gpu.device, command_buffer, shown, &plain.image, size) };
+    let mut latest = LATEST.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(scene) = latest.as_mut() {
+        scene.plain = Plain::Kept(Arc::clone(&plain));
+    }
+    Some(plain)
 }
 
 static LATEST: Mutex<Option<Scene>> = Mutex::new(None);
@@ -565,6 +662,7 @@ pub(crate) fn scene_drawn(depth: Depth) {
     *LATEST.lock().unwrap_or_else(|error| error.into_inner()) = Some(Scene {
         depth,
         view_projection,
+        plain: Plain::Undrawn,
     });
 }
 
@@ -582,7 +680,7 @@ pub(crate) fn presenting(drawable: usize) {
     else {
         return;
     };
-    if CONFIG.as_ref().is_none_or(|config| config.made == 0) {
+    if CONFIG.as_ref().is_none_or(|config| config.made == 0) && !headset::requested() {
         return;
     }
     let mut waiting = WAITING.lock().unwrap_or_else(|error| error.into_inner());
@@ -719,7 +817,8 @@ fn description(format: vk::Format, width: u32, height: u32, usage: u64) -> Image
 }
 
 /// Follow the presented size, and the depth format scene passes use.
-fn prepare_target(gpu: &'static Gpu, width: u32, height: u32) -> Result<(), String> {
+fn prepare_target(gpu: &'static Gpu, source: &GpuImage) -> Result<(), String> {
+    let (width, height) = (source.width, source.height);
     let mut target = TARGET.lock().unwrap_or_else(|error| error.into_inner());
     let device = gpu.device.handle().as_raw();
     let current = target
@@ -734,25 +833,29 @@ fn prepare_target(gpu: &'static Gpu, width: u32, height: u32) -> Result<(), Stri
             seen: vk::Format::UNDEFINED,
             slots: Vec::new(),
             drawn: Vec::new(),
+            plain: Vec::new(),
         });
     }
     let target = target.as_mut().expect("set above");
-    if target.seen != target.format {
+    let slots = |format, (width, height): (u32, u32)| -> Result<Vec<_>, String> {
         let usage = gpu::USAGE_SHADER_READ | gpu::USAGE_RENDER_TARGET;
-        let slots = |(width, height): (u32, u32)| -> Result<Vec<_>, String> {
-            (0..DEPTH_SLOTS)
-                .map(|_| {
-                    let image =
-                        gpu.create_image(&description(target.seen, width, height, usage))?;
-                    Ok(BackingImageLease::new(gpu, image))
-                })
-                .collect()
-        };
+        (0..DEPTH_SLOTS)
+            .map(|_| {
+                let image = gpu.create_image(&description(format, width, height, usage))?;
+                Ok(BackingImageLease::new(gpu, image))
+            })
+            .collect()
+    };
+    let kept = target.plain.first().map(|plain| plain.image.format);
+    if headset::runs_on(gpu) && kept != Some(source.format) {
+        target.plain = slots(source.format, (width, height))?;
+    }
+    if target.seen != target.format {
         let (made, drawn) = match ratio() {
-            1.0 => (slots((width, height))?, Vec::new()),
+            1.0 => (slots(target.seen, (width, height))?, Vec::new()),
             ratio => (
-                slots((width, height))?,
-                slots(smaller::drawn_size((width, height), ratio))?,
+                slots(target.seen, (width, height))?,
+                slots(target.seen, smaller::drawn_size((width, height), ratio))?,
             ),
         };
         (target.slots, target.drawn) = (made, drawn);
@@ -1230,7 +1333,7 @@ pub(crate) fn before_present(
     let fsr = config.maker == Family::Fsr;
     let bridge = bridge().filter(|_| !fsr && runs_on(gpu));
     let makes = config.made > 0 && !OFF.load(Ordering::Acquire) && (fsr || bridge.is_some());
-    if !makes && !picture_runs_on(gpu) {
+    if !makes && !picture_runs_on(gpu) && !headset::runs_on(gpu) {
         return;
     }
     let maker = makes.then_some(bridge);
@@ -1238,6 +1341,34 @@ pub(crate) fn before_present(
         disable(&reason);
     }
 }
+
+/// Show the picture on the headset's screen, with its scene's depth.
+fn show_in_headset(gpu: &'static Gpu, source: &GpuImage, scene: Option<&Scene>) {
+    // FIXME (ACCURACY): a scene whose depth grows with distance is flat.
+    let nearer_is_more =
+        |scene: &&Scene| camera::view(&scene.view_projection).is_some_and(|view| view.inverted);
+    let scene = scene.filter(nearer_is_more);
+    let layers = scene.map(|scene| headset::Layers {
+        plain: match &scene.plain {
+            Plain::Kept(plain) => Some(&plain.image),
+            _ => None,
+        },
+        depth: &scene.depth.shown.image,
+    });
+    let (kind, looks) = match &layers {
+        None => (1, "flat: no depth or camera to go by"),
+        Some(headset::Layers { plain: None, .. }) => (2, "with depth, its interface too"),
+        Some(_) => (4, "with depth, and its interface flat"),
+    };
+    // Each once: a report has to say what the person saw.
+    if SHOWN_AS.fetch_or(kind, Ordering::Relaxed) & kind == 0 {
+        eprintln!("rosemary: Metal: VR screen: a picture is shown {looks}");
+    }
+    headset::show(gpu, source, layers);
+}
+
+/// The ways pictures were shown in the headset, as bits.
+static SHOWN_AS: AtomicU8 = AtomicU8::new(0);
 
 /// `maker` is nothing when no frames are made, and holds no bridge when FSR
 /// makes them.
@@ -1249,7 +1380,7 @@ fn before_present_inner(
     source: &GpuImage,
     show: impl FnMut(Arc<BackingImageLease>) -> bool,
 ) -> Result<(), String> {
-    prepare_target(gpu, source.width, source.height)?;
+    prepare_target(gpu, source)?;
     let scene = take_scene(drawable);
     let mut status = STATUS.lock().unwrap_or_else(|error| error.into_inner());
     let status = status.get_or_insert_with(|| Status {
@@ -1262,6 +1393,9 @@ fn before_present_inner(
         return Ok(());
     }
     status.real += 1;
+    if headset::runs_on(gpu) {
+        show_in_headset(gpu, source, scene.as_ref());
+    }
     let Some(bridge) = maker else {
         status.report(config.status.as_ref(), 1);
         return Ok(());
@@ -1300,6 +1434,17 @@ mod tests {
         let mut other = scene;
         other[0][3] = 0.25;
         assert!(!is_camera(other));
+    }
+
+    #[test]
+    fn the_picture_is_kept_once_between_the_scene_and_the_interface() {
+        let next = |plain: &mut Plain, covers| plain.draws(covers);
+        let mut plain = Plain::Undrawn;
+        assert!(!next(&mut plain, false), "the scene is not there yet");
+        assert!(!next(&mut plain, true), "the scene is being drawn");
+        assert!(!next(&mut plain, true), "and worked on");
+        assert!(next(&mut plain, false), "the interface comes next");
+        assert!(!next(&mut plain, false), "it was asked for already");
     }
 
     #[test]

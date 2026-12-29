@@ -406,6 +406,10 @@ pub(crate) struct Encoder {
     /// The texture this pass resolves the scene into, or null.
     scene_color: Id,
     scene_bytes: Option<Vec<u8>>,
+    /// What the window will show, if this pass draws on it, or null; and
+    /// whether to keep a copy of it before the next draw.
+    shown: Id,
+    keeps_shown: bool,
     /// Whether this pass draws the scene smaller, and must be given its own
     /// copy of the constants that say so before the next draw; and what the
     /// program itself bound where each stage has that copy.
