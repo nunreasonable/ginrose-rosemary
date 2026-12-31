@@ -1376,7 +1376,7 @@ mod handoff {
     /// Whether `object` was handed off on this thread, taking it if so.
     pub(super) fn claim(object: Id) -> bool {
         if object.is_null() || PENDING.get() != object as usize {
-            return false;
+            return crate::arc::claim_unpooled(object);
         }
         PENDING.set(0);
         true
@@ -1578,6 +1578,57 @@ mod tests {
             assert_eq!(count, 1, "through_stub={through_stub}");
             crate::arc::release(object);
         }
+    }
+
+    /// The frameworks autorelease what they return without looking at their
+    /// caller, so on a thread with no pool the claim has to take that reference.
+    #[test]
+    fn a_claim_takes_what_was_autoreleased_without_a_pool() {
+        std::thread::spawn(|| unsafe {
+            let object = object();
+            crate::arc::autorelease(object);
+            assert_eq!(objc_retainAutoreleasedReturnValue(object), object);
+            assert_eq!(crate::arc::retain_count(object), 1);
+            // Taken once: the next claim is an ordinary retain.
+            objc_retainAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 2);
+
+            crate::arc::autorelease(object);
+            objc_unsafeClaimAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 1);
+            crate::arc::release(object);
+        })
+        .join()
+        .expect("the thread without a pool");
+    }
+
+    /// Only the last one can be what the caller was just returned.
+    #[test]
+    fn a_claim_leaves_an_earlier_unpooled_object_alone() {
+        std::thread::spawn(|| unsafe {
+            let (earlier, last) = (object(), object());
+            crate::arc::autorelease(earlier);
+            crate::arc::autorelease(last);
+            objc_retainAutoreleasedReturnValue(earlier);
+            assert_eq!(crate::arc::retain_count(earlier), 2);
+            objc_retainAutoreleasedReturnValue(last);
+            assert_eq!(crate::arc::retain_count(last), 1);
+        })
+        .join()
+        .expect("the thread without a pool");
+    }
+
+    /// With a pool, the pool still releases its reference when it drains.
+    #[test]
+    fn a_claim_leaves_the_pools_reference_to_the_pool() {
+        let object = object();
+        let count = after_pool(object, || unsafe {
+            crate::arc::autorelease(object);
+            objc_retainAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 2);
+        });
+        assert_eq!(count, 1);
+        crate::arc::release(object);
     }
 
     #[test]

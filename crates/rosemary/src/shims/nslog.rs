@@ -170,8 +170,20 @@ pub fn cfstring_create_with_format(
     Ok(())
 }
 
-/// `bytes` as an autoreleased `NSString`, with every `%` doubled.
+/// [`owned_escaped_string`], autoreleased.
 pub fn escaped_string(bytes: &[u8]) -> Option<u64> {
+    let autorelease = dlsym("CFAutorelease")?;
+    let string = owned_escaped_string(bytes)?;
+    // SAFETY: CoreFoundation's own, called with its declared signature on a
+    // string this owns.
+    unsafe {
+        let f: unsafe extern "C" fn(u64) -> u64 = core::mem::transmute(autorelease);
+        Some(f(string))
+    }
+}
+
+/// `bytes` as an `NSString` the caller releases, with every `%` doubled.
+fn owned_escaped_string(bytes: &[u8]) -> Option<u64> {
     let mut escaped = Vec::with_capacity(bytes.len());
     for b in bytes {
         escaped.push(*b);
@@ -180,10 +192,9 @@ pub fn escaped_string(bytes: &[u8]) -> Option<u64> {
         }
     }
     let create = dlsym("CFStringCreateWithBytes")?;
-    let autorelease = dlsym("CFAutorelease")?;
-    // SAFETY: both are CoreFoundation's own, called with their declared
-    // signatures. A null allocator means the default one; the byte slice
-    // outlives the call, and `CFStringCreateWithBytes` copies it.
+    // SAFETY: CoreFoundation's own, called with its declared signature. A null
+    // allocator means the default one; the byte slice outlives the call, and
+    // `CFStringCreateWithBytes` copies it.
     unsafe {
         let f: unsafe extern "C" fn(*const c_void, *const u8, isize, u32, u8) -> *const c_void =
             core::mem::transmute(create);
@@ -194,12 +205,7 @@ pub fn escaped_string(bytes: &[u8]) -> Option<u64> {
             UTF8,
             0,
         );
-        if s.is_null() {
-            return None;
-        }
-        let auto: unsafe extern "C" fn(*const c_void) -> *const c_void =
-            core::mem::transmute(autorelease);
-        Some(auto(s) as usize as u64)
+        (!s.is_null()).then_some(s as usize as u64)
     }
 }
 
@@ -549,10 +555,22 @@ pub mod native {
             .collect()
     }
 
-    /// [`render_tail`] as an autoreleased `NSString` with every `%` doubled,
-    /// which is the form the frameworks' own format methods expect.
-    pub fn render_escaped(symbol: &str, format: u64, tail: u64) -> Option<u64> {
-        super::escaped_string(&render_tail(symbol, format, tail)?)
+    /// Call `with` on [`render_tail`]'s text as an `NSString` with every `%`
+    /// doubled, which is the form the frameworks' own format methods expect.
+    /// An unreadable format is passed through: it is the caller's error to have.
+    ///
+    /// The string is released rather than autoreleased, since a thread with no
+    /// pool would leak one for every format.
+    pub fn with_rendered(symbol: &str, format: u64, tail: u64, with: impl Fn(u64) -> u64) -> u64 {
+        let rendered =
+            render_tail(symbol, format, tail).and_then(|text| super::owned_escaped_string(&text));
+        let Some(rendered) = rendered else {
+            return with(format);
+        };
+        let result = with(rendered);
+        // SAFETY: the reference `owned_escaped_string` gave.
+        unsafe { corefoundation::api::CFRelease(rendered as usize as *const c_void) };
+        result
     }
 
     unsafe extern "C" fn render_native(fmt: u64, tail: u64) {
