@@ -359,7 +359,8 @@ pub fn pool_pop(token: *mut c_void) {
     }
 }
 
-/// Hand `object` to the innermost pool. Returns `object`.
+/// Hand `object` to the innermost pool, for a framework here that returns it.
+/// Returns `object`.
 ///
 /// With no pool at all the object is kept for [`claim_unpooled`], and leaked
 /// when nobody claims it before the next one: releasing it here would be a
@@ -368,24 +369,37 @@ pub fn pool_pop(token: *mut c_void) {
 /// FIXME (ACCURACY): Apple's gives the thread a pool of its own, drained when
 /// it exits.
 pub fn autorelease(object: Id) -> Id {
-    if object.is_null() {
-        return object;
-    }
-    crate::debug::validate(object, "autorelease");
-    let pushed = POOLS.try_with(|pools| match pools.borrow_mut().last_mut() {
-        Some(pool) => {
-            pool.objects.push(object);
-            true
-        }
-        None => false,
-    });
-    if pushed != Ok(true) {
-        let unclaimed = UNPOOLED.replace(object);
-        if !unclaimed.is_null() {
-            no_pool();
-        }
+    if !object.is_null() && !add_to_pool(object) && !UNPOOLED.replace(object).is_null() {
+        no_pool();
     }
     object
+}
+
+/// [`autorelease`], for a program that sends it itself.
+///
+/// With no pool the object is always leaked. The program may go on using it
+/// after another call returns it again, and a claim of that one would take the
+/// reference the program relies on.
+pub fn autorelease_by_program(object: Id) -> Id {
+    if !object.is_null() && !add_to_pool(object) {
+        UNPOOLED.set(std::ptr::null_mut());
+        no_pool();
+    }
+    object
+}
+
+/// Whether there was a pool to add `object` to.
+fn add_to_pool(object: Id) -> bool {
+    crate::debug::validate(object, "autorelease");
+    POOLS
+        .try_with(|pools| match pools.borrow_mut().last_mut() {
+            Some(pool) => {
+                pool.objects.push(object);
+                true
+            }
+            None => false,
+        })
+        .unwrap_or(false)
 }
 
 /// Take over the reference `object` was autoreleased with, if it was the last

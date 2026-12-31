@@ -500,7 +500,7 @@ unsafe extern "C" fn block_release_message(receiver: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn block_autorelease(receiver: Id, _sel: Sel) -> Id {
-    crate::arc::autorelease(receiver)
+    crate::arc::autorelease_by_program(receiver)
 }
 
 /// Install `NSBlock` and the three concrete classes. Called from

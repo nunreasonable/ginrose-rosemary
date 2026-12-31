@@ -329,7 +329,7 @@ unsafe extern "C" fn release(receiver: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn autorelease(receiver: Id, _sel: Sel) -> Id {
-    crate::arc::autorelease(receiver)
+    crate::arc::autorelease_by_program(receiver)
 }
 
 unsafe extern "C" fn retain_count(receiver: Id, _sel: Sel) -> usize {
