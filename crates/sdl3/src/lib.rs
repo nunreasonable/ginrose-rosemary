@@ -405,6 +405,7 @@ struct Api {
     SDL_ClearAudioStream: Option<unsafe extern "C" fn(AudioStream) -> bool>,
     SDL_ResumeAudioStreamDevice: Option<unsafe extern "C" fn(AudioStream) -> bool>,
     SDL_PauseAudioStreamDevice: Option<unsafe extern "C" fn(AudioStream) -> bool>,
+    SDL_GetCurrentAudioDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetAudioDeviceFormat: Option<unsafe extern "C" fn(u32, *mut AudioSpec, *mut c_int) -> bool>,
     SDL_GetAudioDeviceName: Option<unsafe extern "C" fn(u32) -> *const c_char>,
     SDL_GetAudioRecordingDevices: Option<unsafe extern "C" fn(*mut c_int) -> *mut u32>,
@@ -646,6 +647,7 @@ fn api() -> Option<&'static Api> {
             SDL_ClearAudioStream,
             SDL_ResumeAudioStreamDevice,
             SDL_PauseAudioStreamDevice,
+            SDL_GetCurrentAudioDriver,
             SDL_GetAudioDeviceFormat,
             SDL_GetAudioDeviceName,
             SDL_GetAudioRecordingDevices,
@@ -6415,6 +6417,8 @@ pub mod video {
 /// bytes when the device is short of them, which is what an `AURenderCallback`
 /// is called for as well. So there is no buffering here beyond SDL's own.
 pub mod audio {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     /// `SDL_AudioFormat`.
@@ -6435,6 +6439,8 @@ pub mod audio {
         pub const F32: u32 = 0x8120;
         /// `SDL_AUDIO_F32BE`.
         pub const F32BE: u32 = 0x9120;
+        /// `SDL_AUDIO_MASK_BITSIZE`.
+        pub(super) const BITS_MASK: u32 = 0xFF;
     }
 
     /// `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK`.
@@ -6472,9 +6478,8 @@ pub mod audio {
     /// `SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES`.
     const HINT_SAMPLE_FRAMES: &std::ffi::CStr = c"SDL_AUDIO_DEVICE_SAMPLE_FRAMES";
 
-    /// As [`open_recording`], with the device running `frames` at a time. The
-    /// hint is global, so it is reset after the open; an environment variable
-    /// still overrides it.
+    /// As [`open_recording`], with the device running `frames` at a time, or
+    /// more if the host records in larger blocks.
     ///
     /// # Safety
     ///
@@ -6488,6 +6493,84 @@ pub mod audio {
         if !init_audio() {
             return None;
         }
+        // SAFETY: the caller's obligation.
+        unsafe { open_recording_at(spec, whole_block_frames(spec, frames), callback, userdata) }
+    }
+
+    /// How long recorded sound is counted to learn the host's block size.
+    const PROBE_TIME: Duration = Duration::from_millis(200);
+    /// How long a device has to deliver its first sound.
+    const PROBE_START_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// `frames`, or enough more to record without loss. Each time PipeWire hands
+    /// over a block, SDL copies at most `frames` of it and drops the rest. SDL
+    /// does not report the block's size, so it is measured from how much sound
+    /// goes missing, once.
+    fn whole_block_frames(spec: AudioSpec, frames: u32) -> u32 {
+        static MEASURED: OnceLock<u32> = OnceLock::new();
+        if !driver_is_pipewire() {
+            return frames;
+        }
+        let block = MEASURED.get().copied().or_else(|| {
+            let block = probe_block(spec, frames)?;
+            Some(*MEASURED.get_or_init(|| block))
+        });
+        block.unwrap_or(frames).max(frames)
+    }
+
+    fn driver_is_pipewire() -> bool {
+        let Some(f) = api().and_then(|a| a.SDL_GetCurrentAudioDriver) else {
+            return false;
+        };
+        // SAFETY: no arguments; null, or a NUL-terminated static string.
+        let name = unsafe { f() };
+        !name.is_null() && unsafe { CStr::from_ptr(name) } == c"pipewire"
+    }
+
+    /// Record briefly at `frames`. `None` if the device delivers nothing.
+    fn probe_block(spec: AudioSpec, frames: u32) -> Option<u32> {
+        // SAFETY: no callback, and the stream is destroyed below.
+        let stream = unsafe { open_recording_at(spec, frames, None, std::ptr::null_mut()) }?;
+        // SAFETY: the stream opened above, here and below.
+        let recorded = || unsafe { available(stream) };
+        unsafe { resume(stream) };
+        let opened = Instant::now();
+        while recorded() == 0 && opened.elapsed() < PROBE_START_TIMEOUT {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (start, before) = (Instant::now(), recorded());
+        std::thread::sleep(PROBE_TIME);
+        let bytes = recorded() - before;
+        let expected = start.elapsed().as_secs_f64() * f64::from(spec.freq);
+        unsafe { destroy(stream) };
+        let frame_bytes = (spec.format & format::BITS_MASK) as usize / 8 * spec.channels as usize;
+        block_for_share(frames, expected, bytes / frame_bytes)
+    }
+
+    /// The block that holds everything, if `arrived` of the `expected` frames
+    /// came through in pieces of `frames`.
+    fn block_for_share(frames: u32, expected: f64, arrived: usize) -> Option<u32> {
+        /// The count is off by up to a block at either end of the probe.
+        const TOLERANCE: f64 = 0.15;
+        if arrived == 0 {
+            return None;
+        }
+        let times = (expected / arrived as f64 - TOLERANCE).ceil().max(1.0);
+        Some(frames * times as u32)
+    }
+
+    /// The hint is global, so it is reset after the open; an environment
+    /// variable still overrides it.
+    ///
+    /// # Safety
+    ///
+    /// As [`open_playback`].
+    unsafe fn open_recording_at(
+        spec: AudioSpec,
+        frames: u32,
+        callback: AudioStreamCallback,
+        userdata: *mut c_void,
+    ) -> Option<AudioStream> {
         let value = std::ffi::CString::new(frames.to_string()).ok()?;
         super::video::set_hint(HINT_SAMPLE_FRAMES, &value);
         // SAFETY: the caller's obligation.
@@ -6818,6 +6901,49 @@ pub mod audio {
             assert_eq!(pick("ÁUDIO INTERNO", &devices), Some(30));
             assert_eq!(pick(" usb ", &devices), Some(22));
             assert_eq!(pick("HyperX", &devices), None);
+        }
+
+        #[test]
+        fn a_recording_block_grows_until_nothing_is_dropped() {
+            // 200 ms at 48 kHz, in pieces of 256 frames.
+            let block = |pieces: usize| block_for_share(256, 9600.0, pieces * 256);
+            assert_eq!(block(37), Some(256));
+            assert_eq!(block(38), Some(256));
+            assert_eq!(block(19), Some(512));
+            // A 1024-frame graph delivers 9 or 10 pieces.
+            assert_eq!(block(10), Some(1024));
+            assert!(block(9).unwrap() >= 1024);
+            assert_eq!(block(0), None);
+        }
+
+        #[test]
+        fn a_device_asked_for_small_blocks_records_all_of_the_sound() {
+            let spec = AudioSpec {
+                format: format::F32,
+                channels: 1,
+                freq: 48_000,
+            };
+            // Smaller than many PipeWire graphs run.
+            const FRAMES: u32 = 64;
+            // SAFETY: no callback, and the stream is destroyed below.
+            let Some(stream) =
+                (unsafe { open_recording_sized(spec, FRAMES, None, std::ptr::null_mut()) })
+            else {
+                return;
+            };
+            // SAFETY: the stream opened above, here and below.
+            let recorded = || unsafe { available(stream) } / size_of::<f32>();
+            unsafe { resume(stream) };
+            std::thread::sleep(PROBE_START_TIMEOUT);
+            let (start, before) = (Instant::now(), recorded());
+            std::thread::sleep(Duration::from_secs(1));
+            let share = (recorded() - before) as f64
+                / (start.elapsed().as_secs_f64() * f64::from(spec.freq));
+            unsafe { destroy(stream) };
+            assert!(
+                before == 0 || share > 0.9,
+                "recorded {share:.2} of the sound"
+            );
         }
     }
 }
