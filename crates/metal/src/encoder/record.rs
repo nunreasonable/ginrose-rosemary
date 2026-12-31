@@ -419,9 +419,13 @@ by_value!(
 
 /// What the guest's thread keeps of `encoder`.
 fn guest<'a>(encoder: Id) -> &'a GuestState {
-    // SAFETY: an encoder of this crate's, whose guest half only the thread
-    // encoding with it touches.
-    &unsafe { object::body_ref::<EncoderObject>(encoder) }.guest
+    // SAFETY: an encoder of this crate's.
+    let object = unsafe { object::body_ref::<EncoderObject>(encoder) };
+    if object.guest.get().is_null() {
+        object.guest.set(Box::into_raw(Box::new(GuestState::new())));
+    }
+    // SAFETY: only the thread encoding touches it, `-endEncoding` included.
+    unsafe { &*object.guest.get() }
 }
 
 /// A call that only sets again what the guest set last is not queued: the
@@ -583,7 +587,7 @@ fn note_source(encoder: Id, source: Id) {
         return;
     }
     // SAFETY: an encoder of this crate's, and the command buffer it holds.
-    let command_buffer = unsafe { object::body_ref::<Encoder>(encoder) }.command_buffer;
+    let command_buffer = unsafe { object::body_ref::<EncoderObject>(encoder) }.command_buffer;
     unsafe { object::body_ref::<CommandBuffer>(command_buffer) }
         .host_page_copies
         .store(true, Ordering::Release);
@@ -699,7 +703,11 @@ unsafe extern "C" fn new_compute_encoder_with_dispatch_type_q(
 /// `-endEncoding`: the encoder's calls go to the worker together, so another
 /// thread that uses the command buffer next finds them ahead of its own.
 unsafe extern "C" fn end_encoding_q(receiver: Id, sel: Sel) {
-    unsafe { end_encoding_queued(receiver, sel) };
+    // SAFETY: the guest's encoder, on the thread encoding with it.
+    unsafe {
+        object::body_ref::<EncoderObject>(receiver).end_guest();
+        end_encoding_queued(receiver, sel);
+    }
     send();
 }
 

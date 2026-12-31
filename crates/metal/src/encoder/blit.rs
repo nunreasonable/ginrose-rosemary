@@ -72,7 +72,7 @@ pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, re
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     // SAFETY: a buffer of this crate's, checked above.
     let buffer = unsafe { object::body::<Buffer>(resource) };
@@ -111,7 +111,7 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     // SAFETY: only buffers of this crate's reach a blit encoder.
     let (from, to) = unsafe {
@@ -218,7 +218,7 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
@@ -351,7 +351,7 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
@@ -451,7 +451,7 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     // SAFETY: only textures of this crate's reach a blit encoder.
     let (from, to) = unsafe {
@@ -556,7 +556,7 @@ pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, textur
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     // SAFETY: only a texture of this crate's reaches a blit encoder.
     let image = unsafe { object::body_ref::<Texture>(texture) };

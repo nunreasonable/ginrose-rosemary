@@ -1215,7 +1215,7 @@ pub(crate) fn begin_render_pass(
     secondary: bool,
 ) {
     // SAFETY: an encoder this crate just made.
-    let encoder = unsafe { object::body::<Encoder>(encoder_object) };
+    let encoder = unsafe { recording(encoder_object) };
     let command = encoder.command();
     let gpu = command.gpu;
 
@@ -1837,7 +1837,7 @@ pub(super) fn compute_encoder(command_buffer: Id, concurrent: bool) -> Id {
     let encoder = new_encoder(command_buffer, Kind::Compute);
     if !encoder.is_null() {
         // SAFETY: the encoder just made.
-        unsafe { object::body::<Encoder>(encoder) }.concurrent = concurrent;
+        unsafe { recording(encoder) }.concurrent = concurrent;
     }
     encoder
 }

@@ -324,19 +324,78 @@ pub(crate) struct CommandBuffer {
     hazards: Hazards,
 }
 
-/// An encoder object's body: the recording, which the worker makes once the
-/// record thread is on, then what the guest's thread keeps of it. The
-/// recording comes first, so the body read as an [`Encoder`] is the recording.
-#[repr(C)]
+/// An encoder object's body: what outlives `-endEncoding`, and pointers to what
+/// does not.
+///
+/// A guest encoding on a thread with no autorelease pool never lets go of an
+/// encoder. The recording is kilobytes, and Metal lets nothing be encoded once
+/// it has ended, so it goes then rather than with the object.
 pub(crate) struct EncoderObject {
-    pub worker: Encoder,
-    pub guest: guest_state::GuestState,
+    /// Retained until the object goes.
+    command_buffer: Id,
+    kind: Kind,
+    /// Whether the recording was a parallel render sub-encoder's.
+    sub_encoder: std::cell::Cell<bool>,
+    /// The recording, which the worker makes once the record thread is on.
+    recording: std::cell::Cell<*mut Encoder>,
+    /// What the guest's thread keeps of it, once that thread asks.
+    guest: std::cell::Cell<*mut guest_state::GuestState>,
 }
 
-const _: () = assert!(
-    std::mem::offset_of!(EncoderObject, worker) == 0
-        && align_of::<EncoderObject>() == align_of::<Encoder>()
-);
+impl EncoderObject {
+    /// Free the recording, if there is one, handing its buffers to the next
+    /// encoder.
+    fn end_recording(&self) {
+        let recording = self.recording.replace(std::ptr::null_mut());
+        if recording.is_null() {
+            return;
+        }
+        // SAFETY: made by `Box::into_raw`, and taken out of the object above.
+        let mut recording = unsafe { Box::from_raw(recording) };
+        self.sub_encoder.set(recording.sub_encoder);
+        recording.give_back_scratch();
+    }
+
+    /// Free the guest's half, on the thread that encodes.
+    fn end_guest(&self) {
+        let guest = self.guest.replace(std::ptr::null_mut());
+        if !guest.is_null() {
+            // SAFETY: as in `end_recording`.
+            drop(unsafe { Box::from_raw(guest) });
+        }
+    }
+}
+
+/// The recording of `receiver`. An encoder used after `-endEncoding`, which
+/// Metal calls an error, gets an empty one.
+///
+/// # Safety
+///
+/// `receiver` is an encoder of this crate's, used by one thread at a time.
+unsafe fn recording<'a>(receiver: Id) -> &'a mut Encoder {
+    // SAFETY: the caller's promise.
+    let object = unsafe { object::body_ref::<EncoderObject>(receiver) };
+    if object.recording.get().is_null() {
+        let encoder = new_recording(object.command_buffer, object.kind);
+        // SAFETY: just made.
+        unsafe { (*encoder).sub_encoder = object.sub_encoder.get() };
+        object.recording.set(encoder);
+    }
+    // SAFETY: live until `end_recording`, which the caller's thread makes too.
+    unsafe { &mut *object.recording.get() }
+}
+
+/// Whether `encoder` still holds a recording.
+///
+/// # Safety
+///
+/// As [`recording`].
+#[cfg(test)]
+pub(crate) unsafe fn has_recording(encoder: Id) -> bool {
+    // SAFETY: the caller's promise.
+    let object = unsafe { object::body_ref::<EncoderObject>(encoder) };
+    !object.recording.get().is_null()
+}
 
 pub(crate) struct Encoder {
     pub command_buffer: Id,

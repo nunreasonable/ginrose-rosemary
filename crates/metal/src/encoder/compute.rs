@@ -7,7 +7,7 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups(
     per_group: MtlSize,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if encoder.kind != Kind::Compute || encoder.compute_pipeline.is_null() {
         return;
     }
@@ -91,7 +91,7 @@ pub(super) unsafe extern "C" fn dispatch_threadgroups(
 /// inside a Vulkan render pass, where this runtime records none.
 pub(super) unsafe extern "C" fn memory_barrier(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if encoder.kind == Kind::Compute && encoder.ordered.get() == Ordered::Not {
         encoder.ordered.set(Ordered::DispatchesOwed);
     }

@@ -2,13 +2,13 @@ use super::*;
 
 pub(super) unsafe extern "C" fn set_compute_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     encoder.command().retain(pipeline);
     encoder.compute_pipeline = pipeline;
 }
 
 pub(super) unsafe extern "C" fn set_render_pipeline(receiver: Id, _sel: Sel, pipeline: Id) {
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     // Retained when it was set before.
     if encoder.render_pipeline == pipeline {
         return;
@@ -19,7 +19,7 @@ pub(super) unsafe extern "C" fn set_render_pipeline(receiver: Id, _sel: Sel, pip
 }
 
 pub(super) unsafe extern "C" fn set_depth_stencil_state(receiver: Id, _sel: Sel, state: Id) {
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     // Retained when it was set before.
     if encoder.depth_state == state {
         return;
@@ -43,7 +43,7 @@ pub(super) unsafe extern "C" fn set_buffer<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if encoder.viewports.aside.smaller() {
         super::framegen::rebinding(encoder, STAGE, index);
     }
@@ -101,7 +101,7 @@ pub(super) unsafe extern "C" fn set_bytes<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if encoder.viewports.aside.smaller() {
         super::framegen::rebinding(encoder, STAGE, index);
     }
@@ -142,7 +142,7 @@ pub(super) unsafe extern "C" fn set_buffer_offset<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if encoder.viewports.aside.smaller() {
         super::framegen::rebinding(encoder, STAGE, index);
     }
@@ -163,7 +163,7 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if let Some(slot) = encoder.textures[STAGE].get_mut(index as usize) {
         // Retained when it was bound here before.
         if *slot == texture {
@@ -182,7 +182,7 @@ pub(super) unsafe extern "C" fn set_texture<const STAGE: usize>(
 /// already does.
 pub(super) unsafe extern "C" fn order_after_earlier_passes(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     match encoder.kind {
         // A blit's copies wait as they are recorded, so this one waits now.
         Kind::Blit => {
@@ -201,7 +201,7 @@ pub(super) unsafe extern "C" fn set_sampler<const STAGE: usize>(
     index: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     if let Some(slot) = encoder.samplers[STAGE].get_mut(index as usize) {
         // Retained when it was bound here before.
         if *slot == sampler {
@@ -215,7 +215,7 @@ pub(super) unsafe extern "C" fn set_sampler<const STAGE: usize>(
 
 pub(super) unsafe extern "C" fn set_stencil_reference(receiver: Id, _sel: Sel, value: u32) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     encoder.stencil_reference = value;
     let command = encoder.command();
     // SAFETY: recording into this command buffer.
@@ -235,7 +235,7 @@ macro_rules! raster_setter {
     ($name:ident, $field:ident) => {
         pub(super) unsafe extern "C" fn $name(receiver: Id, _sel: Sel, value: u64) {
             // SAFETY: an encoder of this crate's.
-            let encoder = unsafe { object::body::<Encoder>(receiver) };
+            let encoder = unsafe { recording(receiver) };
             if encoder.$field != value {
                 encoder.$field = value;
                 encoder.variant_stale = true;
@@ -257,7 +257,7 @@ pub(super) unsafe extern "C" fn set_depth_bias(
     clamp: f32,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let command = encoder.command();
     encoder.depth_bias.record(
         &command.gpu.device,
@@ -279,7 +279,7 @@ pub(super) unsafe extern "C" fn set_blend_color(
     alpha: f32,
 ) {
     // SAFETY: an encoder of this crate's.
-    let command = unsafe { object::body::<Encoder>(receiver) }.command();
+    let command = unsafe { recording(receiver) }.command();
     // SAFETY: recording into this command buffer.
     unsafe {
         command
@@ -350,7 +350,7 @@ pub(super) unsafe extern "C" fn set_stencil_references(
     back: u32,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     encoder.stencil_reference = front;
     let command = encoder.command();
     // SAFETY: recording into this command buffer.

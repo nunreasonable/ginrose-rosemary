@@ -203,7 +203,7 @@ pub(super) unsafe extern "C" fn set_viewports(
     count: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     check_count(count, encoder.command().gpu.max_viewports);
     if viewports.is_null() {
         objc::fail!("Metal: setViewports:count: received a null array");
@@ -252,7 +252,7 @@ fn scissor(rect: ScissorRect) -> vk::Rect2D {
 
 pub(super) unsafe extern "C" fn set_scissor(receiver: Id, _sel: Sel, rect: ScissorRect) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     encoder.viewports.scissors = Scissors::Broadcast(scissor(rect));
     encoder.viewports.dirty = true;
 }
@@ -264,7 +264,7 @@ pub(super) unsafe extern "C" fn set_scissors(
     count: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     check_count(count, encoder.command().gpu.max_viewports);
     if rectangles.is_null() {
         objc::fail!("Metal: setScissorRects:count: received a null array");

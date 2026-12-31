@@ -45,7 +45,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a parallel encoder of this crate's.
     let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
     // SAFETY: the inner encoder is a render encoder of this crate's.
-    let inner = unsafe { object::body::<Encoder>(parallel.inner) };
+    let inner = unsafe { recording(parallel.inner) };
     let Some((inheritance, area)) = &inner.inheritance else {
         // The pass never began: every sub-encoder records nothing.
         return std::ptr::null_mut();
@@ -106,7 +106,7 @@ pub(super) unsafe extern "C" fn new_sub_encoder(receiver: Id, _sel: Sel) -> Id {
     );
     let encoder = new_encoder(child, Kind::Render);
     // SAFETY: the encoder just made.
-    let sub = unsafe { object::body::<Encoder>(encoder) };
+    let sub = unsafe { recording(encoder) };
     sub.sub_encoder = true;
     sub.in_render_pass = true;
     sub.resolve_mask = inner.resolve_mask;
@@ -150,7 +150,7 @@ pub(super) unsafe extern "C" fn end_parallel_encoding(receiver: Id, sel: Sel) {
     // SAFETY: a parallel encoder of this crate's.
     let parallel = unsafe { object::body::<ParallelEncoder>(receiver) };
     // SAFETY: the inner encoder is a render encoder of this crate's.
-    let inner = unsafe { object::body::<Encoder>(parallel.inner) };
+    let inner = unsafe { recording(parallel.inner) };
     let parent = inner.command();
     if !parent.recording {
         // Committed with this encoder still open, which Metal calls an error.

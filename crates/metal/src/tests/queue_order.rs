@@ -130,3 +130,45 @@ fn implicit_enqueue_reserves_at_commit_instead_of_creation() {
         }
     }
 }
+
+/// A guest with no autorelease pool never lets go of its encoders, so an ended
+/// one must not keep its recording.
+#[test]
+fn an_ended_encoder_keeps_no_recording() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: test-owned objects, through their registered methods.
+    unsafe {
+        let queue = new_command_queue(device, std::ptr::null());
+        let source = new_buffer(device, std::ptr::null(), 4, 0);
+        let target = new_buffer(device, std::ptr::null(), 4, 0);
+        object::body::<resource::Buffer>(source)
+            .inner
+            .contents
+            .cast::<u32>()
+            .write(7);
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        assert!(crate::encoder::has_recording(blit));
+        copy_buffer(blit, source, target, 4);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        assert!(!crate::encoder::has_recording(blit));
+        // An error in Metal, and harmless here.
+        send_void(blit, "endEncoding");
+        assert_eq!(
+            object::body::<resource::Buffer>(target)
+                .inner
+                .contents
+                .cast::<u32>()
+                .read(),
+            7
+        );
+        for object in [source, target, queue, device] {
+            objc::arc::release(object);
+        }
+    }
+}

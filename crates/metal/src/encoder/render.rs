@@ -9,7 +9,7 @@ pub(super) unsafe extern "C" fn draw_primitives(
     instance_count: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
         return;
     };
@@ -35,7 +35,7 @@ pub(super) unsafe extern "C" fn draw_primitives_base(
     base_instance: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     let Some((device, command)) = encoder.prepare_draw(primitive, base_instance) else {
         return;
     };
@@ -63,7 +63,7 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives(
     instance_count: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     unsafe {
         draw_indexed(
             encoder,
@@ -93,7 +93,7 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_base(
     base_instance: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     unsafe {
         draw_indexed(
             encoder,
@@ -204,7 +204,7 @@ pub(super) unsafe extern "C" fn draw_primitives_indirect(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     // FIXME (ACCURACY): the base instance is in device memory, so the check a
     // stepped vertex layout needs on it is made against zero.
     let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
@@ -236,7 +236,7 @@ pub(super) unsafe extern "C" fn draw_indexed_primitives_indirect(
         return;
     }
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let encoder = unsafe { recording(receiver) };
     // FIXME (ACCURACY): as for `-drawPrimitives:indirectBuffer:`.
     let Some((device, command)) = encoder.prepare_draw(primitive, 0) else {
         return;

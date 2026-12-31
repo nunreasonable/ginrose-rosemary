@@ -484,6 +484,7 @@ unsafe fn commit_with(receiver: Id, _sel: Sel, copied: Option<Vec<CopiedRange>>)
     // everything it wrote.
     command.flush_hazards();
     command.make_writes_host_visible();
+    command.hazards = Hazards::default();
     if command.timestamps != vk::QueryPool::null() {
         // SAFETY: recording into this command buffer, which has not ended.
         unsafe {
@@ -521,11 +522,12 @@ unsafe fn commit_with(receiver: Id, _sel: Sel, copied: Option<Vec<CopiedRange>>)
             .collect(),
         fence: command.fence,
         descriptor_pools: {
-            command.written_sets.clear();
+            command.written_sets = WrittenSets::default();
             std::mem::take(&mut command.descriptor_pools)
         },
         retained: {
-            command.retained_set.clear();
+            // Freed, not emptied: a guest may never let go of the command buffer.
+            command.retained_set = AddressSet::default();
             RETAINED_LAST.store(command.retained.len(), std::sync::atomic::Ordering::Relaxed);
             std::mem::take(&mut command.retained)
         },

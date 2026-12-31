@@ -1,78 +1,91 @@
 use super::*;
 
-pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
-    stats::count(Counter::Encoders);
+/// An empty recording into `command_buffer`, which the encoder object keeps
+/// alive for it.
+pub(super) fn new_recording(command_buffer: Id, kind: Kind) -> *mut Encoder {
     let (bound, set_cache, wanted, dynamic_offsets, descriptor_scratch, attachments) =
         Encoder::scratch_fields(super::EncoderScratch::take());
+    // Written straight into its memory: it is kilobytes of binding tables.
+    let mut memory = Box::<Encoder>::new_uninit();
+    memory.write(Encoder {
+        command_buffer,
+        kind,
+        concurrent: false,
+        ordered: std::cell::Cell::new(Ordered::Not),
+        compute_pipeline: std::ptr::null_mut(),
+        render_pipeline: std::ptr::null_mut(),
+        depth_state: std::ptr::null_mut(),
+        buffers: [[BufferBinding::default(); SLOTS]; STAGES],
+        textures: [[std::ptr::null_mut(); SLOTS]; STAGES],
+        samplers: [[std::ptr::null_mut(); SLOTS]; STAGES],
+        stencil_reference: 0,
+        cull_mode: 0,
+        winding: 0,
+        fill_mode: 0,
+        depth_clip: 0,
+        depth_bias: RecordedDepthBias::default(),
+        viewports: ViewportState::default(),
+        in_render_pass: false,
+        lazy: None,
+        sub_encoder: false,
+        inheritance: None,
+        resolve_mask: 0,
+        depth_resolve: None,
+        pending_copies: Vec::new(),
+        pending_depth_stencil_bridges: Vec::new(),
+        capture_targets: Vec::new(),
+        capture_pass: None,
+        watched_pass: None,
+        watched_bytes: None,
+        scene_pass: false,
+        picture_pass: false,
+        scene_depth: None,
+        after_scene: Vec::new(),
+        reads_drawn_on: false,
+        scene_color: std::ptr::null_mut(),
+        scene_bytes: None,
+        shown: std::ptr::null_mut(),
+        keeps_shown: false,
+        fraction_stale: false,
+        fraction_of: [None; 3],
+        visibility: None,
+        render_variant: None,
+        variant_stale: true,
+        render_dynamic: None,
+        compute_variant: None,
+        attachments,
+        copies: Hazards::default(),
+        copy_accesses: CopyAccesses::default(),
+        writes_elsewhere: false,
+        bound,
+        set_cache,
+        wanted,
+        resolved: std::ptr::null(),
+        dirty: SlotSet::default(),
+        dynamic_offsets,
+        vertex_buffers: [(vk::Buffer::null(), 0); SLOTS],
+        index_buffer: (vk::Buffer::null(), 0, vk::IndexType::UINT16),
+        descriptor_scratch,
+    });
+    // SAFETY: written whole above.
+    Box::into_raw(unsafe { memory.assume_init() })
+}
+
+pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
+    stats::count(Counter::Encoders);
     // An encoder is vended autoreleased, as Metal vends one, and reads its
     // command buffer for as long as it lives - so it holds a reference to it
     // rather than trusting the guest to outlive the encoder it made.
-    objc::arc::autorelease(object::make_with(c"RosemaryMTLCommandEncoder", move || {
-        let worker = Encoder {
+    objc::arc::autorelease(object::make(
+        c"RosemaryMTLCommandEncoder",
+        EncoderObject {
             command_buffer: objc::arc::retain(command_buffer),
             kind,
-            concurrent: false,
-            ordered: std::cell::Cell::new(Ordered::Not),
-            compute_pipeline: std::ptr::null_mut(),
-            render_pipeline: std::ptr::null_mut(),
-            depth_state: std::ptr::null_mut(),
-            buffers: [[BufferBinding::default(); SLOTS]; STAGES],
-            textures: [[std::ptr::null_mut(); SLOTS]; STAGES],
-            samplers: [[std::ptr::null_mut(); SLOTS]; STAGES],
-            stencil_reference: 0,
-            cull_mode: 0,
-            winding: 0,
-            fill_mode: 0,
-            depth_clip: 0,
-            depth_bias: RecordedDepthBias::default(),
-            viewports: ViewportState::default(),
-            in_render_pass: false,
-            lazy: None,
-            sub_encoder: false,
-            inheritance: None,
-            resolve_mask: 0,
-            depth_resolve: None,
-            pending_copies: Vec::new(),
-            pending_depth_stencil_bridges: Vec::new(),
-            capture_targets: Vec::new(),
-            capture_pass: None,
-            watched_pass: None,
-            watched_bytes: None,
-            scene_pass: false,
-            picture_pass: false,
-            scene_depth: None,
-            after_scene: Vec::new(),
-            reads_drawn_on: false,
-            scene_color: std::ptr::null_mut(),
-            scene_bytes: None,
-            shown: std::ptr::null_mut(),
-            keeps_shown: false,
-            fraction_stale: false,
-            fraction_of: [None; 3],
-            visibility: None,
-            render_variant: None,
-            variant_stale: true,
-            render_dynamic: None,
-            compute_variant: None,
-            attachments,
-            copies: Hazards::default(),
-            copy_accesses: CopyAccesses::default(),
-            writes_elsewhere: false,
-            bound,
-            set_cache,
-            wanted,
-            resolved: std::ptr::null(),
-            dirty: SlotSet::default(),
-            dynamic_offsets,
-            vertex_buffers: [(vk::Buffer::null(), 0); SLOTS],
-            index_buffer: (vk::Buffer::null(), 0, vk::IndexType::UINT16),
-            descriptor_scratch,
-        };
-        EncoderObject {
-            worker,
-            guest: super::guest_state::GuestState::new(),
-        }
-    }))
+            sub_encoder: std::cell::Cell::new(false),
+            recording: std::cell::Cell::new(new_recording(command_buffer, kind)),
+            guest: std::cell::Cell::new(std::ptr::null_mut()),
+        },
+    ))
 }
 
 /// `-[MTLCommandEncoder dealloc]`.
@@ -82,16 +95,10 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
 /// refers to them. What is left is the reference to that command buffer.
 pub(super) unsafe extern "C" fn encoder_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    objc::arc::release(std::mem::replace(
-        &mut encoder.command_buffer,
-        std::ptr::null_mut(),
-    ));
-    encoder.give_back_scratch();
-    // SAFETY: the body was established by `object::make` and is not read again.
-    unsafe {
-        std::ptr::drop_in_place(object::body::<EncoderObject>(receiver) as *mut EncoderObject)
-    };
+    let object = unsafe { object::body_ref::<EncoderObject>(receiver) };
+    object.end_recording();
+    object.end_guest();
+    objc::arc::release(object.command_buffer);
     objc::arc::finalize(receiver);
 }
 
@@ -101,7 +108,16 @@ pub(super) fn bind_point_slot(bind_point: vk::PipelineBindPoint) -> usize {
 
 pub(super) unsafe extern "C" fn end_encoding(receiver: Id, _sel: Sel) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    let object = unsafe { object::body_ref::<EncoderObject>(receiver) };
+    if object.recording.get().is_null() {
+        return;
+    }
+    // SAFETY: as above.
+    finish_recording(unsafe { recording(receiver) });
+    object.end_recording();
+}
+
+fn finish_recording(encoder: &mut Encoder) {
     if encoder.sub_encoder {
         // The pass belongs to the parallel encoder, which ends it; this
         // encoder's recording is a secondary command buffer, closed here so

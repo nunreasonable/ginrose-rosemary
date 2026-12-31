@@ -16,20 +16,12 @@ pub(crate) fn register<T>(name: &CStr) -> &'static Class {
     corefoundation::base::register_counted_inline(name, None, size_of::<Object<T>>(), false)
 }
 
-/// Allocate one instance of a declared class and install its body. Never
-/// null: see [`make_with`].
-pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
-    make_with(name, move || body)
-}
-
-/// [`make`] with a body built only once its memory exists, so that a large one,
-/// such as an encoder's kilobytes of binding tables, is written straight into the
-/// instance rather than built elsewhere and copied in.
+/// Allocate one instance of a declared class and install its body. Never null.
 ///
 /// A failed allocation aborts, as Apple's `+alloc` does through its bad-alloc
 /// handler: a body often holds Vulkan objects and references only its class's
 /// `-dealloc` knows how to give back, so it cannot simply be dropped.
-pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
+pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
     let class = objc::class::lookup(name).expect("Metal is bootstrapped");
     assert!(
         class.instance_size() >= size_of::<Object<T>>(),
@@ -46,7 +38,7 @@ pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
     }
     // SAFETY: a fresh instance of the layout `register::<T>` declared, whose
     // body is uninitialized memory this call establishes without dropping.
-    unsafe { std::ptr::addr_of_mut!((*object).body).write(body()) };
+    unsafe { std::ptr::addr_of_mut!((*object).body).write(body) };
     object as Id
 }
 
