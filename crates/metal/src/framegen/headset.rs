@@ -11,7 +11,7 @@ use ash::vk::Handle as _;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::stereo::{EYE, Screen, Stereo};
 use super::{barrier, description, xr};
@@ -29,6 +29,9 @@ const PICTURES: usize = 3;
 
 /// How often a headset that is not worn is asked whether it is again.
 const IDLE: Duration = Duration::from_millis(50);
+
+/// How often the log says how the screen does.
+const REPORTS: Duration = Duration::from_secs(60);
 
 /// The headset's picture formats, each with whether blue comes first. They
 /// hold what windows are given: color encoded as sRGB.
@@ -195,6 +198,11 @@ pub(crate) fn device_lacks(name: &CStr) {
 /// Frames the headset was handed with the screen in them.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 
+/// Pictures made from a scene and its depth, and those of them whose
+/// interface was told from the scene.
+static DEEP: AtomicU64 = AtomicU64::new(0);
+static APART: AtomicU64 = AtomicU64::new(0);
+
 /// The device made with every extension [`device_extensions`] named.
 static DEVICE: AtomicU64 = AtomicU64::new(0);
 
@@ -300,7 +308,11 @@ fn show_inner(gpu: &'static Gpu, source: &GpuImage, layers: Option<Layers>) -> R
         None => return Ok(()),
     };
     let (plain, depth, screen) = match layers {
-        Some(layers) => (layers.plain.unwrap_or(source), layers.depth, screen),
+        Some(layers) => {
+            DEEP.fetch_add(1, Ordering::Relaxed);
+            APART.fetch_add(u64::from(layers.plain.is_some()), Ordering::Relaxed);
+            (layers.plain.unwrap_or(source), layers.depth, screen)
+        }
         // Without strength the depth is not looked at.
         None => {
             let flat = Screen {
@@ -359,6 +371,50 @@ struct Eyes {
     size: (u32, u32),
 }
 
+/// What the headset was handed since the last report.
+struct Tally {
+    since: Instant,
+    frames: u32,
+    /// Those with a picture the one before did not have.
+    new: u32,
+    longest: Duration,
+    last: Option<Instant>,
+}
+
+impl Tally {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            frames: 0,
+            new: 0,
+            longest: Duration::ZERO,
+            last: None,
+        }
+    }
+
+    /// Count a frame shown at `now`. Returns a report when one is due.
+    fn count(&mut self, now: Instant, new: bool) -> Option<String> {
+        self.frames += 1;
+        self.new += u32::from(new);
+        if let Some(last) = self.last.replace(now) {
+            self.longest = self.longest.max(now - last);
+        }
+        let time = now - self.since;
+        if time < REPORTS {
+            return None;
+        }
+        let rate = |count: u32| f64::from(count) / time.as_secs_f64();
+        let report = format!(
+            "{:.0} frames/s, {:.0} new pictures/s, longest frame {} ms",
+            rate(self.frames),
+            rate(self.new),
+            self.longest.as_millis()
+        );
+        *self = Self::new(now);
+        Some(report)
+    }
+}
+
 struct Session {
     gpu: &'static Gpu,
     xr: &'static xr::Instance,
@@ -371,6 +427,7 @@ struct Session {
     running: bool,
     /// Holds a picture once it is there.
     eyes: Option<Eyes>,
+    tally: Tally,
 }
 
 impl Session {
@@ -449,6 +506,7 @@ impl Session {
             screen,
             running: false,
             eyes: None,
+            tally: Tally::new(Instant::now()),
         })
     }
 
@@ -469,6 +527,8 @@ impl Session {
                         let result = unsafe { (self.xr.call.BeginSession)(self.handle, &info) };
                         xr::check("xrBeginSession", result)?;
                         self.running = true;
+                        // Time the headset was not worn does not count.
+                        self.tally = Tally::new(Instant::now());
                     }
                     xr::state::STOPPING => {
                         self.running = false;
@@ -508,6 +568,7 @@ impl Session {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+        let new = taken.is_some();
         // A frame that was begun has to be ended, so a failure waits.
         let copied = taken.map_or(Ok(()), |picture| self.take(&picture));
         let quads = match &self.eyes {
@@ -531,6 +592,18 @@ impl Session {
         xr::check("xrEndFrame", result)?;
         if !layers.is_empty() {
             SHOWN.fetch_add(1, Ordering::Relaxed);
+            if let Some(report) = self.tally.count(Instant::now(), new)
+                && let Some(eyes) = &self.eyes
+            {
+                eprintln!(
+                    "rosemary: Metal: VR screen: {}x{}, {report}; so far {} pictures with \
+                     depth, {} with the interface apart",
+                    eyes.size.0,
+                    eyes.size.1,
+                    DEEP.load(Ordering::Relaxed),
+                    APART.load(Ordering::Relaxed)
+                );
+            }
         }
         copied
     }
@@ -742,6 +815,22 @@ unsafe fn hand_over(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_comes_each_minute_and_starts_over() {
+        let start = Instant::now();
+        let mut tally = Tally::new(start);
+        // 50 frames each second, every other one new.
+        let mut frame = |at: u32| {
+            let now = start + Duration::from_millis(20) * at;
+            tally.count(now, at.is_multiple_of(2))
+        };
+        assert!((1..3000).all(|at| frame(at).is_none()));
+        let expected = "50 frames/s, 25 new pictures/s, longest frame 20 ms";
+        assert_eq!(frame(3000).as_deref(), Some(expected));
+        assert!((3001..6000).all(|at| frame(at).is_none()));
+        assert!(frame(6000).is_some());
+    }
 
     #[test]
     fn the_screen_is_off_unless_its_width_makes_sense() {
