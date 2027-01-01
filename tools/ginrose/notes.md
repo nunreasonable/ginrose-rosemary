@@ -1,9 +1,8 @@
-- DLSS (experimental), in the modes that draw fewer pixels: glass, decals and chat bubbles are no longer cut off or drawn through what is in front of them.
-- Game controllers: one press should no longer count twice, and controllers vibrate. The fix for double presses is V3L0C1T13S's, from upstream Rosemary. Only virtual controllers have tested this, so reports from real ones help.
-- Closing an audio stream no longer risks a freeze.
-- Studio on GNOME: GTK 3 is kept out of the process also where SDL ignored the setting for it, which crashed web windows.
-- Memory use is reported the way macOS counts it, a program that waits for another one to exit is told when it does, and a bitmap image answers which color space it has.
+- Memory no longer climbs by gigabytes in long sessions: each upload to the GPU left about 20 KB behind, and now leaves about 4.
+- AMD FSR 3.1 (experimental): upscaling, and a made frame between each two that the game draws. Made to run on any brand of GPU, but only tested on one NVIDIA card.
+- Microphone: with PipeWire, parts of a voice could be lost. They are recorded whole now.
+- VR screen (experimental, looking for testing feedback): the game on a 3D screen in a headset, through OpenXR. Never tried on a real headset.
 
-DLSS was checked in one game. If something is still cut off or shows through, please open an issue with the name of the game: https://github.com/nunreasonable/ginrose/issues
+FSR and the VR screen are off until turned on, which needs Ginrose 27.2.0.0. If something looks wrong, please open an issue with your GPU and the name of the game: https://github.com/nunreasonable/ginrose/issues
 
-NVIDIA DLSS belongs to NVIDIA. Ginrose is not affiliated with NVIDIA or endorsed by it.
+Contains AMD FidelityFX Super Resolution 3.1, copyright Advanced Micro Devices, Inc., under the MIT license (`crates/metal/src/framegen/fsr/LICENSE.txt`). Ginrose is not affiliated with or endorsed by AMD, NVIDIA or Roblox.
