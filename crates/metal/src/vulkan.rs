@@ -10,6 +10,8 @@ pub struct Adapter {
     pub handle: usize,
     pub name: String,
     pub recommended_working_set: u64,
+    /// Whether it draws with the CPU.
+    pub software: bool,
     pub target: metal_translate::TargetProfile,
     /// The logical device, created the first time a Metal object needs one.
     /// Enumerating adapters must stay cheap: a guest asks for the device list
@@ -71,14 +73,17 @@ impl Drop for State {
 
 static STATE: OnceLock<Result<State, String>> = OnceLock::new();
 
+/// Every device opened so far.
+pub(crate) fn opened_gpus() -> impl Iterator<Item = &'static Gpu> {
+    let state = STATE.get().and_then(|state| state.as_ref().ok());
+    state
+        .into_iter()
+        .flat_map(|state| state.adapters.iter().filter_map(Adapter::opened_gpu))
+}
+
 /// Write out the pipeline cache of every device opened so far.
 pub(crate) fn save_pipeline_caches() {
-    let Some(Ok(state)) = STATE.get() else {
-        return;
-    };
-    for gpu in state.adapters.iter().filter_map(Adapter::opened_gpu) {
-        gpu.save_pipeline_cache();
-    }
+    opened_gpus().for_each(Gpu::save_pipeline_cache);
 }
 
 pub fn adapters() -> Result<&'static [Adapter], &'static str> {
@@ -86,6 +91,22 @@ pub fn adapters() -> Result<&'static [Adapter], &'static str> {
         Ok(state) => Ok(&state.adapters),
         Err(reason) => Err(reason),
     }
+}
+
+/// A second logical device over the first test adapter, for cross-device
+/// ownership tests. Leaked because every production GPU is process-lifetime.
+#[cfg(test)]
+pub fn duplicate_first_gpu() -> Option<&'static Gpu> {
+    let state = STATE.get_or_init(initialize).as_ref().ok()?;
+    let adapter = state.adapters.first()?;
+    Gpu::create(
+        &state.entry,
+        &state.instance,
+        vk::PhysicalDevice::from_raw(adapter.handle as u64),
+        &adapter.target,
+    )
+    .ok()
+    .map(|gpu| &*Box::leak(Box::new(gpu)))
 }
 
 fn initialize() -> Result<State, String> {
@@ -178,6 +199,7 @@ fn initialize() -> Result<State, String> {
                     handle: handle.as_raw() as usize,
                     name,
                     recommended_working_set: recommended_working_set(&memory, budget.as_ref()),
+                    software: properties.device_type == vk::PhysicalDeviceType::CPU,
                     target,
                     gpu: OnceLock::new(),
                 },
@@ -360,7 +382,11 @@ fn load_entry() -> Result<(Entry, Option<CString>), String> {
         // that knows nothing of this instance and finds no surface functions.
         // Opening the same soname again hands back the copy loaded here.
         let mut failures = Vec::new();
-        for name in ["libvulkan.so.1", "libvulkan.so"] {
+        const NAMES: &[&str] = match cfg!(windows) {
+            true => &["vulkan-1.dll"],
+            false => &["libvulkan.so.1", "libvulkan.so"],
+        };
+        for name in NAMES {
             match load_library(std::ffi::OsStr::new(name)) {
                 Ok((entry, library)) => return Ok((entry, Some(library))),
                 Err(reason) => failures.push(reason),
@@ -478,6 +504,16 @@ fn query_target(
         target.storage_push_constant8 = v12.storage_push_constant8 == vk::TRUE;
         target.shader_float16 = v12.shader_float16 == vk::TRUE;
         target.shader_int8 = v12.shader_int8 == vk::TRUE;
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: driver properties are core in Vulkan 1.2; the chain lives here.
+        unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+        target.fmix_is_metal_mix = {
+            std::env::var("ROSEMARY_METAL_MAP_MIX_TO_FMIX").as_deref() == Ok("1")
+                || driver.driver_id == vk::DriverId::MOLTENVK
+                    && std::env::var("ROSEMARY_METAL_ALWAYS_EMULATE_FMIX").as_deref() != Ok("1")
+        };
+        target.shader_output_viewport_index = v12.shader_output_viewport_index == vk::TRUE;
     } else {
         let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default();
         let mut pointers = vk::PhysicalDeviceVariablePointersFeatures::default();
@@ -498,6 +534,8 @@ fn query_target(
         target.variable_pointers = pointers.variable_pointers == vk::TRUE;
         target.shader_draw_parameters = draw.shader_draw_parameters == vk::TRUE;
 
+        target.shader_output_viewport_index =
+            has_extension(extensions, ash::ext::shader_viewport_index_layer::NAME);
         if has_extension(extensions, ash::khr::_8bit_storage::NAME) {
             let mut storage8 = vk::PhysicalDevice8BitStorageFeatures::default();
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut storage8);
@@ -528,6 +566,7 @@ fn query_target(
                 demote.shader_demote_to_helper_invocation == vk::TRUE;
         }
     }
+    target.shader_stencil_export = has_extension(extensions, ash::ext::shader_stencil_export::NAME);
     target
 }
 
@@ -563,12 +602,15 @@ fn target_profile(version: (u8, u8)) -> metal_translate::TargetProfile {
         sample_rate_shading: false,
         geometry_shader: false,
         multi_viewport: false,
+        shader_output_viewport_index: false,
         demote_to_helper_invocation: false,
+        shader_stencil_export: false,
         group_non_uniform: false,
         image_1d: true,
         image_query: true,
         variable_pointers_storage_buffer: false,
         variable_pointers: false,
+        fmix_is_metal_mix: false,
     }
 }
 

@@ -32,9 +32,9 @@ fn replace(credentials: Credentials) {
 /// What `exec`ing the host file `image` asks for, by the prefix's view of
 /// who owns it.
 pub fn setid_of(image: &Path) -> SetId {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(image) else {
+    use libc::os::ffi::OsStrExt;
+    use libc::os::fs::MetadataExt;
+    let Ok(meta) = libc::os::fs::metadata(image) else {
         return SetId::default();
     };
     let Ok(path) = std::ffi::CString::new(image.as_os_str().as_bytes()) else {
@@ -174,6 +174,12 @@ pub extern "C" fn setreuid(ruid: u32, euid: u32) -> c_int {
     apply(Change::SetReuid(ruid, euid))
 }
 
+/// `int setruid(uid_t)`: 4.3BSD's, which Darwin's libc keeps as `setreuid`
+/// leaving the effective id alone.
+pub extern "C" fn setruid(ruid: u32) -> c_int {
+    setreuid(ruid, server::credentials::UNCHANGED)
+}
+
 /// `int setgid(gid_t)`
 pub extern "C" fn setgid(gid: u32) -> c_int {
     apply(Change::SetGid(gid))
@@ -187,6 +193,12 @@ pub extern "C" fn setegid(gid: u32) -> c_int {
 /// `int setregid(gid_t, gid_t)`
 pub extern "C" fn setregid(rgid: u32, egid: u32) -> c_int {
     apply(Change::SetRegid(rgid, egid))
+}
+
+/// `int setrgid(gid_t)`: `setregid` leaving the effective id alone, as
+/// `setruid` is.
+pub extern "C" fn setrgid(rgid: u32) -> c_int {
+    setregid(rgid, server::credentials::UNCHANGED)
 }
 
 /// `int getgroups(int gidsetsize, gid_t grouplist[])`
@@ -248,8 +260,16 @@ pub extern "C" fn issetugid() -> c_int {
     c_int::from(CURRENT.read().unwrap_or_else(|e| e.into_inner()).tainted)
 }
 
+/// `int pthread_getugid_np(uid_t *, gid_t *)`: the ids a thread assumed with
+/// `pthread_setugid_np`. No thread can assume any, so XNU's answer for a thread
+/// without them, `ESRCH`, is the only one.
+pub extern "C" fn pthread_getugid_np(_uid: *mut u32, _gid: *mut u32) -> c_int {
+    crate::errno::set(libc::ESRCH);
+    -1
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getuid" => getuid,
         "geteuid" => geteuid,
         "getgid" => getgid,
@@ -262,19 +282,40 @@ exports::exports! {
         "setregid" => setregid,
         "getgroups" => getgroups,
         "setgroups" => setgroups,
-        "initgroups" => initgroups,
         "issetugid" => issetugid,
+        "pthread_getugid_np" => pthread_getugid_np,
+    }
+    functions in crate::library::SYSTEM_C {
+        "setruid" => setruid,
+        "setrgid" => setrgid,
+    }
+    functions in crate::library::SYSTEM_INFO {
+        "initgroups" => initgroups,
     }
 }
+
+/// Held for writing while a test changes this process's ids, and for reading
+/// by a test elsewhere that expects the host user's.
+#[cfg(test)]
+pub(crate) static IDS: RwLock<()> = RwLock::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn pthread_getugid_np_finds_no_assumed_identity() {
+        let (mut uid, mut gid) = (u32::MAX, u32::MAX);
+        assert_eq!(pthread_getugid_np(&mut uid, &mut gid), -1);
+        assert_eq!(crate::errno::get(), libc::ESRCH);
+        assert_eq!((uid, gid), (u32::MAX, u32::MAX), "nothing is written");
+    }
+
     /// One test, because the ids are the process's own and the test harness
     /// runs tests on threads that share them.
     #[test]
     fn a_set_user_id_start_can_become_root_and_give_it_back() {
+        let _ids = IDS.write().unwrap_or_else(|e| e.into_inner());
         // SAFETY: no arguments.
         let host = unsafe { libc::getuid() };
         assert_eq!(getuid(), host, "the host's user to begin with");
@@ -295,6 +336,8 @@ mod tests {
         assert_eq!(seteuid(host), 0, "a set-id program may drop privilege");
         assert_eq!(geteuid(), host);
         assert_eq!(seteuid(0), 0, "and take it back, from the saved id");
+        assert_eq!(setruid(host), 0, "the real id alone");
+        assert_eq!((getuid(), geteuid()), (host, 0));
         assert_eq!(setuid(0), 0);
         assert_eq!((getuid(), geteuid()), (0, 0));
 

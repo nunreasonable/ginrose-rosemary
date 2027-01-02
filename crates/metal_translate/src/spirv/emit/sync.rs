@@ -26,6 +26,27 @@ impl Emitter {
                     )
                     .map_err(build_error)?;
             }
+            // Vulkan gives a shader no such value, but a pipeline has one
+            // sample count, so the runtime specializes the shader with it.
+            InstructionKind::SampleCount => {
+                let uint = self.type_id(&Type::u32())?;
+                let count = match self.sample_count {
+                    Some(count) => count,
+                    None => {
+                        let count = self.builder.spec_constant_bit32(uint, 1);
+                        self.builder.decorate(
+                            count,
+                            Decoration::SpecId,
+                            [SpirvOperand::LiteralBit32(SAMPLE_COUNT_SPEC_ID)],
+                        );
+                        self.sample_count = Some(count);
+                        count
+                    }
+                };
+                self.builder
+                    .copy_object(uint, result_id, count)
+                    .map_err(build_error)?;
+            }
             // `discard_fragment` keeps executing in Metal, so demote the
             // invocation rather than terminating the block with OpKill.
             InstructionKind::DiscardFragment => {
@@ -60,7 +81,11 @@ impl Emitter {
                 let memory_scope = self.scope_id(*scope)?;
                 // Metal's barrier orders the memory its flags name; SPIR-V
                 // spells that as memory semantics against a memory scope.
+                // A thread-scope barrier orders memory only against the
+                // invocation itself, which program order already does; Vulkan
+                // requires no semantics on the Invocation scope.
                 let semantics = match memory_semantics(*memory) {
+                    _ if *scope == BarrierScope::Invocation => 0,
                     0 => 0,
                     bits => bits | MemorySemantics::ACQUIRE_RELEASE.bits(),
                 };
@@ -92,10 +117,27 @@ impl Emitter {
                     Some(Type::Pointer { space, .. }) => space,
                     _ => return Err(emission("atomic operand is not a pointer")),
                 };
-                let semantics = match order {
+                let ordering = match order {
+                    // As for a barrier, Vulkan requires no semantics on the
+                    // Invocation scope, where ordering is program order.
+                    _ if *scope == BarrierScope::Invocation => 0,
                     MemoryOrder::Relaxed => 0,
+                    MemoryOrder::Acquire => MemorySemantics::ACQUIRE.bits(),
+                    MemoryOrder::Release => MemorySemantics::RELEASE.bits(),
+                    MemoryOrder::AcquireRelease => MemorySemantics::ACQUIRE_RELEASE.bits(),
+                    // Vulkan executes SequentiallyConsistent as AcquireRelease,
+                    // so the single total order Metal promises is lost.
                     MemoryOrder::SequentiallyConsistent => {
-                        MemorySemantics::SEQUENTIALLY_CONSISTENT.bits()
+                        return Err(emission(
+                            "Metal sequentially-consistent atomics need a single total order, \
+                             which Vulkan's acquire-release execution of them does not give",
+                        ));
+                    }
+                };
+                let semantics = match ordering {
+                    0 => 0,
+                    ordering => {
+                        ordering
                             | match space {
                                 AddressSpace::Threadgroup => {
                                     MemorySemantics::WORKGROUP_MEMORY.bits()

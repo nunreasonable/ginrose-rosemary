@@ -72,6 +72,7 @@ macro_rules! api {
 
 api! {
     g_main_context_iteration: fn(Ptr, c_int) -> c_int;
+    g_set_prgname: fn(*const c_char);
     g_object_ref_sink: fn(Ptr) -> Ptr;
     g_object_unref: fn(Ptr);
     g_object_ref: fn(Ptr) -> Ptr;
@@ -102,6 +103,7 @@ api! {
     gtk_widget_get_native: fn(Ptr) -> Ptr;
     gtk_native_get_surface: fn(Ptr) -> Ptr;
     gdk_set_allowed_backends: fn(*const c_char);
+    gdk_gl_context_clear_current: fn();
     gdk_display_manager_get: fn() -> Ptr;
     gdk_display_manager_get_default_display: fn(Ptr) -> Ptr;
     gdk_wayland_surface_get_wl_surface: fn(Ptr) -> Ptr;
@@ -122,12 +124,18 @@ api! {
     webkit_web_view_go_back: fn(Ptr);
     webkit_web_view_go_forward: fn(Ptr);
     webkit_web_view_get_settings: fn(Ptr) -> Ptr;
+    webkit_web_view_set_zoom_level: fn(Ptr, f64);
     webkit_settings_set_user_agent: fn(Ptr, *const c_char);
     webkit_settings_set_enable_developer_extras: fn(Ptr, c_int);
+    webkit_settings_set_enable_tabs_to_links: fn(Ptr, c_int);
+    webkit_settings_set_media_playback_requires_user_gesture: fn(Ptr, c_int);
     webkit_settings_set_allow_file_access_from_file_urls: fn(Ptr, c_int);
     webkit_settings_set_allow_universal_access_from_file_urls: fn(Ptr, c_int);
     webkit_settings_set_enable_write_console_messages_to_stdout: fn(Ptr, c_int);
-    webkit_web_view_load_uri: fn(Ptr, *const c_char);
+    webkit_web_view_load_request: fn(Ptr, Ptr);
+    webkit_uri_request_new: fn(*const c_char) -> Ptr;
+    webkit_uri_request_get_http_headers: fn(Ptr) -> Ptr;
+    soup_message_headers_replace: fn(Ptr, *const c_char, *const c_char);
     webkit_web_view_load_html: fn(Ptr, *const c_char, *const c_char);
     webkit_web_view_reload: fn(Ptr);
     webkit_web_view_get_title: fn(Ptr) -> *const c_char;
@@ -167,8 +175,12 @@ api! {
     soup_cookie_get_path: fn(Ptr) -> *const c_char;
     soup_cookie_get_secure: fn(Ptr) -> c_int;
     soup_cookie_get_expires: fn(Ptr) -> Ptr;
+    soup_cookie_get_http_only: fn(Ptr) -> c_int;
+    soup_cookie_get_same_site_policy: fn(Ptr) -> c_int;
     soup_cookie_set_secure: fn(Ptr, c_int);
     soup_cookie_set_expires: fn(Ptr, Ptr);
+    soup_cookie_set_http_only: fn(Ptr, c_int);
+    soup_cookie_set_same_site_policy: fn(Ptr, c_int);
 
     jsc_value_is_undefined: fn(Ptr) -> c_int;
     jsc_value_is_null: fn(Ptr) -> c_int;

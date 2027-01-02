@@ -14,21 +14,21 @@ struct Termios {
     pub c_ospeed: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn map_to_darwin(host: libc::tcflag_t, pairs: &[(u64, libc::tcflag_t)]) -> u64 {
     pairs.iter().fold(0, |out, (darwin, linux)| {
         out | if host & linux != 0 { *darwin } else { 0 }
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn map_to_host(darwin: u64, pairs: &[(u64, libc::tcflag_t)]) -> libc::tcflag_t {
     pairs.iter().fold(0, |out, (darwin_bit, linux)| {
         out | if darwin & darwin_bit != 0 { *linux } else { 0 }
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const IFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x1, libc::IGNBRK),
     (0x2, libc::BRKINT),
@@ -44,9 +44,9 @@ const IFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x800, libc::IXANY),
     (0x2000, libc::IMAXBEL),
 ];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const OFLAGS: &[(u64, libc::tcflag_t)] = &[(0x1, libc::OPOST), (0x2, libc::ONLCR)];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const CFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x400, libc::CSTOPB),
     (0x800, libc::CREAD),
@@ -55,7 +55,7 @@ const CFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x4000, libc::HUPCL),
     (0x8000, libc::CLOCAL),
 ];
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const LFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x1, libc::ECHOKE),
     (0x2, libc::ECHOE),
@@ -73,7 +73,7 @@ const LFLAGS: &[(u64, libc::tcflag_t)] = &[
     (0x80000000, libc::NOFLSH),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn speed_to_darwin(speed: libc::speed_t) -> u64 {
     for (darwin, linux) in SPEEDS {
         if speed == *linux {
@@ -83,7 +83,7 @@ fn speed_to_darwin(speed: libc::speed_t) -> u64 {
     speed as u64
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn speed_to_host(speed: u64) -> libc::speed_t {
     for (darwin, linux) in SPEEDS {
         if speed == *darwin {
@@ -93,7 +93,7 @@ fn speed_to_host(speed: u64) -> libc::speed_t {
     speed as libc::speed_t
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const SPEEDS: &[(u64, libc::speed_t)] = &[
     (0, libc::B0),
     (50, libc::B50),
@@ -116,7 +116,7 @@ const SPEEDS: &[(u64, libc::speed_t)] = &[
     (230400, libc::B230400),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const CC: &[(usize, usize)] = &[
     (0, libc::VEOF),
     (1, libc::VEOL),
@@ -136,7 +136,7 @@ const CC: &[(usize, usize)] = &[
     (17, libc::VTIME),
 ];
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     let mut host = std::mem::MaybeUninit::<libc::termios>::uninit();
     let status = unsafe { libc::tcgetattr(fd, host.as_mut_ptr()) };
@@ -169,7 +169,7 @@ unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     0
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) -> c_int {
     let input = unsafe { &*input };
     let mut host = unsafe { std::mem::MaybeUninit::<libc::termios>::zeroed().assume_init() };
@@ -221,7 +221,7 @@ unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) 
 }
 
 /// Darwin's `TCSASOFT`, a flag on `tcsetattr`'s action.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const TCSASOFT: c_int = 0x10;
 
 // The remaining non-Darwin hosts are the BSDs, where none of the tables above
@@ -233,7 +233,7 @@ const TCSASOFT: c_int = 0x10;
 // word is widened, and narrowed again on the way back.
 const _: () = assert!(size_of::<Termios>() != size_of::<libc::termios>());
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     let mut host = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: a live local, which the call fills in when it answers zero.
@@ -259,7 +259,7 @@ unsafe extern "C" fn tcgetattr(fd: c_int, out: *mut Termios) -> c_int {
     0
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, input: *const Termios) -> c_int {
     // SAFETY: the caller's Darwin `struct termios`.
     let input = unsafe { &*input };
@@ -384,6 +384,70 @@ unsafe extern "C" fn cfmakeraw(term: *mut Termios) {
     term.c_cc[VTIME] = 0;
 }
 
+/// Opens a pty pair on the host, copying the follower's path into `name`
+/// when it is not null, as `openpty` does.
+///
+/// # Safety
+///
+/// `name` is null or has room for the path.
+#[cfg(not(target_os = "freebsd"))]
+unsafe fn host_openpty(name: *mut libc::c_char) -> Option<(c_int, c_int)> {
+    let (mut leader, mut follower) = (0, 0);
+    // SAFETY: two slots this frame owns; the caller's name buffer.
+    let made = unsafe {
+        libc::openpty(
+            &mut leader,
+            &mut follower,
+            name,
+            // glibc's binding takes `*const` for both; others take `*mut`.
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (made == 0).then_some((leader, follower))
+}
+
+/// FreeBSD keeps `openpty` in libutil, whose soname changed from 14 to 15, so
+/// a build calling it runs only on the release it was built on. The pair is
+/// opened with libc alone instead, the way libutil's `openpty` does it.
+///
+/// # Safety
+///
+/// `name` is null or has room for the path.
+#[cfg(target_os = "freebsd")]
+unsafe fn host_openpty(name: *mut libc::c_char) -> Option<(c_int, c_int)> {
+    let flags = libc::O_RDWR | libc::O_NOCTTY;
+    // SAFETY: plain calls on a descriptor this function opened.
+    let leader = unsafe { libc::posix_openpt(flags) };
+    if leader < 0 {
+        return None;
+    }
+    let mut path = [0 as libc::c_char; 64];
+    // SAFETY: the leader just opened, and a buffer of `path.len()` bytes.
+    let follower = unsafe {
+        if libc::grantpt(leader) == 0
+            && libc::unlockpt(leader) == 0
+            && libc::ptsname_r(leader, path.as_mut_ptr(), path.len()) == 0
+        {
+            libc::open(path.as_ptr(), flags)
+        } else {
+            -1
+        }
+    };
+    if follower < 0 {
+        let error = crate::errno::get();
+        // SAFETY: a descriptor this function opened and has not handed out.
+        unsafe { libc::close(leader) };
+        crate::errno::set(error);
+        return None;
+    }
+    if !name.is_null() {
+        // SAFETY: `path` is terminated and the caller has room for it.
+        unsafe { libc::strcpy(name, path.as_ptr()) };
+    }
+    Some((leader, follower))
+}
+
 /// `int openpty(int *, int *, char *, const struct termios *, const struct winsize *)`
 ///
 /// The host opens the pair; the terminal settings are Darwin's layout and go
@@ -401,22 +465,11 @@ unsafe extern "C" fn openpty(
     term: *const Termios,
     size: *const libc::winsize,
 ) -> c_int {
-    let (mut master, mut slave) = (0, 0);
     // The host would read `term` in its own layout, so none is passed on.
-    // SAFETY: two slots this frame owns; the caller's name buffer.
-    let made = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            name,
-            // FreeBSD's binding takes `*mut` for both; Linux's takes `*const`.
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
+    // SAFETY: the caller's name buffer.
+    let Some((master, slave)) = (unsafe { host_openpty(name) }) else {
+        return -1;
     };
-    if made != 0 {
-        return made;
-    }
     // SAFETY: the caller's structures, and descriptors just opened.
     let configured = unsafe {
         (term.is_null() || tcsetattr(slave, 0, term) == 0)
@@ -441,7 +494,7 @@ unsafe extern "C" fn openpty(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "cfmakeraw" => cfmakeraw,
         "openpty" => openpty,
         "tcgetattr" => tcgetattr,
@@ -479,24 +532,15 @@ mod tests {
     /// `tcgetattr` said, set back with `TCSADRAIN | TCSASOFT`. The terminal it
     /// reads back must be raw by Darwin's bits.
     #[test]
+    #[cfg_attr(windows, ignore = "no pseudo-terminals")]
     fn a_terminal_made_raw_reads_back_raw() {
         const ECHO: u64 = 0x8;
         const ICANON: u64 = 0x100;
         const OPOST: u64 = 0x1;
         const TCSADRAIN_SOFT: c_int = 0x11;
-        let (mut leader, mut follower) = (0, 0);
-        // SAFETY: two slots for the descriptors, and no name, terminal
-        // settings or window size asked for.
-        let made = unsafe {
-            libc::openpty(
-                &mut leader,
-                &mut follower,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(made, 0, "no pty to test with");
+        // SAFETY: no name asked for.
+        let (leader, follower) =
+            unsafe { host_openpty(std::ptr::null_mut()) }.expect("no pty to test with");
         // SAFETY: an all-zero Darwin `struct termios`, then the follower's.
         let mut term: Termios = unsafe { std::mem::zeroed() };
         unsafe {
@@ -517,6 +561,7 @@ mod tests {
     /// `openpty` takes Darwin's `termios`: a raw one asked for at open time
     /// must read back raw, and the window size must land.
     #[test]
+    #[cfg_attr(windows, ignore = "no pseudo-terminals")]
     fn openpty_applies_darwin_settings() {
         const ECHO: u64 = 0x8;
         const ICANON: u64 = 0x100;
@@ -541,6 +586,8 @@ mod tests {
                 ),
                 0
             );
+            let path = std::ffi::CStr::from_ptr(name.as_ptr());
+            assert!(path.to_bytes().starts_with(b"/dev/"), "{path:?}");
             assert_eq!(tcgetattr(follower, &mut raw), 0);
             libc::close(leader);
             libc::close(follower);

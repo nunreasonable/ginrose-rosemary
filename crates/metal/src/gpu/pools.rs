@@ -150,7 +150,7 @@ impl Gpu {
                 .reset_command_pool(context.pool, vk::CommandPoolResetFlags::empty())
         };
         let mut contexts = self.contexts.lock().expect("command contexts");
-        if reset.is_ok() && contexts.len() < RECYCLED {
+        if reset.is_ok() && contexts.len() < self.context_budget.recycled_contexts() {
             contexts.push(context);
             return;
         }
@@ -282,7 +282,7 @@ impl Gpu {
     /// Not zeroed: a descriptor or copy only ever covers bytes an upload
     /// wrote, and a recycled chunk holds earlier uploads anyway.
     pub fn acquire_upload_chunk(&self) -> Result<GpuBuffer, String> {
-        if let Some(chunk) = self.upload_chunks.lock().expect("upload chunks").pop() {
+        if let Some((chunk, _)) = self.upload_chunks.lock().expect("upload chunks").pop() {
             return Ok(chunk);
         }
         self.create_staging_buffer(UPLOAD_CHUNK)
@@ -293,7 +293,7 @@ impl Gpu {
     /// textures in would otherwise create and free a buffer for each.
     pub fn acquire_staging_buffer(&self, length: u64) -> Result<GpuBuffer, String> {
         let mut pool = self.staging_buffers.lock().expect("staging buffers");
-        let idle = take_idle_staging(&mut pool);
+        let idle = take_idle_staging(&mut pool, std::time::Instant::now());
         let fit = (0..pool.len())
             .filter(|at| pool[*at].0.length >= length)
             .min_by_key(|at| pool[*at].0.length);
@@ -309,11 +309,12 @@ impl Gpu {
 
     /// Hand back a staging buffer no pending submission still uses.
     pub fn release_staging_buffer(&self, buffer: GpuBuffer) {
+        let now = std::time::Instant::now();
         let mut pool = self.staging_buffers.lock().expect("staging buffers");
-        let mut idle = take_idle_staging(&mut pool);
+        let mut idle = take_idle_staging(&mut pool, now);
         let held: u64 = pool.iter().map(|(buffer, _)| buffer.length).sum();
         if held + buffer.length <= STAGING_POOL_BYTES {
-            pool.push((buffer, std::time::Instant::now()));
+            pool.push((buffer, now));
         } else {
             idle.push(buffer);
         }
@@ -322,9 +323,28 @@ impl Gpu {
             .for_each(|buffer| self.destroy_buffer(buffer));
     }
 
-    /// Free the pooled staging buffers left unused for [`STAGING_IDLE`].
+    /// Free the pooled staging buffers and upload chunks left unused for
+    /// [`STAGING_IDLE`], at most once per [`STAGING_TRIM_INTERVAL`].
     pub(super) fn trim_staging_buffers(&self) {
-        let idle = take_idle_staging(&mut self.staging_buffers.lock().expect("staging buffers"));
+        let now = std::time::Instant::now();
+        {
+            // Another thread holding it is trimming already.
+            let Ok(mut due) = self.staging_trim_due.try_lock() else {
+                return;
+            };
+            if now < *due {
+                return;
+            }
+            *due = now + STAGING_TRIM_INTERVAL;
+        }
+        let mut idle = take_idle_staging(
+            &mut self.staging_buffers.lock().expect("staging buffers"),
+            now,
+        );
+        idle.extend(take_idle_staging(
+            &mut self.upload_chunks.lock().expect("upload chunks"),
+            now,
+        ));
         idle.into_iter()
             .for_each(|buffer| self.destroy_buffer(buffer));
     }
@@ -332,8 +352,8 @@ impl Gpu {
     /// Hand back an upload chunk no pending submission still reads.
     pub fn release_upload_chunk(&self, chunk: GpuBuffer) {
         let mut chunks = self.upload_chunks.lock().expect("upload chunks");
-        if chunks.len() < RECYCLED / 2 {
-            chunks.push(chunk);
+        if chunks.len() < self.context_budget.recycled_upload_chunks() {
+            chunks.push((chunk, std::time::Instant::now()));
             return;
         }
         drop(chunks);
@@ -349,12 +369,16 @@ impl Gpu {
     }
 }
 
-/// Take out the pooled staging buffers unused for longer than [`STAGING_IDLE`].
-fn take_idle_staging(pool: &mut Vec<(GpuBuffer, std::time::Instant)>) -> Vec<GpuBuffer> {
+/// Take out the pooled staging buffers unused for longer than [`STAGING_IDLE`]
+/// at `now`.
+fn take_idle_staging(
+    pool: &mut Vec<(GpuBuffer, std::time::Instant)>,
+    now: std::time::Instant,
+) -> Vec<GpuBuffer> {
     let mut idle = Vec::new();
     let mut at = 0;
     while at < pool.len() {
-        match pool[at].1.elapsed() > STAGING_IDLE {
+        match now.saturating_duration_since(pool[at].1) > STAGING_IDLE {
             true => idle.push(pool.swap_remove(at).0),
             false => at += 1,
         }

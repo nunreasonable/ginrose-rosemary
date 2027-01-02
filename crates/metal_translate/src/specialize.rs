@@ -88,21 +88,33 @@ fn value(data_type: u64, bytes: &[u8]) -> Result<ConstantValue, String> {
     })
 }
 
+pub const MTL_DATA_TYPE_FLOAT: u64 = 3;
+pub const MTL_DATA_TYPE_HALF: u64 = 16;
+pub const MTL_DATA_TYPE_INT: u64 = 29;
+pub const MTL_DATA_TYPE_UINT: u64 = 33;
+pub const MTL_DATA_TYPE_SHORT: u64 = 37;
+pub const MTL_DATA_TYPE_USHORT: u64 = 41;
+pub const MTL_DATA_TYPE_CHAR: u64 = 45;
+pub const MTL_DATA_TYPE_UCHAR: u64 = 49;
+pub const MTL_DATA_TYPE_BOOL: u64 = 53;
+pub const MTL_DATA_TYPE_LONG: u64 = 81;
+pub const MTL_DATA_TYPE_ULONG: u64 = 85;
+
 /// The `MTLDataType`s a function constant can have: each scalar's first
 /// value, its Itanium spelling and its size. The two-, three- and four-lane
 /// vectors follow each scalar in the enumeration.
 const SCALARS: [(u64, &str, usize); 11] = [
-    (3, "f", 4),   // float
-    (16, "Dh", 2), // half
-    (29, "i", 4),  // int
-    (33, "j", 4),  // uint
-    (37, "s", 2),  // short
-    (41, "t", 2),  // ushort
-    (45, "c", 1),  // char
-    (49, "h", 1),  // uchar
-    (53, "b", 1),  // bool
-    (81, "l", 8),  // long
-    (85, "m", 8),  // ulong
+    (MTL_DATA_TYPE_FLOAT, "f", 4),
+    (MTL_DATA_TYPE_HALF, "Dh", 2),
+    (MTL_DATA_TYPE_INT, "i", 4),
+    (MTL_DATA_TYPE_UINT, "j", 4),
+    (MTL_DATA_TYPE_SHORT, "s", 2),
+    (MTL_DATA_TYPE_USHORT, "t", 2),
+    (MTL_DATA_TYPE_CHAR, "c", 1),
+    (MTL_DATA_TYPE_UCHAR, "h", 1),
+    (MTL_DATA_TYPE_BOOL, "b", 1),
+    (MTL_DATA_TYPE_LONG, "l", 8),
+    (MTL_DATA_TYPE_ULONG, "m", 8),
 ];
 
 fn layout(data_type: u64) -> Option<(&'static str, usize, usize)> {
@@ -137,7 +149,7 @@ pub fn metal_data_type_of_encoding(encoding: &str) -> Option<u64> {
 }
 
 /// The Itanium spelling AIR gives a constant of an `MTLDataType`.
-fn metal_data_type_encoding(data_type: u64) -> Option<String> {
+pub(crate) fn metal_data_type_encoding(data_type: u64) -> Option<String> {
     let (encoding, _, lanes) = layout(data_type)?;
     Some(if lanes == 1 {
         encoding.to_owned()
@@ -198,7 +210,59 @@ pub fn specialize(
     for initializer in std::mem::take(&mut module.static_initializers) {
         run_initializer(&initializer, &mut module.globals)?;
     }
+    settle_gates(module);
     Ok(())
+}
+
+/// Drop each argument and output whose function constant is false. One whose
+/// constant has no value keeps its gate, for its entry point to be rejected
+/// by. An absent argument is undefined wherever code still names it.
+fn settle_gates(module: &mut Module) {
+    let globals = &module.globals;
+    let exists = |gate: &mut Option<u32>| {
+        let Some(index) = *gate else { return true };
+        let holds = match globals[index as usize].initializer {
+            Some(Operand::Bool(holds)) => holds,
+            Some(Operand::Integer { value, .. }) => value != 0,
+            _ => return true,
+        };
+        *gate = None;
+        holds
+    };
+    for entry in &mut module.entries {
+        let mut absent = Vec::new();
+        entry.resources.retain_mut(|resource| {
+            let kept = exists(&mut resource.gate);
+            if !kept {
+                absent.push(resource.argument);
+            }
+            kept
+        });
+        entry.inputs.retain_mut(|input| {
+            let kept = exists(&mut input.gate);
+            if !kept {
+                absent.push(input.argument);
+            }
+            kept
+        });
+        entry.outputs.retain_mut(|output| exists(&mut output.gate));
+        let resources = &entry.resources;
+        entry.argument_buffers.retain(|buffer| {
+            resources
+                .iter()
+                .any(|r| r.kind == crate::ir::ResourceKind::Buffer && r.index == buffer.index)
+        });
+        let Some(function) = module.functions.get_mut(entry.function) else {
+            continue;
+        };
+        let mut substitution = Substitution::default();
+        for argument in absent {
+            if let Some(parameter) = function.parameters.get(argument as usize) {
+                substitution.insert(parameter.value, Operand::Undef(parameter.ty.clone()));
+            }
+        }
+        substitution.apply(function);
+    }
 }
 
 /// Read a value of `ty` from the little-endian bytes Metal was handed.
@@ -305,6 +369,7 @@ fn run_initializer(
     };
     let mut previous = None;
     let mut known: HashMap<ValueId, Operand> = HashMap::new();
+    let mut locals: HashMap<ValueId, Operand> = HashMap::new();
     let resolve = |known: &HashMap<ValueId, Operand>, operand: &Operand| match operand {
         Operand::Value(value) => known.get(value).cloned().unwrap_or_else(|| operand.clone()),
         other => other.clone(),
@@ -334,6 +399,50 @@ fn run_initializer(
                 *operand = resolve(&known, operand);
             }
             match &kind {
+                InstructionKind::LocalVariable { ty } => {
+                    let result = instruction
+                        .result
+                        .ok_or_else(|| fail("declares a local without a result".to_owned()))?;
+                    locals.insert(result, Operand::Undef(ty.clone()));
+                }
+                InstructionKind::BufferAddress { pointer, indices }
+                    if matches!(indices.as_slice(), [Operand::Integer { value: 0, .. }]) =>
+                {
+                    let result = instruction
+                        .result
+                        .ok_or_else(|| fail("forms an address without a result".to_owned()))?;
+                    if operand_type(function, pointer).as_ref()
+                        != function.values.get(result.0 as usize)
+                    {
+                        return Err(fail("changes a pointer's type".to_owned()));
+                    }
+                    known.insert(result, pointer.clone());
+                }
+                InstructionKind::Load {
+                    pointer: Operand::Value(local),
+                } if locals.contains_key(local) => {
+                    let result = instruction
+                        .result
+                        .ok_or_else(|| fail("loads into nothing".to_owned()))?;
+                    let value = locals[local].clone();
+                    if operand_type(function, &value).as_ref()
+                        != function.values.get(result.0 as usize)
+                    {
+                        return Err(fail("reads part of a local".to_owned()));
+                    }
+                    known.insert(result, value);
+                }
+                InstructionKind::Store {
+                    pointer: Operand::Value(local),
+                    value,
+                } if locals.contains_key(local) => {
+                    if matches!(value, Operand::Value(_))
+                        || operand_type(function, value) != operand_type(function, &locals[local])
+                    {
+                        return Err(fail("stores a local value it could not compute".to_owned()));
+                    }
+                    locals.insert(*local, value.clone());
+                }
                 InstructionKind::Load {
                     pointer: Operand::Global { index, .. },
                 } => {

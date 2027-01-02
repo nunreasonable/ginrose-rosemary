@@ -2,6 +2,9 @@ pub const DARWIN_ENOSYS: i32 = 78;
 /// Darwin's `EOPNOTSUPP`, which this host numbers the same as `ENOTSUP` and so
 /// hands back as that. Set with [`set_guest`].
 pub const DARWIN_EOPNOTSUPP: i32 = 102;
+/// Darwin's `ENOPOLICY`: no MAC policy module by that name. Set with
+/// [`set_guest`].
+pub const DARWIN_ENOPOLICY: i32 = 103;
 
 /// Darwin's `EPROCLIM`, `EBADRPC`, `ERPCMISMATCH`, `EPROGUNAVAIL`,
 /// `EPROGMISMATCH`, `EPROCUNAVAIL`, `EFTYPE`, `EAUTH`, `ENEEDAUTH`, `EPWROFF`,
@@ -110,6 +113,8 @@ const NUMBERS: &[(i32, i32)] = &[
     (102, libc::EOPNOTSUPP),
     (104, libc::ENOTRECOVERABLE),
     (105, libc::EOWNERDEAD),
+    #[cfg(target_os = "freebsd")]
+    (107, libc::ENOTCAPABLE),
 ];
 
 /// Darwin's `EINVAL`, and what a number with no Darwin name is reported as.
@@ -119,6 +124,7 @@ const NUMBERS: &[(i32, i32)] = &[
 /// this host's `EL2NSYNC` (45) through would name Darwin's `ENOTSUP`. An
 /// unfamiliar number is no use to a guest either way; a familiar wrong one sends
 /// it down a handling path it should not be on.
+#[cfg(not(target_os = "macos"))]
 const DARWIN_EINVAL: i32 = 22;
 
 /// This host's `errno` as Darwin's.
@@ -142,12 +148,12 @@ pub fn from_host(host: i32) -> i32 {
 /// Darwin numbers this host can stand for one way only: [`to_host`] gives the
 /// nearest host number, and [`from_host`] keeps answering that number's own
 /// Darwin name.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const TO_HOST_ONLY: &[(i32, i32)] = &[
     // `ENOATTR`: Linux reports a missing attribute as `ENODATA`.
     (93, libc::ENODATA),
 ];
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 const TO_HOST_ONLY: &[(i32, i32)] = &[];
 
 /// A guest's `errno` as this host's.
@@ -331,6 +337,8 @@ impl Drop for Held {
 exports::exports! {
     functions {
         "_error" => error,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "__error" => error,
     }
 }
@@ -358,7 +366,7 @@ mod tests {
     /// platform, so an untranslated one is a different error rather than an
     /// unrecognised one.
     #[test]
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
     fn the_numbers_that_collide_are_translated() {
         assert_eq!(from_host(libc::EAGAIN), 35);
         assert_eq!(libc::EAGAIN, 11, "which is Darwin's EDEADLK");
@@ -367,6 +375,22 @@ mod tests {
         assert_eq!(libc::ENAMETOOLONG, 36, "which is Darwin's EINPROGRESS");
         assert_eq!(to_host(35), libc::EAGAIN);
         assert_eq!(to_host(60), libc::ETIMEDOUT);
+    }
+
+    /// FreeBSD shares Darwin's numbers up to `EOVERFLOW` and renumbers past it.
+    #[test]
+    #[cfg(target_os = "freebsd")]
+    fn the_numbers_past_eoverflow_are_translated() {
+        assert_eq!(from_host(libc::ECANCELED), 89);
+        assert_eq!(libc::ECANCELED, 85, "which is Darwin's EBADEXEC");
+        assert_eq!(from_host(libc::EILSEQ), 92);
+        assert_eq!(from_host(libc::EBADMSG), 94);
+        assert_eq!(from_host(libc::ENOLINK), 97);
+        assert_eq!(from_host(libc::EPROTO), 100);
+        assert_eq!(from_host(libc::ENOTCAPABLE), 107);
+        assert_eq!(libc::ENOTCAPABLE, 93, "which is Darwin's ENOATTR");
+        assert_eq!(to_host(89), libc::ECANCELED);
+        assert_eq!(to_host(107), libc::ENOTCAPABLE);
     }
 
     #[test]
@@ -396,7 +420,7 @@ mod tests {
     /// A host error with no Darwin name must not keep its number: Darwin's table
     /// is dense, so the number already names something else there.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn a_host_error_with_no_darwin_name_is_not_passed_through() {
         // `EL2NSYNC`, which is Darwin's `ENOTSUP` if passed along.
         assert_eq!(from_host(45), DARWIN_EINVAL);

@@ -5,7 +5,8 @@
 //! has to start it by hand; the subcommand exists for that launch, and for a
 //! person who wants to run one in the foreground or stop one.
 
-use std::ffi::OsString;
+use libc::os::ffi::OsStrExt;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -18,31 +19,33 @@ fn enabled() -> bool {
     )
 }
 
-/// The server directory for the prefix this process runs in.
-fn directory() -> PathBuf {
+/// The server directory for the prefix this process runs in, which is where
+/// the prefix's other rendezvous points live too.
+pub(crate) fn directory() -> PathBuf {
     let prefix = prefix::ns::current().map(|prefix| prefix.directory());
     server::location::directory_for(prefix)
 }
 
-/// Start a detached server for `directory`.
-///
-/// The child daemonizes itself and its first half exits at once, so waiting
-/// for it here costs nothing and leaves no zombie behind in a guest that
-/// never reaps children it did not make.
-fn launch(directory: &Path) -> std::io::Result<()> {
+/// Run this binary with `args`, as a subcommand that daemonizes itself.
+pub(crate) fn launch_detached(args: &[&OsStr]) -> std::io::Result<()> {
     let exe = darwin::exe::current()?;
-    let status = std::process::Command::new(exe)
-        .arg("server")
-        .arg("--directory")
-        .arg(directory)
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    match status.success() {
-        true => Ok(()),
-        false => Err(std::io::Error::other(format!("server launch {status}"))),
-    }
+        .stderr(std::process::Stdio::null());
+    starnix::process::start_detached(&mut command)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{} launch: {e}", args[0].display())))
+}
+
+/// Start a detached server for `directory`.
+fn launch(directory: &Path) -> std::io::Result<()> {
+    launch_detached(&[
+        "server".as_ref(),
+        "--directory".as_ref(),
+        directory.as_os_str(),
+    ])
 }
 
 /// Point this process at its prefix's server, unless guests are kept apart.
@@ -88,7 +91,8 @@ fn launchd_enabled() -> bool {
 /// `None` outside a prefix - the host's own `/sbin/launchd` is not this
 /// runtime's to start - and for a prefix whose base has none.
 fn init_for(directory: &Path) -> Option<server::daemon::Init> {
-    if !launchd_enabled() {
+    // launchd forks to start each of its jobs.
+    if !starnix::process::CAN_FORK || !launchd_enabled() {
         return None;
     }
     let prefix = prefix::ns::current()?;
@@ -103,8 +107,21 @@ fn init_for(directory: &Path) -> Option<server::daemon::Init> {
         args: vec!["run".into(), LAUNCHD.into()],
         current_dir: prefix::ns::host_path("/"),
         console: Some(prefix.console()),
-        ready: Some(prefix::ns::host_path(LAUNCHD_SOCKET)),
+        ready: Some(launchd_socket()),
     })
+}
+
+/// The host address launchd's control socket answers at: the short alias its
+/// `bind` went through when a deep prefix (a Flatpak's `~/.var/app/...`)
+/// pushes the file's own path past `sun_path`, which no `connect` can use.
+fn launchd_socket() -> PathBuf {
+    darwin::sockpath::to_host(LAUNCHD_SOCKET.as_bytes())
+        .ok()
+        .and_then(|host| {
+            let path = std::ffi::CStr::from_bytes_until_nul(&host.bytes).ok()?;
+            Some(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
+        })
+        .unwrap_or_else(|| prefix::ns::host_path(LAUNCHD_SOCKET))
 }
 
 /// How long a server outlives its last guest, from `ROSEMARY_SERVER_LINGER`.
@@ -116,21 +133,10 @@ fn linger() -> Duration {
         .map_or(server::daemon::DEFAULT_LINGER, Duration::from_secs_f64)
 }
 
-/// Leave the caller's session and process group, as a daemon does: a server
-/// started from a terminal must not die with it or take its signals.
-///
-/// Returns in the daemon only; the first half exits here.
-fn detach() {
-    // SAFETY: `setsid` and `fork` have no memory-safety preconditions; nothing
-    // in this process has started a thread yet.
-    unsafe {
-        libc::setsid();
-        match libc::fork() {
-            0 => {}
-            -1 => {}
-            _ => libc::_exit(0),
-        }
-    }
+/// Leave the caller's session, and the directory it was in.
+pub(crate) fn detach() {
+    // A daemon that could not is still the one that was asked for.
+    let _ = starnix::process::detach();
     let _ = std::env::set_current_dir("/");
 }
 
@@ -172,6 +178,9 @@ pub fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         directory,
         linger: linger(),
     };
+    if let Err(e) = starnix::process::set_name(c"Rosemary Server") {
+        eprintln!("could not set the process server name: {e}");
+    }
     match server::daemon::run(&options) {
         Ok(server::daemon::Outcome::Finished) => ExitCode::SUCCESS,
         // Somebody else won the race to start one, which is what was wanted.

@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod darwin {
     pub const PROT_NONE: i32 = 0x00;
@@ -40,6 +41,12 @@ pub mod darwin {
     pub const MS_DEACTIVATE: i32 = 0x0008;
     pub const MS_SYNC: i32 = 0x0010;
 }
+
+/// The end of the addresses a Mac ever gives a process mappings at, on either
+/// architecture: x86-64's lower canonical half, which also bounds arm64's
+/// `MACH_VM_MAX_ADDRESS`. Programs size tables by it; mimalloc's page map
+/// covers exactly this much.
+pub const USER_ADDRESS_END: u64 = 1 << 47;
 
 /// Whether `flags` asks for anonymous memory, in Darwin's spelling.
 ///
@@ -116,6 +123,105 @@ pub fn map_flags(flags: i32) -> i32 {
         );
         out
     }
+}
+
+/// Whether an anonymous mapping's `fd` asks for superpages, which xnu's `mmap`
+/// hands to `vm_map_enter` along with the tag, and which [`map_superpages`]
+/// answers in place of the host's `mmap`.
+/// `-1`, the usual anonymous `fd`, asks for nothing.
+pub fn wants_superpages(flags: i32, fd: i32) -> bool {
+    is_anonymous(flags) && fd != -1 && fd & crate::mach::local::VM_FLAGS_SUPERPAGE_MASK != 0
+}
+
+/// An anonymous `mmap` that [`wants_superpages`], with host protection `prot`.
+/// Answers the mapping, or `MAP_FAILED` with `errno` set as xnu's `mmap` sets
+/// it from `vm_map_enter`'s answer.
+pub fn map_superpages(
+    addr: *mut c_void,
+    len: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+) -> *mut c_void {
+    use crate::mach::kern::*;
+    use crate::mach::local::{self, Backing, VM_FLAGS_ANYWHERE, VM_FLAGS_OVERWRITE};
+
+    let page = starnix::system::page_size();
+    let fixed = flags & darwin::MAP_FIXED != 0;
+    let errno = match (len as u64).checked_next_multiple_of(page) {
+        _ if fixed && addr as u64 & (page - 1) != 0 => libc::EINVAL,
+        None | Some(0) => libc::EINVAL,
+        Some(length) => {
+            let (address, placement) = match fixed {
+                true => (addr as u64, VM_FLAGS_OVERWRITE),
+                false => (0, VM_FLAGS_ANYWHERE),
+            };
+            let backing = match flags & darwin::MAP_SHARED {
+                0 => Backing::Private,
+                _ => Backing::Shared,
+            };
+            let flags = placement | (fd & local::VM_FLAGS_SUPERPAGE_MASK);
+            let placed = local::superpage_length(flags, length)
+                .and_then(|length| local::place(address, length, 0, flags, backing, prot));
+            match placed {
+                Ok(placed) => return placed as *mut c_void,
+                Err(KERN_INVALID_ADDRESS | KERN_NO_SPACE) => libc::ENOMEM,
+                Err(KERN_PROTECTION_FAILURE) => libc::EACCES,
+                Err(_) => libc::EINVAL,
+            }
+        }
+    };
+    starnix::errno::set(errno);
+    libc::MAP_FAILED
+}
+
+/// Told that `[address, address + len)` is about to stop being readable -
+/// unmapped, or mapped or protected without `PROT_READ` - so the runtime can stop
+/// reading it first, as it may on another thread.
+pub type RevokeHook = fn(address: u64, len: u64);
+
+/// Told that `[address, address + len)` was just mapped or protected readable,
+/// with host protection `prot`.
+pub type RestoreHook = fn(address: u64, len: u64, prot: i32);
+
+static REVOKE: AtomicUsize = AtomicUsize::new(0);
+static RESTORE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the runtime's readability hooks. Both must be async-signal-safe:
+/// `vm_deallocate` from another task runs in a signal handler.
+pub fn set_readability_hooks(revoke: RevokeHook, restore: RestoreHook) {
+    REVOKE.store(revoke as usize, Ordering::Release);
+    RESTORE.store(restore as usize, Ordering::Release);
+}
+
+/// Run `change`, which leaves `[address, address + len)` with host protection
+/// `prot` when it succeeds, or unmapped when `prot` is `None`, telling the
+/// runtime's hooks before and after.
+pub fn changing<T>(
+    address: u64,
+    len: u64,
+    prot: Option<i32>,
+    change: impl FnOnce() -> T,
+    succeeded: impl FnOnce(&T) -> bool,
+) -> T {
+    let readable = prot.filter(|prot| prot & libc::PROT_READ != 0);
+    if readable.is_none()
+        && let hook @ 1.. = REVOKE.load(Ordering::Acquire)
+    {
+        // SAFETY: only ever stored from a `RevokeHook`.
+        let revoke = unsafe { std::mem::transmute::<usize, RevokeHook>(hook) };
+        revoke(address, len);
+    }
+    let out = change();
+    if let Some(prot) = readable
+        && succeeded(&out)
+        && let hook @ 1.. = RESTORE.load(Ordering::Acquire)
+    {
+        // SAFETY: only ever stored from a `RestoreHook`.
+        let restore = unsafe { std::mem::transmute::<usize, RestoreHook>(hook) };
+        restore(address, len, prot);
+    }
+    out
 }
 
 /// The host `PROT_*` bits for a guest's Darwin ones.
@@ -230,9 +336,12 @@ pub unsafe extern "C" fn mmap(
     fd: i32,
     off: i64,
 ) -> *mut c_void {
+    if wants_superpages(flags, fd) {
+        return map_superpages(addr, len, prot_flags(prot), flags, fd);
+    }
     // SAFETY: the caller's own arguments, with the protection and flags
     // rewritten into this host's spelling of the same request.
-    unsafe {
+    let map = || unsafe {
         libc::mmap(
             addr,
             len,
@@ -241,11 +350,29 @@ pub unsafe extern "C" fn mmap(
             map_fd(flags, fd),
             off as libc::off_t,
         )
+    };
+    match flags & darwin::MAP_FIXED {
+        0 => map(),
+        _ => changing(addr as u64, len as u64, Some(prot_flags(prot)), map, |&p| {
+            p != libc::MAP_FAILED
+        }),
     }
 }
 
+/// `int munmap(void *addr, size_t len)`
+///
+/// # Safety
+///
+/// The guest's own request.
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> i32 {
-    unsafe { libc::munmap(addr, len) }
+    // SAFETY: the caller's own range.
+    changing(
+        addr as u64,
+        len as u64,
+        None,
+        || unsafe { libc::munmap(addr, len) },
+        |&rc| rc == 0,
+    )
 }
 
 /// `int mprotect(void *addr, size_t len, int prot)`
@@ -254,8 +381,10 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> i32 {
 ///
 /// The guest's own request.
 pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32 {
+    let prot = prot_flags(prot);
     // SAFETY: the caller's own range, with the protection rewritten.
-    unsafe { libc::mprotect(addr, len, prot_flags(prot)) }
+    let protect = || unsafe { libc::mprotect(addr, len, prot) };
+    changing(addr as u64, len as u64, Some(prot), protect, |&rc| rc == 0)
 }
 
 /// `int madvise(void *addr, size_t len, int advice)`
@@ -315,7 +444,7 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, len: usize, flags: i32) -> i32
 // a flag word that diverges, so each is a genuine passthrough and is claimed as
 // one in `crate::passthrough`.
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "mmap" => mmap,
         "munmap" => munmap,
         "mprotect" => mprotect,
@@ -460,5 +589,23 @@ mod tests {
             assert_eq!(p.cast::<u8>().read(), 0xa5);
             libc::munmap(p, len);
         }
+    }
+
+    #[test]
+    fn a_misaligned_fixed_superpage_mapping_is_einval() {
+        let flags = darwin::MAP_PRIVATE | darwin::MAP_ANON | darwin::MAP_FIXED;
+        // `VM_FLAGS_SUPERPAGE_SIZE_2MB`.
+        let fd = 2 << 16;
+        assert!(wants_superpages(flags, fd));
+        assert!(!wants_superpages(flags, -1));
+        let p = map_superpages(
+            std::ptr::dangling_mut::<c_void>(),
+            2 << 20,
+            libc::PROT_READ,
+            flags,
+            fd,
+        );
+        assert_eq!(p, libc::MAP_FAILED);
+        assert_eq!(starnix::errno::get(), libc::EINVAL);
     }
 }

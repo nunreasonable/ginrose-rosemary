@@ -1,4 +1,4 @@
-//! `CMFormatDescription`, for H.264 video.
+//! `CMFormatDescription`, for video.
 //!
 //! The extensions dictionary carries what a decoder or a guest reads back: the
 //! `avcC` atom, and the VUI fields CoreMedia mirrors as CoreVideo attachment
@@ -30,6 +30,9 @@ const BRIDGE_INVALID_PARAMETER: i32 = -12712;
 /// `kCMFormatDescriptionBridgeError_IncompatibleFormatDescription`.
 const INCOMPATIBLE: i32 = -12716;
 const SUCCESS: i32 = 0;
+
+/// `kCFPropertyListImmutable`.
+const IMMUTABLE: u64 = 0;
 
 const VIDEO: u32 = u32::from_be_bytes(*b"vide");
 const AVC1: u32 = u32::from_be_bytes(*b"avc1");
@@ -118,6 +121,27 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
         "SMPTE_240M_1995",
     ),
     ("_kCMFormatDescriptionYCbCrMatrix_ITU_R_2020", "ITU_R_2020"),
+    // Colour descriptions.
+    ("_kCMFormatDescriptionColorPrimaries_DCI_P3", "DCI_P3"),
+    ("_kCMFormatDescriptionColorPrimaries_P3_D65", "P3_D65"),
+    (
+        "_kCMFormatDescriptionExtension_ContentLightLevelInfo",
+        "ContentLightLevelInfo",
+    ),
+    (
+        "_kCMFormatDescriptionExtension_MasteringDisplayColorVolume",
+        "MasteringDisplayColorVolume",
+    ),
+    ("_kCMFormatDescriptionTransferFunction_Linear", "Linear"),
+    (
+        "_kCMFormatDescriptionTransferFunction_SMPTE_ST_428_1",
+        "SMPTE_ST_428_1",
+    ),
+    ("_kCMFormatDescriptionTransferFunction_sRGB", "IEC_sRGB"),
+    (
+        "_kCMSampleBufferAttachmentKey_ResetDecoderBeforeDecoding",
+        "ResetDecoderBeforeDecoding",
+    ),
 ];
 
 /// `CMVideoDimensions`: eight bytes, returned in one register on both ABIs.
@@ -132,7 +156,7 @@ struct State {
     media_type: u32,
     subtype: u32,
     dimensions: Dimensions,
-    /// Owned; never null.
+    /// Owned, or null for a description created without any.
     extensions: CFTypeRef,
     /// In `avcC` order, sequence sets first, which is the order
     /// `CMVideoFormatDescriptionGetH264ParameterSetAtIndex` indexes.
@@ -142,8 +166,10 @@ struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        // SAFETY: the reference `create` made.
-        unsafe { corefoundation::api::CFRelease(self.extensions) };
+        if !self.extensions.is_null() {
+            // SAFETY: the reference the description was made with.
+            unsafe { corefoundation::api::CFRelease(self.extensions) };
+        }
     }
 }
 
@@ -351,6 +377,16 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         parameter_sets: sequence.into_iter().chain(picture).collect(),
         nal_length,
     };
+    // SAFETY: the caller's obligation.
+    unsafe { publish(state, out) }
+}
+
+/// Box `state` as a description and hand it to the caller.
+///
+/// # Safety
+///
+/// `out` is writable.
+unsafe fn publish(state: State, out: *mut CFTypeRef) -> i32 {
     let description = corefoundation::boxed::make(class(), state);
     if description.is_null() {
         return ALLOCATION_FAILED;
@@ -360,20 +396,40 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
     SUCCESS
 }
 
+/// The parameter sets and NAL length of the `avcC` atom among `extensions`,
+/// which is where CoreMedia reads them from for a description it was handed
+/// rather than one it built from the sets.
+fn avcc_sets(extensions: CFTypeRef) -> Option<(Vec<Vec<u8>>, u8)> {
+    if extensions.is_null() {
+        return None;
+    }
+    // SAFETY: dictionaries this crate copied; a lookup on anything else is null.
+    let record = unsafe {
+        let atoms = corefoundation::api::CFDictionaryGetValue(
+            extensions,
+            key("SampleDescriptionExtensionAtoms"),
+        );
+        if atoms.is_null() {
+            return None;
+        }
+        collections::data(corefoundation::api::CFDictionaryGetValue(
+            atoms,
+            key("avcC"),
+        ))?
+    };
+    h264::parse_avcc(record)
+}
+
 /// `OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef allocator,
 /// CMVideoCodecType codecType, int32_t width, int32_t height, CFDictionaryRef
-/// extensions, CMFormatDescriptionRef *formatDescriptionOut)`
+/// extensions, CMVideoFormatDescriptionRef *formatDescriptionOut)`
 ///
-/// The extensions are copied as given.
-///
-/// FIXME (ACCURACY): an `avcC` atom in `extensions` is not read back into
-/// H.264 parameter sets the way the parameter-set constructor's output is;
-/// a description made here has none, so a decoder session opened from it
-/// finds no decoder for AVC1 content. Tests exercise only that case so far.
+/// The extensions are deep-copied, so anything in them that is not a property
+/// list type fails the call.
 ///
 /// # Safety
 ///
-/// `extensions` is null or a dictionary, and `out` is writable.
+/// `out` is writable, and `extensions` is null or a CF object.
 pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
     _allocator: CFAllocatorRef,
     codec: u32,
@@ -385,34 +441,34 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
     if out.is_null() {
         return INVALID_PARAMETER;
     }
-    let extensions = match extensions.is_null() {
-        true => dictionary(Vec::new()),
-        // SAFETY: the caller's object, checked to be a dictionary first.
-        false => unsafe {
-            if collections::dictionary(extensions).is_none() {
-                return INVALID_PARAMETER;
-            }
-            corefoundation::api::CFDictionaryCreateCopy(std::ptr::null(), extensions)
+    let copy = match extensions.is_null() {
+        true => std::ptr::null(),
+        // SAFETY: the caller's obligation.
+        false => match unsafe {
+            corefoundation::propertylist::CFPropertyListCreateDeepCopy(
+                std::ptr::null(),
+                extensions,
+                IMMUTABLE,
+            )
+        } {
+            copy if copy.is_null() => return INVALID_PARAMETER,
+            copy => copy,
         },
     };
-    if extensions.is_null() {
-        return ALLOCATION_FAILED;
-    }
+    let (parameter_sets, nal_length) = match codec {
+        AVC1 => avcc_sets(copy).unwrap_or_default(),
+        _ => Default::default(),
+    };
     let state = State {
         media_type: VIDEO,
         subtype: codec,
         dimensions: Dimensions { width, height },
-        extensions,
-        parameter_sets: Vec::new(),
-        nal_length: 0,
+        extensions: copy,
+        parameter_sets,
+        nal_length: nal_length.into(),
     };
-    let description = corefoundation::boxed::make(class(), state);
-    if description.is_null() {
-        return ALLOCATION_FAILED;
-    }
     // SAFETY: the caller's obligation.
-    unsafe { *out = description };
-    SUCCESS
+    unsafe { publish(state, out) }
 }
 
 /// `OSStatus CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
@@ -489,9 +545,11 @@ pub unsafe extern "C" fn CMFormatDescriptionGetExtension(
     description: CFTypeRef,
     key: CFTypeRef,
 ) -> CFTypeRef {
-    match (state(description), key.is_null()) {
-        // SAFETY: our own dictionary, and a guest CF key.
-        (Some(s), false) => unsafe { corefoundation::api::CFDictionaryGetValue(s.extensions, key) },
+    match state(description) {
+        Some(s) if !key.is_null() && !s.extensions.is_null() => {
+            // SAFETY: our own dictionary, and a guest CF key.
+            unsafe { corefoundation::api::CFDictionaryGetValue(s.extensions, key) }
+        }
         _ => std::ptr::null(),
     }
 }
@@ -503,12 +561,13 @@ pub unsafe extern "C" fn CMFormatDescriptionEqual(a: CFTypeRef, b: CFTypeRef) ->
     let (Some(a), Some(b)) = (state(a), state(b)) else {
         return 0;
     };
-    // The extensions are made from the sets and NAL length alone, so these
-    // decide what comparing the dictionaries would.
+    // By value: two descriptions made alike hold two equal dictionaries.
+    // SAFETY: each is null or a property list the description copied or built.
+    let extensions = |s: &State| unsafe { corefoundation::propertylist::value_of(s.extensions) };
     let same = a.media_type == b.media_type
         && a.subtype == b.subtype
-        && a.parameter_sets == b.parameter_sets
-        && a.nal_length == b.nal_length;
+        && a.dimensions == b.dimensions
+        && extensions(a) == extensions(b);
     same as u8
 }
 
@@ -522,6 +581,7 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionGetDimensions(
 
 exports::exports! {
     functions {
+        "CMVideoFormatDescriptionCreate" => CMVideoFormatDescriptionCreate,
         "CMVideoFormatDescriptionCreateFromH264ParameterSets" => CMVideoFormatDescriptionCreateFromH264ParameterSets,
         "CMVideoFormatDescriptionGetH264ParameterSetAtIndex" => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         "CMVideoFormatDescriptionGetDimensions" => CMVideoFormatDescriptionGetDimensions,
@@ -667,6 +727,83 @@ mod tests {
                 corefoundation::api::CFRelease(d);
             }
         }
+    }
+
+    fn create_described(codec: u32, extensions: CFTypeRef) -> Result<CFTypeRef, i32> {
+        let mut out = std::ptr::null();
+        let status = unsafe {
+            CMVideoFormatDescriptionCreate(std::ptr::null(), codec, 640, 360, extensions, &mut out)
+        };
+        match status {
+            SUCCESS => Ok(out),
+            status => Err(status),
+        }
+    }
+
+    const VP09: u32 = u32::from_be_bytes(*b"vp09");
+
+    #[test]
+    fn creates_a_description_holding_a_copy_of_the_extensions() {
+        let atoms = dictionary(vec![(key("vpcC"), collections::new_data(vec![1; 12]))]);
+        let extensions = dictionary(vec![(key("SampleDescriptionExtensionAtoms"), atoms)]);
+        let d = create_described(VP09, extensions).expect("creates");
+        unsafe {
+            assert_eq!(CMFormatDescriptionGetMediaType(d), VIDEO);
+            assert_eq!(CMFormatDescriptionGetMediaSubType(d), VP09);
+            assert_eq!(
+                CMVideoFormatDescriptionGetDimensions(d),
+                Dimensions {
+                    width: 640,
+                    height: 360
+                }
+            );
+            let copy = CMFormatDescriptionGetExtensions(d);
+            assert_ne!(copy, extensions);
+            let value = corefoundation::propertylist::value_of;
+            assert_eq!(value(copy), value(extensions));
+            corefoundation::api::CFRelease(extensions);
+            corefoundation::api::CFRelease(d);
+        }
+    }
+
+    #[test]
+    fn creates_a_description_without_extensions() {
+        let d = create_described(VP09, std::ptr::null()).expect("creates");
+        unsafe {
+            assert!(CMFormatDescriptionGetExtensions(d).is_null());
+            assert!(extension(d, "FormatName").is_null());
+            corefoundation::api::CFRelease(d);
+        }
+    }
+
+    #[test]
+    fn reads_the_parameter_sets_of_a_handed_avcc_atom() {
+        let built = create(&[SPS_1080P_HIGH, PPS_1080P_HIGH], 2).unwrap();
+        let d = unsafe { create_described(AVC1, CMFormatDescriptionGetExtensions(built)) }
+            .expect("creates");
+        unsafe {
+            let (mut pointer, mut size, mut count, mut nal_length) = (std::ptr::null(), 0, 0, 0);
+            let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                d,
+                1,
+                &mut pointer,
+                &mut size,
+                &mut count,
+                &mut nal_length,
+            );
+            assert_eq!((status, count, nal_length), (SUCCESS, 2, 2));
+            assert_eq!(std::slice::from_raw_parts(pointer, size), PPS_1080P_HIGH);
+            corefoundation::api::CFRelease(built);
+            corefoundation::api::CFRelease(d);
+        }
+    }
+
+    #[test]
+    fn refuses_extensions_that_are_not_a_property_list() {
+        let format = create(&[SPS_1080P_HIGH, PPS_1080P_HIGH], 4).unwrap();
+        let extensions = dictionary(vec![(key("Description"), format)]);
+        assert_eq!(create_described(VP09, extensions), Err(INVALID_PARAMETER));
+        unsafe { corefoundation::api::CFRelease(extensions) };
     }
 
     #[test]

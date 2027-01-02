@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     )
     .unwrap();
     std::fs::write(app.join("Contents/Resources/message.txt"), "bundle data\n").unwrap();
-    std::os::unix::fs::symlink(&app, dir.join("Linked.app")).unwrap();
+    libc::os::fs::symlink(&app, dir.join("Linked.app")).unwrap();
     for (flags, identity) in [
         (&[][..], true),
         (&["--emulated"][..], true),
@@ -60,7 +60,10 @@ int main(int argc, char **argv) {
         let path = if identity {
             "Linked.app/".to_string()
         } else {
-            format!("/Volumes/Host{}/Linked.app", dir.display())
+            // Seen through a prefix, whose view of the host is the same but for `/`.
+            let guest = common::guest_spelling(&dir);
+            let host = guest.strip_prefix("/Volumes/Host").unwrap_or(&guest);
+            format!("/Volumes/Host{host}/Linked.app")
         };
         let output = command
             .current_dir(&dir)
@@ -238,9 +241,10 @@ fn bin_ls_agrees_with_the_hosts_own_ls() {
     }
     // A directory with entries of both kinds, and content that is stable while
     // the test runs - `ls` of anything shared would race with the rest of the
-    // system.
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ls-fixture");
-    let _ = std::fs::remove_dir_all(&dir);
+    // system. `-a` lists the parent too, so that is this test's own as well.
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ls-fixture");
+    let _ = std::fs::remove_dir_all(&parent);
+    let dir = parent.join("listed");
     std::fs::create_dir_all(dir.join("subdir")).expect("create fixture dir");
     for name in ["alpha", "beta", "gamma"] {
         std::fs::write(dir.join(name), name).expect("write fixture file");
@@ -258,7 +262,9 @@ fn bin_ls_agrees_with_the_hosts_own_ls() {
             .args(&args)
             .output()
             .expect("running the host's ls");
-        let (status, out, err) = run_guest("/bin/ls", &args);
+        // Without a prefix, where the guest sees the host's own files.
+        let (status, out, err) =
+            common::run_guest_env(&[("ROSEMARY_PREFIX", "off")], "/bin/ls", &args);
 
         assert_eq!(status, host.status.code(), "ls {args:?}: stderr: {err}");
         assert_eq!(
@@ -330,7 +336,7 @@ fn the_guest_loads_an_intel_dylib_of_its_own_and_calls_into_it() {
 /// must dispatch that call through [`rosemary::Native`] instead.
 #[test]
 fn the_native_guest_loads_a_dylib_and_runs_its_constructor() {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(target_arch = "x86_64") || !common::HAS_NATIVE_BACKEND {
         skip!("the x86-64 fixture is not native on this host")
     }
     let Some(path) = common::dlopen_fixture() else {
@@ -350,7 +356,7 @@ fn the_native_guest_loads_a_dylib_and_runs_its_constructor() {
 /// Native only - the emulated backend keeps every image.
 #[test]
 fn the_last_dlclose_of_a_native_image_finalizes_and_unloads_it() {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(target_arch = "x86_64") || !common::HAS_NATIVE_BACKEND {
         skip!("the x86-64 fixture is not native on this host")
     }
     let Some(path) = common::dlclose_fixture() else {
@@ -396,7 +402,9 @@ fn a_dynamically_loaded_image_runs_the_same_bridged_and_exited() {
     assert_eq!(fast_out, slow_out);
 }
 
+// Windows keeps one of a file's permission bits.
 #[test]
+#[cfg(unix)]
 fn the_mode_a_guest_opens_with_is_the_mode_the_file_gets() {
     let Some(path) = common::open_fixture() else {
         skip!("cannot build x86_64 fixtures")
@@ -407,8 +415,22 @@ fn the_mode_a_guest_opens_with_is_the_mode_the_file_gets() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a directory the guest can write to");
 
-        let (status, out, err) = run_guest_with(extra, &path, &[dir.to_str().unwrap()]);
-        assert_eq!(status, Some(0), "stdout: {out:?} stderr: {err}");
+        // Without a prefix, where the guest's files are the host's own.
+        let output = common::driver_command()
+            .env("ROSEMARY_PREFIX", "off")
+            .arg("run")
+            .args(extra)
+            .arg(&path)
+            .arg(&dir)
+            .output()
+            .expect("running the driver");
+        let out = String::from_utf8_lossy(&output.stdout);
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout: {out:?} stderr: {err}"
+        );
         // `sem 110`: the semaphore was created holding exactly the two the
         // guest asked for, which is the pair of optional arguments a variadic
         // callee would have looked for on the stack.
@@ -423,10 +445,11 @@ fn the_mode_a_guest_opens_with_is_the_mode_the_file_gets() {
     }
 }
 
+#[cfg(unix)]
 /// A file's permission bits, as the guest's `umask(0)` left them.
 fn mode_of(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
+    use libc::os::fs::PermissionsExt;
+    libc::os::fs::metadata(path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .permissions()
         .mode()

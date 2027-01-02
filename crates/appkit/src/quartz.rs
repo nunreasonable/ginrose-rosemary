@@ -87,6 +87,8 @@ pub(crate) struct GState {
     pub font_size: f64,
     pub text_mode: i32,
     pub pattern_phase: (f64, f64),
+    /// `NSSetFocusRingStyle`'s placement, while drawing makes a focus ring.
+    pub focus_ring: Option<crate::focus_ring::Placement>,
 }
 
 impl Default for GState {
@@ -114,6 +116,7 @@ impl Default for GState {
             font_size: 0.0,
             text_mode: 0,
             pattern_phase: (0.0, 0.0),
+            focus_ring: None,
         }
     }
 }
@@ -126,6 +129,36 @@ pub(crate) struct State {
     /// Storage the context allocated because the caller passed none, which
     /// `data` points into; held only to keep it alive.
     _storage: Option<Vec<u8>>,
+    /// The caller's storage and who to tell once the context lets go of it.
+    pub(crate) release: Option<ReleaseData>,
+    /// Open transparency layers, innermost last; drawing goes to that one.
+    layers: Vec<Layer>,
+}
+
+/// What is drawn between `CGContextBeginTransparencyLayer` and its end,
+/// composited as one.
+struct Layer {
+    /// Taken while something draws into it.
+    pixels: Option<sk::Pixmap>,
+    /// Device pixels beyond which the layer is discarded, for `...WithRect`.
+    bounds: Option<sk::IntRect>,
+    /// How many states were saved before the layer's own.
+    depth: usize,
+}
+
+/// `CGBitmapContextReleaseDataCallback` and its arguments, run when dropped.
+pub(crate) struct ReleaseData {
+    pub callback: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    pub info: *mut c_void,
+    pub data: *mut c_void,
+}
+
+impl Drop for ReleaseData {
+    fn drop(&mut self) {
+        let callback = self.callback;
+        // SAFETY: the guest's callback, with the arguments it registered.
+        unsafe { darwin::call_as_darwin!(callback(self.info, self.data)) };
+    }
 }
 
 impl State {
@@ -135,6 +168,8 @@ impl State {
             saved: Vec::new(),
             path: Elements::default(),
             _storage: storage,
+            release: None,
+            layers: Vec::new(),
         }
     }
 }
@@ -290,12 +325,58 @@ pub(crate) fn render(
     context: CFTypeRef,
     op: impl FnOnce(&mut sk::PixmapMut, &Frame) -> Option<sk::IntRect>,
 ) {
+    let Some(state) = state_of(context) else {
+        return;
+    };
+    let Some(placement) = state.current.focus_ring else {
+        return render_into(context, op);
+    };
+    let state = state.current.clone();
+    render_into(context, |pixmap, frame| {
+        let mut drawn = sk::Pixmap::new(pixmap.width(), pixmap.height())?;
+        let touched = op(&mut drawn.as_mut(), frame)?;
+        let color = focus_ring_color(frame.swap)?;
+        let clip = clip_for(&state, pixmap.width(), pixmap.height());
+        crate::focus_ring::composite(pixmap, &drawn, touched, placement, color, frame.scale, clip)
+    });
+}
+
+/// `keyboardFocusIndicatorColor`, premultiplied, in the target's order.
+fn focus_ring_color(swap: bool) -> Option<[u8; 4]> {
+    let (r, g, b, a) = crate::color::named_components("keyboardFocusIndicatorColor")?;
+    let byte = |v: f64| (v.clamp(0.0, 1.0) * a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let alpha = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(match swap {
+        true => [byte(b), byte(g), byte(r), alpha],
+        false => [byte(r), byte(g), byte(b), alpha],
+    })
+}
+
+/// Run `op` on the context's pixels, or on its innermost transparency layer.
+fn render_into(
+    context: CFTypeRef,
+    op: impl FnOnce(&mut sk::PixmapMut, &Frame) -> Option<sk::IntRect>,
+) {
     let Some(ctx) = context_of(context) else {
         return;
     };
     let Some(frame) = frame_of(context) else {
         return;
     };
+    if let Some(state) = state_of(context)
+        && let Some(layer) = state.layers.last_mut()
+    {
+        let Some(mut pixels) = layer.pixels.take() else {
+            return;
+        };
+        if (pixels.width(), pixels.height()) == (frame.width, frame.height) {
+            op(&mut pixels.as_mut(), &frame);
+        }
+        if let Some(layer) = state_of(context).and_then(|state| state.layers.last_mut()) {
+            layer.pixels = Some(pixels);
+        }
+        return;
+    }
     if ctx.focus {
         crate::backing::draw_focused(|pixels, width, height| {
             let mut pixmap = sk::PixmapMut::from_bytes(pixels, width, height)?;
@@ -950,6 +1031,18 @@ pub(crate) fn draw_pixels(
         return;
     };
     let state = state.current.clone();
+    draw_pixels_in(context, state, rect, width, height, bgra);
+}
+
+/// [`draw_pixels`] as if `state` were the context's.
+fn draw_pixels_in(
+    context: CFTypeRef,
+    state: GState,
+    rect: NSRect,
+    width: usize,
+    height: usize,
+    bgra: Vec<u8>,
+) {
     let rect = standard(rect);
     let Some(path) = rect_path(rect) else {
         return;
@@ -1044,7 +1137,8 @@ pub(crate) fn clear(context: CFTypeRef, rect: NSRect) {
     let Some(path) = rect_path(standard(rect)) else {
         return;
     };
-    render(context, |pixmap, frame| {
+    // Clearing draws no shape for a focus ring to surround.
+    render_into(context, |pixmap, frame| {
         let paint = sk::Paint {
             shader: sk::Shader::SolidColor(sk::Color::TRANSPARENT),
             blend_mode: sk::BlendMode::Clear,
@@ -1218,6 +1312,7 @@ pub(crate) fn draw_glyphs(
     // Into base space, which is where a context's paths are drawn from.
     let to_base = state.current.text_matrix.then(state.current.ctm);
     let to_device = frame_of(context).map(|frame| frame.base);
+    let color = face.has_color_glyphs();
     let mut path = Elements::default();
     for (glyph, (x, y)) in glyphs.iter().zip(positions) {
         let at = CGAffineTransform {
@@ -1230,6 +1325,19 @@ pub(crate) fn draw_glyphs(
         let mut at = at.then(to_base);
         if let Some(base) = to_device {
             (at.tx, at.ty) = row_aligned_origin((at.tx, at.ty), at, base);
+        }
+        if color {
+            // Pictures ignore the drawing mode's colours, as Core Graphics' do.
+            if mode != TEXT_INVISIBLE
+                && let Some(state) = state_of(context)
+            {
+                let mut state = state.current.clone();
+                state.ctm = at;
+                let pixels = f64::from(units) * at.then(to_device.unwrap_or(IDENTITY)).d.abs();
+                if draw_glyph_image(context, state, face, *glyph, pixels) {
+                    continue;
+                }
+            }
         }
         crate::cgpath::glyph_outline(face.face(), *glyph, at, &mut path);
     }
@@ -1247,6 +1355,46 @@ pub(crate) fn draw_glyphs(
     if mode >= 4 {
         clip(context, &path, sk::FillRule::Winding);
     }
+}
+
+/// `kCGTextInvisible`.
+const TEXT_INVISIBLE: i32 = 3;
+
+/// Draw the picture that is `glyph`, with `state`'s transform mapping font
+/// units, at about `pixels` device pixels per em; false if it is an outline.
+fn draw_glyph_image(
+    context: CFTypeRef,
+    state: GState,
+    face: &crate::fonts::LoadedFace,
+    glyph: u16,
+    pixels: f64,
+) -> bool {
+    let pixels = pixels.ceil().clamp(1.0, f64::from(u16::MAX)) as u16;
+    let Some(image) = crate::fonts::glyph_image(face.face(), glyph, pixels) else {
+        return false;
+    };
+    let Some(bitmap) = crate::raster::decode(image.data) else {
+        return false;
+    };
+    let mut bgra = bitmap.premultiplied_bgra();
+    if image.mirrored {
+        for row in bgra.chunks_exact_mut(bitmap.bytes_per_row()) {
+            row.as_chunks_mut::<4>().0.reverse();
+        }
+    }
+    let rect = NSRect {
+        origin: NSPoint {
+            x: image.x,
+            y: image.y,
+        },
+        size: NSSize {
+            width: image.width,
+            height: image.height,
+        },
+    };
+    let (width, height) = (bitmap.width as usize, bitmap.height as usize);
+    draw_pixels_in(context, state, rect, width, height, bgra);
+    true
 }
 
 /// A glyph origin in base space, moved down onto the device pixel row below
@@ -1337,4 +1485,79 @@ mod tests {
         };
         assert_eq!(row_aligned_origin((3.3, 10.4), rotated, base), (3.3, 10.4));
     }
+}
+
+/// `CGContextBeginTransparencyLayer` and its `WithRect` form: drawing goes to
+/// a transparent layer until the matching end, under a saved state whose
+/// alpha, blend mode and focus ring are reset, as Quartz resets them.
+pub(crate) fn begin_layer(context: CFTypeRef, rect: Option<NSRect>) {
+    let Some(frame) = frame_of(context) else {
+        return;
+    };
+    let Some(state) = state_of(context) else {
+        return;
+    };
+    let Some(pixels) = sk::Pixmap::new(frame.width, frame.height) else {
+        return;
+    };
+    let to_device = state.current.ctm.then(frame.base).sk();
+    let bounds = rect.and_then(|rect| {
+        let device = rect_path(standard(rect))?.transform(to_device)?;
+        device.bounds().round_out()
+    });
+    state.layers.push(Layer {
+        pixels: Some(pixels),
+        bounds,
+        depth: state.saved.len(),
+    });
+    state.saved.push(state.current.clone());
+    state.current.alpha = 1.0;
+    state.current.blend = sk::BlendMode::SourceOver;
+    state.current.focus_ring = None;
+}
+
+/// `CGContextEndTransparencyLayer`: the layer composited through the state it
+/// began under, which is restored.
+pub(crate) fn end_layer(context: CFTypeRef) {
+    let Some(state) = state_of(context) else {
+        return;
+    };
+    let Some(layer) = state.layers.pop() else {
+        eprintln!("rosemary: appkit: CGContextEndTransparencyLayer with no layer open");
+        return;
+    };
+    state.saved.truncate(layer.depth + 1);
+    if let Some(began) = state.saved.pop() {
+        state.current = began;
+    }
+    let Some(pixels) = layer.pixels else {
+        return;
+    };
+    let current = state.current.clone();
+    render(context, |pixmap, _frame| {
+        if (pixmap.width(), pixmap.height()) != (pixels.width(), pixels.height()) {
+            return None;
+        }
+        let whole = sk::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?;
+        let area = match layer.bounds {
+            Some(bounds) => whole.intersect(&bounds)?,
+            None => whole,
+        };
+        let part = pixels.clone_rect(area)?;
+        let paint = sk::PixmapPaint {
+            opacity: current.alpha as f32,
+            blend_mode: current.blend,
+            quality: sk::FilterQuality::Nearest,
+        };
+        let clip = clip_for(&current, pixmap.width(), pixmap.height());
+        pixmap.draw_pixmap(
+            area.x(),
+            area.y(),
+            part.as_ref(),
+            &paint,
+            sk::Transform::identity(),
+            clip,
+        );
+        Some(area)
+    });
 }

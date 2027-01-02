@@ -106,10 +106,11 @@ pub fn check_in(path: &str, argv: Vec<Vec<u8>>) {
     });
     let checked_in = server::client::check_in(checkin);
     crate::credentials::start(checked_in, setid);
+    crate::mach::control::start();
 }
 
 /// This process, described without the server.
-fn me() -> Option<Process> {
+pub fn me() -> Option<Process> {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
     let host = starnix::process::process(host_self())?;
     let (path, argv) = match ME.get() {
@@ -199,6 +200,17 @@ pub fn threads(pid: i32) -> Option<Vec<Thread>> {
     }
 }
 
+/// One of `pid`'s threads.
+pub fn thread(pid: i32, tid: i32) -> Option<Thread> {
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
+    match host_pid(pid) == host_self() {
+        true => starnix::process::thread(host_self(), tid),
+        false => server::client::threads(pid)?
+            .into_iter()
+            .find(|thread| thread.tid == tid),
+    }
+}
+
 /// Whether `pid` is a guest process this one may hold a task port for.
 pub fn visible(pid: i32) -> bool {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
@@ -235,11 +247,15 @@ pub fn name_thread(name: &str) {
 /// anything, which a daemonising child usually does not.
 unsafe extern "C" fn fork() -> libc::pid_t {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
+    let threads = starnix::process::threads(starnix::process::me()).map_or(0, |t| t.len());
     // SAFETY: the host's `fork`; the server's lock is held across it by the
     // client's own `pthread_atfork` handlers.
     let child = unsafe { libc::fork() };
     if child == 0 {
         server::client::forked();
+        crate::dispatch::forked(threads);
+        crate::mach::handoff::forked();
+        crate::mach::control::start();
     }
     child
 }
@@ -386,6 +402,9 @@ const _: () = {
     assert!(offset_of!(Eproc, e_login) == 616 - 296);
     assert!(size_of::<KinfoProc>() == 648);
 };
+
+/// The size of one record [`select`] returns.
+pub(crate) const KINFO_PROC_LEN: usize = size_of::<KinfoProc>();
 
 /// `p_flag` bits.
 const P_CONTROLT: i32 = 0x0000_0002;
@@ -549,8 +568,10 @@ pub fn select(selector: i32, argument: Option<i32>) -> Option<Vec<u8>> {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fork" => fork,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "getpid" => getpid,
         "getppid" => getppid,
         "reboot" => reboot,

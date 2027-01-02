@@ -4,17 +4,20 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 
 const NOFOLLOW: i32 = 0x0001;
+#[cfg(any(not(target_os = "macos"), test))]
 const CREATE: i32 = 0x0002;
+#[cfg(not(target_os = "macos"))]
 const REPLACE: i32 = 0x0004;
+#[cfg(any(target_os = "linux", windows))]
 const ENOATTR: i32 = 93;
 
 /// Whether this host's `errno` means the attribute named is not on the file.
 ///
 /// Linux has no `ENOATTR` and reports a missing attribute as `ENODATA`.
 pub(crate) fn is_absent(errno: i32) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     return errno == libc::ENODATA;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     return errno == libc::ENOATTR;
 }
 
@@ -24,7 +27,7 @@ pub(crate) fn is_absent(errno: i32) -> bool {
 /// on STREAM"). From these calls it can only mean the attribute is absent, so
 /// it is reported as Darwin's number for that - the one a guest compares
 /// against. The host slot keeps `ENODATA`, so [`is_absent`] still answers.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn absent_as_enoattr<T: Copy + PartialOrd + From<i8>>(rc: T) -> T {
     if rc < T::from(0) && is_absent(crate::errno::get()) {
         crate::errno::set_guest(ENOATTR);
@@ -33,7 +36,7 @@ fn absent_as_enoattr<T: Copy + PartialOrd + From<i8>>(rc: T) -> T {
 }
 
 /// Elsewhere the host has its own number, which [`crate::errno`] maps.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn absent_as_enoattr<T>(rc: T) -> T {
     rc
 }
@@ -52,7 +55,7 @@ enum File {
 /// terms - a count and `errno`, `ERANGE` for a buffer too small, `ENOATTR` for
 /// an attribute that is not there. Putting the name in the user namespace, and
 /// getting it back out, happens inside.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod host {
     use std::ffi::{CStr, CString, c_char, c_void};
 
@@ -523,6 +526,46 @@ unsafe fn get(
     }
 }
 
+/// The guest's attribute `name` on the guest's `path`, for the framework
+/// crates; `None` when it is absent or cannot be read.
+pub fn read(path: &CStr, name: &CStr) -> Option<Vec<u8>> {
+    // SAFETY: two NUL-terminated strings, and a null buffer of size zero.
+    let size = unsafe { getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+    let mut value = vec![0u8; usize::try_from(size).ok()?];
+    // SAFETY: as above, with a buffer of the size just asked for.
+    let got = unsafe {
+        getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    value.truncate(usize::try_from(got).ok()?);
+    Some(value)
+}
+
+/// Set the guest's attribute `name` on the guest's `path` to `value`.
+pub fn write(path: &CStr, name: &CStr, value: &[u8]) -> std::io::Result<()> {
+    // SAFETY: two NUL-terminated strings and `value.len()` readable bytes.
+    let rc = unsafe {
+        setxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    match rc {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// `int setxattr(const char *, const char *, const void *, size_t, u_int32_t, int)`
 ///
 /// # Safety
@@ -768,6 +811,61 @@ pub(crate) unsafe fn set_on_host(
     absent_as_enoattr(rc)
 }
 
+/// Read the attribute the guest calls `name` from the file at the *host* path
+/// `path` into `value`: for a call that has already found the file, such as
+/// `getattrlist` reading Finder info. Answers as `getxattr` does.
+///
+/// # Safety
+///
+/// `path` and `name` are NUL-terminated.
+pub(crate) unsafe fn get_on_host(
+    path: &CStr,
+    name: &CStr,
+    value: &mut [u8],
+    nofollow: bool,
+) -> isize {
+    let Some(host) = (unsafe { host_name(name.as_ptr()) }) else {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    };
+    let options = if nofollow { NOFOLLOW } else { 0 };
+    let file = File::Path(path.as_ptr(), nofollow);
+    // SAFETY: the caller's path, and a buffer of the length given.
+    unsafe {
+        get(
+            file,
+            &host,
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            options,
+        )
+    }
+}
+
+/// [`get_on_host`] for the file open on `fd`.
+///
+/// # Safety
+///
+/// `name` is NUL-terminated.
+pub(crate) unsafe fn get_on_fd(fd: libc::c_int, name: &CStr, value: &mut [u8]) -> isize {
+    let Some(host) = (unsafe { host_name(name.as_ptr()) }) else {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    };
+    // SAFETY: a descriptor, and a buffer of the length given.
+    unsafe {
+        get(
+            File::Fd(fd),
+            &host,
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    }
+}
+
 /// [`set_on_host`] for the file open on `fd`: the descriptor itself, so the
 /// attribute lands on that file whatever it is now called.
 ///
@@ -828,7 +926,7 @@ unsafe fn host_file(path: *const c_char) -> Option<CString> {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getxattr" => getxattr,
         "setxattr" => setxattr,
         "removexattr" => removexattr,
@@ -850,12 +948,12 @@ mod tests {
     #[test]
     fn a_guest_name_is_put_in_this_hosts_namespace() {
         let host = host::name(c"org.chromium.crashpad.database.initialized").expect("a valid name");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(
             host.to_str().unwrap(),
             "user.org.chromium.crashpad.database.initialized"
         );
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         assert_eq!(
             host.to_str().unwrap(),
             "org.chromium.crashpad.database.initialized"
@@ -865,7 +963,7 @@ mod tests {
     /// A name that already reads as one of Linux's namespaces is left alone, so
     /// that it still round trips to itself.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn a_name_already_in_a_host_namespace_is_not_prefixed_twice() {
         assert_eq!(
             host::name(c"user.thing").unwrap().to_str().unwrap(),
@@ -884,7 +982,7 @@ mod tests {
     /// attributes, which is a property of the host and not of this code.
     #[test]
     fn an_attribute_round_trips_in_the_guests_spelling() {
-        let path = std::env::temp_dir().join(format!("rosemary-xattr-{}", std::process::id()));
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-xattr-{}", std::process::id()));
         std::fs::write(&path, b"x").expect("a scratch file");
         let c = CString::new(path.to_str().unwrap()).unwrap();
 
@@ -941,8 +1039,8 @@ mod tests {
     /// `libcopyfile` copies attributes through.
     #[test]
     fn an_attribute_round_trips_through_a_descriptor() {
-        use std::os::fd::AsRawFd;
-        let path = std::env::temp_dir().join(format!("rosemary-fxattr-{}", std::process::id()));
+        use libc::os::fd::AsRawFd;
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-fxattr-{}", std::process::id()));
         let file = std::fs::File::create(&path).expect("a scratch file");
         let _ = std::fs::remove_file(&path);
         let fd = file.as_raw_fd();
@@ -971,9 +1069,15 @@ mod tests {
             );
             assert_eq!((got, value[0]), (1, b'7'));
 
-            let mut names = [0u8; 64];
+            // The host may hold attributes of its own, such as macOS's provenance.
+            let mut names = [0u8; 256];
             let listed = flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0);
-            assert_eq!(&names[..listed as usize], b"com.example.tag\0");
+            assert!(listed > 0);
+            assert!(
+                names[..listed as usize]
+                    .split_inclusive(|&byte| byte == 0)
+                    .any(|listed| listed == b"com.example.tag\0")
+            );
 
             assert_eq!(fremovexattr(fd, name.as_ptr(), 0), 0);
             assert_eq!(
@@ -987,7 +1091,7 @@ mod tests {
     /// it - on Linux it is `ENODATA`, which the guest would read as 96.
     #[test]
     fn a_missing_attribute_is_enoattr() {
-        let path = std::env::temp_dir().join(format!("rosemary-noattr-{}", std::process::id()));
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-noattr-{}", std::process::id()));
         std::fs::write(&path, b"x").expect("a scratch file");
         let c = CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: a path and name this test owns.

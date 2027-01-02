@@ -1,12 +1,19 @@
 use core::ffi::c_void;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::shims::bind;
+use crate::shims::host::builtin_or_host;
 
 /// `CFRunLoopSourceContext`: ten words, with `perform` last.
 const SOURCE_CONTEXT_WORDS: usize = 10;
+/// `CFRunLoopSourceContext1`, a Mach port's: nine words, with `getPort` and
+/// `perform` in place of `schedule`, `cancel` and `perform`.
+const PORT_SOURCE_CONTEXT_WORDS: usize = 9;
+/// The `version` that says a source context is a Mach port's.
+const PORT_SOURCE_VERSION: u64 = 1;
+/// Every context structure starts with `version` and `info`; the rest are callbacks.
+const FIRST_CALLBACK: usize = 2;
 /// Where `perform` sits in it.
 const PERFORM: usize = 9;
 /// Where `version` sits, which decides whether this runtime can serve it at all.
@@ -30,6 +37,24 @@ fn read_words(symbol: &str, va: u64, words: usize, mem: &dyn GuestMemory) -> Res
         .collect()
 }
 
+/// The guest's context structure at `va` with every callback in it callable by
+/// the host's CoreFoundation, which copies the structure it is given.
+fn host_context(
+    symbol: &str,
+    va: u64,
+    words: usize,
+    mem: &dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<Vec<u64>> {
+    let mut words = read_words(symbol, va, words, mem)?;
+    for callback in words.iter_mut().skip(FIRST_CALLBACK) {
+        if *callback != 0 {
+            *callback = callbacks.substitute(symbol, *callback)?;
+        }
+    }
+    Ok(words)
+}
+
 /// A structure this runtime built for the host to read, kept alive forever.
 ///
 /// Leaked deliberately. `CFRunLoopSourceCreate` copies what it is given, but a
@@ -43,13 +68,23 @@ fn leak(words: Vec<u64>) -> u64 {
 /// `CFRunLoopSourceRef CFRunLoopSourceCreate(CFAllocatorRef, CFIndex, CFRunLoopSourceContext *)`
 pub fn run_loop_source_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let context_va = ctx.rdx;
+    let context_va = ctx.arg(2);
     if context_va == 0 {
-        return forward(symbol, ctx, &[ctx.rdi, ctx.rsi, 0]);
+        let args = [ctx.arg(0), ctx.arg(1), 0];
+        return forward(symbol, ctx, &args);
+    }
+    if !crate::frameworks::using_builtin() {
+        let count = match mem.read_u64(context_va, symbol)? {
+            PORT_SOURCE_VERSION => PORT_SOURCE_CONTEXT_WORDS,
+            _ => SOURCE_CONTEXT_WORDS,
+        };
+        let words = host_context(symbol, context_va, count, &*mem, callbacks)?;
+        let args = [ctx.arg(0), ctx.arg(1), words.as_ptr() as u64];
+        return forward(symbol, ctx, &args);
     }
     let mut words = read_words(symbol, context_va, SOURCE_CONTEXT_WORDS, &*mem)?;
     // A version-1 source is a mach port. Refused here rather than in
@@ -62,7 +97,8 @@ pub fn run_loop_source_create(
     }
     words[PERFORM] = callbacks.substitute(symbol, words[PERFORM])?;
     let host_context = leak(words);
-    forward(symbol, ctx, &[ctx.rdi, ctx.rsi, host_context])
+    let args = [ctx.arg(0), ctx.arg(1), host_context];
+    forward(symbol, ctx, &args)
 }
 
 /// `CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef, CFAbsoluteTime, CFTimeInterval,
@@ -75,7 +111,7 @@ pub fn run_loop_source_create(
 /// runtime must not call.
 pub fn run_loop_timer_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -83,11 +119,18 @@ pub fn run_loop_timer_create(
     // context on the stack is not how SysV lays this out: `CFAllocatorRef`,
     // `CFOptionFlags`, `CFIndex`, the callback and the context are the five
     // integer arguments, so they are rdi, rsi, rdx, rcx, r8.
-    let (allocator, flags, order) = (ctx.rdi, ctx.rsi, ctx.rdx);
-    let callback = callbacks.substitute(symbol, ctx.rcx)?;
-    let context_va = ctx.r8;
+    let (allocator, flags, order) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
+    let callback = callbacks.substitute(symbol, ctx.arg(3))?;
+    let context_va = ctx.arg(4);
     let host_context = match context_va {
         0 => 0,
+        va if !crate::frameworks::using_builtin() => leak(host_context(
+            symbol,
+            va,
+            TIMER_CONTEXT_WORDS,
+            &*mem,
+            callbacks,
+        )?),
         va => {
             let mut words = read_words(symbol, va, TIMER_CONTEXT_WORDS, &*mem)?;
             // The retain, release and description slots are guest code this
@@ -99,14 +142,10 @@ pub fn run_loop_timer_create(
             leak(words)
         }
     };
-    let fire_date = f64::from_bits(ctx.xmm[0][0]);
-    let interval = f64::from_bits(ctx.xmm[1][0]);
-    let host = crate::frameworks::symbol(crate::darwin_name(symbol)).ok_or(
-        crate::abi::AbiError::Unsatisfied {
-            symbol: symbol.to_string(),
-        },
-    )?;
-    // SAFETY: `host` is this tree's `CFRunLoopTimerCreate`, called with the
+    let fire_date = f64::from_bits(ctx.vector(0)[0]);
+    let interval = f64::from_bits(ctx.vector(1)[0]);
+    let host = builtin_or_host(symbol)?;
+    // SAFETY: `host` is CoreFoundation's `CFRunLoopTimerCreate`, called with the
     // prototype above; `callback` is a trampoline and `host_context` is this
     // runtime's own memory.
     let result = unsafe {
@@ -122,7 +161,7 @@ pub fn run_loop_timer_create(
             host_context,
         )
     };
-    ctx.rax = result;
+    ctx.set_ret(result);
     Ok(())
 }
 
@@ -133,13 +172,25 @@ pub fn run_loop_timer_create(
 /// it is passed as null rather than as an address the host cannot run.
 pub fn allocator_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let context_va = ctx.rsi;
+    let context_va = ctx.arg(1);
     if context_va == 0 {
-        return forward(symbol, ctx, &[ctx.rdi, 0, 0]);
+        let args = [ctx.arg(0), 0, 0];
+        return forward(symbol, ctx, &args);
+    }
+    if !crate::frameworks::using_builtin() {
+        let words = host_context(
+            symbol,
+            context_va,
+            ALLOCATOR_CONTEXT_WORDS,
+            &*mem,
+            callbacks,
+        )?;
+        let args = [ctx.arg(0), words.as_ptr() as u64, 0];
+        return forward(symbol, ctx, &args);
     }
     let words = read_words(symbol, context_va, ALLOCATOR_CONTEXT_WORDS, &*mem)?;
     let mut host_context = [0u64; ALLOCATOR_CONTEXT_WORDS];
@@ -147,17 +198,14 @@ pub fn allocator_create(
     host_context[ALLOCATOR_DEALLOCATE] =
         callbacks.substitute(symbol, words[ALLOCATOR_DEALLOCATE])?;
     let host_context_va = host_context.as_ptr() as usize as u64;
-    forward(symbol, ctx, &[ctx.rdi, host_context_va, 0])
+    let args = [ctx.arg(0), host_context_va, 0];
+    forward(symbol, ctx, &args)
 }
 
-/// Call this tree's own implementation with the three integer arguments given.
-fn forward(symbol: &str, ctx: &mut RegisterContext, args: &[u64; 3]) -> Result<()> {
-    let host = crate::frameworks::symbol(crate::darwin_name(symbol)).ok_or(
-        crate::abi::AbiError::Unsatisfied {
-            symbol: symbol.to_string(),
-        },
-    )?;
-    // SAFETY: `host` is this tree's own entry point for `symbol`, whose first
+/// Call CoreFoundation's implementation with the three integer arguments given.
+fn forward(symbol: &str, ctx: &mut dyn GuestContext, args: &[u64; 3]) -> Result<()> {
+    let host = builtin_or_host(symbol)?;
+    // SAFETY: `host` is CoreFoundation's entry point for `symbol`, whose first
     // three parameters are integers; the third is a structure in this runtime's
     // memory.
     let result = unsafe {
@@ -165,7 +213,7 @@ fn forward(symbol: &str, ctx: &mut RegisterContext, args: &[u64; 3]) -> Result<(
             core::mem::transmute(host as usize as *const c_void);
         f(args[0], args[1], args[2])
     };
-    ctx.rax = result;
+    ctx.set_ret(result);
     Ok(())
 }
 
@@ -173,14 +221,7 @@ fn forward(symbol: &str, ctx: &mut RegisterContext, args: &[u64; 3]) -> Result<(
 pub type CallbackShim = super::CallbackShim;
 
 /// Whether `name` (underscore already stripped) is one of this module's.
-///
-/// Only when this tree's own CoreFoundation is the one in use: with the host's,
-/// a guest's context structure is the host's business and a thunk in it would be
-/// this runtime interposing on a call it has no reason to.
 pub fn shim_for(name: &str) -> Option<CallbackShim> {
-    if !crate::frameworks::using_builtin() {
-        return None;
-    }
     match name {
         "CFAllocatorCreate" => Some(bind!(callback "CFAllocatorCreate" => allocator_create)),
         "CFRunLoopSourceCreate" => {
@@ -196,6 +237,7 @@ pub fn shim_for(name: &str) -> Option<CallbackShim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microlift::arch::x86_64::context::RegisterContext;
 
     struct Recording(std::cell::RefCell<Vec<u64>>);
 

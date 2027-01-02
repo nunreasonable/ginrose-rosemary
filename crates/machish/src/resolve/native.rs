@@ -32,21 +32,25 @@ const DENY_EXACT: &[&str] = &[
 /// Symbol families never passed through.
 const DENY_PREFIXES: &[&str] = &[
     // dyld introspection and registration.
-    "_dyld_",
-    "__dyld_",
-    // The Objective-C runtime needs class realization, selector uniquing, and
-    // category attachment that this crate does not do. Passing these through
-    // registers *guest* class structures with the *host* runtime, which is the
-    // single fastest way to a crash inside `objc_msgSend`.
+    "_dyld_", "__dyld_",
+    // Thread-local bootstrap. Descriptors are enumerated and stop there;
+    // handing the guest the host's TLV machinery would allocate host pthread
+    // keys for guest variables.
+    "__tlv_",
+];
+
+/// The Objective-C runtime's families, also never passed through.
+///
+/// The runtime needs class realization, selector uniquing, and category
+/// attachment that this crate does not do. Passing these through registers
+/// *guest* class structures with the *host* runtime, which is the single
+/// fastest way to a crash inside `objc_msgSend`.
+pub const OBJC_RUNTIME_PREFIXES: &[&str] = &[
     "_objc_",
     "_class_",
     "_sel_",
     "_protocol_",
     ".objc_class_name",
-    // Thread-local bootstrap. Descriptors are enumerated and stop there;
-    // handing the guest the host's TLV machinery would allocate host pthread
-    // keys for guest variables.
-    "__tlv_",
 ];
 
 /// `name` with any `$` variant suffix removed, or `None` if it carries none.
@@ -72,6 +76,22 @@ fn variant_base(name: &str) -> Option<&str> {
     (!base.is_empty() && !variant.is_empty() && base != "_").then_some(base)
 }
 
+/// The suffixes x86-64 macOS gives the functions whose plain name is still their first,
+/// superseded flavour. Every other architecture has only the current one, by the plain name.
+const SUPERSEDING: [&str; 2] = ["$INODE64", "$1050"];
+
+/// Address of the current flavour of `name`, where `find` looks up an exact spelling: what
+/// an image of any architecture but x86-64 means by the plain name.
+pub fn current_flavour<T>(name: &str, find: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let superseding = cfg!(all(target_vendor = "apple", target_arch = "x86_64"))
+        .then_some(SUPERSEDING)
+        .into_iter()
+        .flatten()
+        .filter(|_| !name.contains('$'))
+        .find_map(|suffix| find(&alloc::format!("{name}{suffix}")));
+    superseding.or_else(|| find(name))
+}
+
 /// Resolution against the images already loaded in this process.
 pub struct NativeDylibProvider {
     /// `None` means `RTLD_DEFAULT`: search every loaded image in load order.
@@ -86,6 +106,8 @@ pub struct NativeDylibProvider {
     /// Whether to `dlopen` a two-level import's library when the symbol is not
     /// already loaded. See [`autoload`](Self::autoload).
     autoload: bool,
+    /// Whether a plain name means the [`current_flavour`] of a function.
+    current_only: bool,
     /// Install names already passed to `dlopen`, successfully or not, so a
     /// library that cannot be opened is not retried once per import.
     attempted: RefCell<BTreeSet<String>>,
@@ -125,9 +147,14 @@ impl NativeDylibProvider {
             install_names: Vec::new(),
             flat: true,
             deny_exact: DENY_EXACT.iter().map(|s| s.to_string()).collect(),
-            deny_prefixes: DENY_PREFIXES.iter().map(|s| s.to_string()).collect(),
+            deny_prefixes: DENY_PREFIXES
+                .iter()
+                .chain(OBJC_RUNTIME_PREFIXES)
+                .map(|s| s.to_string())
+                .collect(),
             deny_library_prefixes: Vec::new(),
             autoload: true,
+            current_only: false,
             attempted: RefCell::new(BTreeSet::new()),
             cache: RefCell::new(BTreeMap::new()),
         }
@@ -148,6 +175,13 @@ impl NativeDylibProvider {
     /// into would turn every one of them into a dangling call target.
     pub fn autoload(&mut self, autoload: bool) -> &mut Self {
         self.autoload = autoload;
+        self
+    }
+
+    /// Answer a plain name with the [`current_flavour`] of its function, as an image of any
+    /// architecture but x86-64 means it.
+    pub fn current_only(&mut self, current_only: bool) -> &mut Self {
+        self.current_only = current_only;
         self
     }
 
@@ -194,6 +228,10 @@ impl NativeDylibProvider {
     /// `prefix`, and never `dlopen` one. Unlike [`deny_prefix`](Self::deny_prefix)
     /// this is about where a symbol is imported *from*, so a host framework can
     /// be kept out wholesale.
+    ///
+    /// What such a library only re-exports is still answered: an umbrella
+    /// framework passes on libSystem's `exp2`, and a linker may record the
+    /// umbrella as where it came from.
     pub fn deny_library_prefix(&mut self, prefix: &str) -> &mut Self {
         self.deny_library_prefixes.push(prefix.to_string());
         self
@@ -203,6 +241,25 @@ impl NativeDylibProvider {
         self.deny_library_prefixes
             .iter()
             .any(|p| install_name.starts_with(p.as_str()))
+    }
+
+    /// Whether the image that defines `found` is one of the refused libraries.
+    fn defined_in_a_denied_library(&self, found: Resolved) -> bool {
+        // SAFETY: zero is a valid `Dl_info`, and `dladdr` only reads the address
+        // as a key.
+        let info = unsafe {
+            let mut info: libc::Dl_info = core::mem::zeroed();
+            match libc::dladdr(found.addr as usize as *const _, &mut info) {
+                0 => return true,
+                _ => info,
+            }
+        };
+        if info.dli_fname.is_null() {
+            return true;
+        }
+        // SAFETY: `dladdr` succeeded, so this is the image's NUL-terminated path.
+        let image = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+        self.library_denied(&image.to_string_lossy())
     }
 
     /// Drop the default denylist.
@@ -229,8 +286,12 @@ impl NativeDylibProvider {
 
     /// Try `dlsym` for `name`, then again for its base. See [`variant_base`].
     fn lookup(&self, name: &str) -> Option<Resolved> {
-        if let Some(found) = self.dlsym(name) {
-            return Some(found);
+        let found = match self.current_only {
+            true => current_flavour(name, |name| self.dlsym(name)),
+            false => self.dlsym(name),
+        };
+        if found.is_some() {
+            return found;
         }
         self.dlsym(variant_base(name)?)
     }
@@ -314,7 +375,9 @@ impl SymbolProvider for NativeDylibProvider {
             .install_name()
             .is_some_and(|n| self.library_denied(n))
         {
-            return None;
+            return self
+                .lookup(sym.name)
+                .filter(|found| !self.defined_in_a_denied_library(*found));
         }
         if let Some(hit) = self.cache.borrow().get(sym.name) {
             return *hit;
@@ -376,6 +439,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the C library has no environ")]
     fn allow_everything_reopens_the_denied_set() {
         let mut p = NativeDylibProvider::system();
         p.allow_everything();
@@ -387,6 +451,19 @@ mod tests {
         let p = NativeDylibProvider::system();
         assert_eq!(p.resolve(&sym("strlen")), None);
         assert_eq!(p.resolve(&sym("_")), None);
+    }
+
+    #[test]
+    #[cfg(target_vendor = "apple")]
+    fn a_plain_name_can_mean_the_current_flavour_of_a_function() {
+        let mut p = NativeDylibProvider::system();
+        let suffixed = p.resolve(&sym("_stat$INODE64")).expect("must resolve");
+        assert_eq!(
+            p.current_only(true).resolve(&sym("_stat")),
+            Some(suffixed),
+            "the two names differ only on x86-64, where the plain one is the older"
+        );
+        assert!(p.resolve(&sym("_close$NOCANCEL")).is_some());
     }
 
     #[test]

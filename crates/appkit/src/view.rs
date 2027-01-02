@@ -64,6 +64,9 @@ pub struct View {
 const WANTS_LAYER: usize = 1;
 const BACKING_LAYER: usize = 2;
 const CLIPS_TO_BOUNDS: usize = 4;
+/// `-setCanDrawSubviewsIntoLayer:`. Flattening subviews into this view's layer
+/// draws what compositing them separately does, so only the setting is kept.
+const DRAWS_SUBVIEWS_INTO_LAYER: usize = 16;
 const PLACEMENT_SHIFT: u32 = 8;
 
 /// The bits of [`View::posts`].
@@ -140,6 +143,16 @@ impl MetalSceneLayer {
     pub fn has_native_cpu_source(&self) -> bool {
         self.native_pixels.is_some() || self.native_tiles.is_some()
     }
+
+    /// Whether this is a layer's IOSurface contents, as a snapshot or as the
+    /// surface's own memory.
+    pub fn is_surface(&self) -> bool {
+        self.native_tiles.as_ref().is_some_and(|t| t.is_surface())
+            || self
+                .native_dmabuf
+                .as_ref()
+                .is_some_and(|p| p.surface.is_some())
+    }
 }
 
 static NATIVE_TILE_IDS: std::sync::LazyLock<Mutex<HashMap<(usize, u32), usize>>> =
@@ -175,7 +188,7 @@ pub(crate) fn descendant_view_layers(view: Id) -> Vec<usize> {
 
 fn native_tile_id(view: Id, index: u32) -> usize {
     if index == 0 {
-        return view as usize | (1usize << (usize::BITS - 1));
+        return view as usize | crate::backing::NATIVE_SOURCE_BIT;
     }
     let mut ids = NATIVE_TILE_IDS.lock().expect("native tile IDs");
     *ids.entry((view as usize, index)).or_insert_with(|| {
@@ -196,7 +209,7 @@ fn native_tile_owner(scene_layer: usize) -> usize {
         .expect("native tile IDs")
         .iter()
         .find_map(|((owner, _), &layer)| (layer == scene_layer).then_some(*owner))
-        .unwrap_or(scene_layer & !(1usize << (usize::BITS - 1)))
+        .unwrap_or(scene_layer & !crate::backing::NATIVE_SOURCE_BIT)
 }
 
 // SAFETY: a snapshot owns only integer layer identities and a copied SDL
@@ -234,7 +247,8 @@ static METAL_VIEW_DIRTY_WINDOWS: std::sync::LazyLock<
 static METAL_CA_DAMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// CA roots are numerical identities; only the video owner associates them
 /// with live windows after walking the NSView tree.
-static METAL_CA_ROOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Each is paired with whether its whole window needs recomposing.
+static METAL_CA_ROOTS: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 /// DMA-BUF import failures originate on the GPU worker. Only the AppKit
 /// owner can safely ask a still-live NSView to redraw via CPU pixels.
 static NATIVE_CPU_FALLBACKS: std::sync::Mutex<Vec<(usize, usize)>> =
@@ -340,11 +354,32 @@ pub fn metal_scene_pending() -> bool {
 }
 
 pub(crate) fn invalidate_ca_layer(root: usize) {
-    // Never inspect NSView or SDL from the setter thread. A root not in the
-    // published owner table triggers a conservative full-window fallback.
+    queue_ca_root(root, true);
+}
+
+/// As [`invalidate_ca_layer`], for a change whose rectangle the layer holds
+/// for `coreanimation::surface_contents_damage`: the rest of the window stays.
+pub(crate) fn invalidate_ca_layer_contents(root: usize) {
+    queue_ca_root(root, false);
+}
+
+/// Whether a layer change that damages whole windows is still queued: its
+/// layer revisions have moved, but no window has been damaged for it yet.
+pub(crate) fn wholesale_ca_damage_pending() -> bool {
+    METAL_CA_DAMAGE.load(std::sync::atomic::Ordering::Acquire)
+        || METAL_CA_ROOTS
+            .lock()
+            .expect("CA dirty roots")
+            .iter()
+            .any(|queued| queued.1)
+}
+
+fn queue_ca_root(root: usize, whole: bool) {
+    // Never inspect NSView or SDL from the setter thread.
     let mut roots = METAL_CA_ROOTS.lock().expect("CA dirty roots");
-    if !roots.contains(&root) {
-        roots.push(root);
+    match roots.iter_mut().find(|queued| queued.0 == root) {
+        Some(queued) => queued.1 |= whole,
+        None => roots.push((root, whole)),
     }
     METAL_SCENE_DIRTY.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -511,6 +546,19 @@ fn capture_surface_poll_owners(window: sdl3::Window) {
     drop(old);
 }
 
+/// Whether `view` or a view under it, hidden ones aside, has one of `roots`
+/// as its layer.
+fn shows_ca_root(view: Id, depth: usize, roots: &[usize]) -> bool {
+    depth < 64
+        && is_view(view)
+        && view_of(view).hidden == 0
+        && (roots.contains(&(view_of(view).layer as usize))
+            // SAFETY: a view, checked above.
+            || unsafe { children(view) }
+                .into_iter()
+                .any(|child| shows_ca_root(child, depth + 1, roots)))
+}
+
 /// Animation frames intentionally publish without waiting for new drawables.
 pub(crate) fn flush_metal_scenes() {
     if !sdl3::video::is_video_thread() {
@@ -568,7 +616,8 @@ pub(crate) fn flush_metal_scenes() {
     }
     // Drain only the roots pending at this transaction boundary. A CA setter
     // racing the drain re-sets DIRTY and its root persists to the next turn.
-    let roots = std::mem::take(&mut *METAL_CA_ROOTS.lock().expect("CA dirty roots"));
+    let queued = std::mem::take(&mut *METAL_CA_ROOTS.lock().expect("CA dirty roots"));
+    let roots: Vec<usize> = queued.iter().map(|queued| queued.0).collect();
     let mut all_roots = roots.clone();
     {
         let mut last = METAL_LAST_ANIM_ROOTS
@@ -582,26 +631,41 @@ pub(crate) fn flush_metal_scenes() {
     all_roots.extend(animated_roots);
     let owners = METAL_SCENE_OWNERS.lock().expect("CA owner windows");
     let mut affected = std::collections::HashSet::new();
-    let mut unknown = false;
+    let mut wholly_damaged = std::collections::HashSet::new();
+    let mut unowned = Vec::new();
     for root in all_roots {
         let mut matched = false;
         for (window, layers) in owners.iter() {
             if layers.contains(&root) {
                 affected.insert(*window);
+                if queued.contains(&(root, true)) {
+                    wholly_damaged.insert(*window);
+                }
                 matched = true;
             }
         }
         if !matched && roots.contains(&root) {
-            // A newly mutated CA root without a known window still needs a
-            // conservative recapture. An idle detached animation does not:
-            // it must not redraw unrelated windows every video-thread tick.
-            unknown = true;
+            // An idle detached animation is not looked for: it must not
+            // redraw unrelated windows every video-thread tick.
+            unowned.push(root);
         }
     }
     drop(owners);
+    // The owner table is as old as the last capture, so look in the live
+    // views. A root no shown view has is on no screen.
+    for window in crate::window::all() {
+        let sdl = unsafe { crate::window::sdl_window(window) } as usize;
+        if sdl != 0
+            && !unowned.is_empty()
+            && shows_ca_root(crate::window::content_view_of(window), 0, &unowned)
+        {
+            affected.insert(sdl);
+            wholly_damaged.insert(sdl);
+        }
+    }
     // Known view/overlay/window mutations only affect that live SDL owner.
-    // Unknown lifecycle owners and unscoped CA damage conservatively fan out.
-    let global = damage || view_dirty || unknown;
+    // Unscoped CA damage conservatively fans out.
+    let global = damage || view_dirty;
     affected.extend(targeted);
     affected.extend(replay.iter().copied());
     for window in crate::window::all() {
@@ -614,10 +678,7 @@ pub(crate) fn flush_metal_scenes() {
         }
         let underlay_animating =
             (animating || was_animating) && crate::backing::underlay_animation_tick(sdl, now);
-        if underlay_animating
-            || damage
-            || !roots.is_empty() && (unknown || affected.contains(&(sdl as usize)))
-        {
+        if underlay_animating || damage || wholly_damaged.contains(&(sdl as usize)) {
             #[cfg(test)]
             METAL_SCENE_DAMAGED_WINDOWS
                 .lock()
@@ -647,9 +708,9 @@ pub(crate) fn native_metal_scene_active(window: sdl3::Window) -> bool {
         .as_ref()
         .and_then(|all| all.get(&(window as usize)))
         .is_some_and(|scene| {
-            scene
-                .iter()
-                .any(|item| !item.has_native_cpu_source() && item.native_dmabuf.is_none())
+            scene.iter().any(|item| {
+                item.is_surface() || !item.has_native_cpu_source() && item.native_dmabuf.is_none()
+            })
         })
 }
 
@@ -659,6 +720,16 @@ pub fn metal_scene(window: sdl3::Window) -> Option<Vec<MetalSceneLayer>> {
         .expect("AppKit scene snapshots")
         .as_ref()
         .and_then(|all| all.get(&(window as usize)).cloned())
+}
+
+/// The scene fades `view`'s layer contents as draw_contents does: by the
+/// layer's own opacity alone, and its subviews not at all.
+pub(crate) fn fades_contents_like_the_cpu(view: Id, now: f64) -> bool {
+    let faded = native_scene_ca_opacity(view, now);
+    // FIXME (ACCURACY): macOS fades a layer's sublayers with it, which the
+    // scene would do to these subviews and compose_window does not.
+    faded == crate::coreanimation::own_scene_opacity(view_of(view).layer, now)
+        && (faded == 1.0 || unsafe { children(view) }.is_empty())
 }
 
 /// Evaluate CA opacity/visibility of every NSView backing layer from the
@@ -787,6 +858,7 @@ fn capture_metal_scene(
         window,
         &mut result,
         &mut roots,
+        &crate::backing::gpu_surfaces(window),
         &mut seen_metal,
         None,
         1.0,
@@ -921,6 +993,7 @@ fn visit_metal_scene(
     window: sdl3::Window,
     scene: &mut Vec<MetalSceneLayer>,
     roots: &mut Vec<usize>,
+    surfaces: &HashMap<usize, crate::backing::GpuSurface>,
     seen_metal: &mut bool,
     inherited_clip: Option<Frame>,
     inherited_layer_opacity: f32,
@@ -972,6 +1045,7 @@ fn visit_metal_scene(
                 && crate::coreanimation::has_renderable_sublayers(layer));
     let has_layer_group = !layer.is_null()
         && own_layer_opacity < 1.0
+        && crate::coreanimation::composites_as_group(layer)
         && (backed_descendants
             || crate::layer::is_metal(layer)
                 && crate::coreanimation::has_renderable_sublayers(layer));
@@ -1045,7 +1119,7 @@ fn visit_metal_scene(
     }
     if !layer.is_null()
         && crate::layer::is_metal(layer)
-        && let Some(frame) = unsafe { presentation_frame(view) }
+        && let Some(frame) = unsafe { metal_contents_frame(view, layer) }
         && frame.window == window
     {
         scene.push(MetalSceneLayer {
@@ -1126,6 +1200,7 @@ fn visit_metal_scene(
                             window,
                             scene,
                             roots,
+                            surfaces,
                             seen_metal,
                             child_clip,
                             layer_opacity,
@@ -1141,10 +1216,27 @@ fn visit_metal_scene(
             }
         }
     }
+    let surface = surfaces.get(&(view as usize));
+    if let Some(surface) = surface
+        && let Some(frame) = unsafe { presentation_frame(view) }
+        && frame.window == window
+    {
+        *seen_metal = true;
+        scene.extend(gpu_surface_scene_layer(
+            view,
+            frame,
+            surface,
+            ca_clip,
+            &rounded,
+            &opacity_groups,
+            source_view_alpha * layer_opacity,
+        ));
+    }
     // Per-view native content needs its own source above the preceding
     // drawable. The high bit reserves an identity namespace distinct from
     // user-space Objective-C layer pointers and SDL window identities.
     if *seen_metal
+        && surface.is_none()
         && (layer.is_null() || !crate::layer::is_metal(layer))
         && let Some(frame) = unsafe { presentation_frame(view) }
         && frame.window == window
@@ -1273,6 +1365,7 @@ fn visit_metal_scene(
                 window,
                 scene,
                 roots,
+                surfaces,
                 seen_metal,
                 child_clip,
                 layer_opacity,
@@ -1285,6 +1378,90 @@ fn visit_metal_scene(
             );
         }
     }
+}
+
+/// `view`'s [`crate::backing::GpuSurface`] as a native scene source over the
+/// layer background the underlay holds: the part of its IOSurface snapshot
+/// that shows, shared rather than copied.
+fn gpu_surface_scene_layer(
+    view: Id,
+    frame: Frame,
+    surface: &crate::backing::GpuSurface,
+    clip: Option<Frame>,
+    rounded: &[RoundedSceneClip],
+    opacity_groups: &[OpacityGroup],
+    opacity: f32,
+) -> Option<MetalSceneLayer> {
+    let shown = Frame {
+        x: i32::try_from(surface.visible.x).ok()?,
+        y: i32::try_from(surface.visible.y).ok()?,
+        width: u32::try_from(surface.visible.width).ok()?,
+        height: u32::try_from(surface.visible.height).ok()?,
+        ..frame
+    };
+    let visible = clip.map_or(shown, |clip| intersect_scene_clips(shown, clip));
+    let area = surface.contents.area;
+    let crop = crate::backing::Rect {
+        x: i64::from(visible.x) - area.x,
+        y: i64::from(visible.y) - area.y,
+        width: i64::from(visible.width),
+        height: i64::from(visible.height),
+    };
+    if crop.is_empty() {
+        return None;
+    }
+    let (revision, damage) = crate::coreanimation::gpu_contents_revision(
+        layer_of(view),
+        crop,
+        surface.contents.generation,
+    );
+    let capture = crate::backing::NativeCpuCapture {
+        revision,
+        damage: damage.map(|(from_revision, rect)| crate::backing::NativeCpuDamage {
+            from_revision,
+            rect,
+        }),
+    };
+    crate::coreanimation::set_shown_from_memory(layer_of(view), surface.contents.picture.is_some());
+    let (tiles, capture, dma_sample) = match &surface.contents.picture {
+        Some(_) => {
+            let (x, y) = (u32::try_from(crop.x).ok()?, u32::try_from(crop.y).ok()?);
+            let (width, height) = (
+                u32::try_from(area.width).ok()?,
+                u32::try_from(area.height).ok()?,
+            );
+            (None, None, Some((width, height, x, y)))
+        }
+        None => {
+            let tiles = crate::backing::NativePixelTiles::from_surface(
+                surface.contents.snapshot.clone()?,
+                crop,
+                surface.contents.opaque,
+                revision,
+            )?;
+            (Some(std::sync::Arc::new(tiles)), Some(capture), None)
+        }
+    };
+    Some(MetalSceneLayer {
+        opacity_groups: opacity_groups.to_vec(),
+        layer: native_tile_id(view, 0),
+        native_owner: view as usize,
+        frame: visible,
+        opacity,
+        opaque: false,
+        clip,
+        // FIXME (ACCURACY): the scene rounds every corner of a rounded mask,
+        // whatever its maskedCorners, while the store a first GPU surface
+        // falls back to leaves contents square under one.
+        rounded: rounded.to_vec(),
+        occluded: Vec::new(),
+        native_cpu_capture: capture,
+        native_pixels: None,
+        native_tiles: tiles,
+        native_dmabuf: surface.contents.picture.clone(),
+        native_revision: revision,
+        native_dma_sample: dma_sample,
+    })
 }
 
 /// Clipping uses independently rounded window-pixel bounds. Saturating i64
@@ -1343,7 +1520,8 @@ fn same_metal_scene(a: &[MetalSceneLayer], b: &[MetalSceneLayer]) -> bool {
                 && a.native_dma_sample == b.native_dma_sample
                 && a.native_pixels.is_some() == b.native_pixels.is_some()
                 && a.native_tiles.is_some() == b.native_tiles.is_some()
-                && a.native_dmabuf.is_some() == b.native_dmabuf.is_some()
+                && a.native_dmabuf.as_ref().map(|p| p.fourcc)
+                    == b.native_dmabuf.as_ref().map(|p| p.fourcc)
                 && a.rounded.len() == b.rounded.len()
                 && a.rounded
                     .iter()
@@ -1392,12 +1570,22 @@ fn note_geometry_change(receiver: Id, before: NSRect) {
         return;
     }
     if view.frame.size != before.size {
-        resize_subviews(receiver, before.size);
+        // Sent, as AppKit sends it: a split view lays its panes out here, and
+        // a guest's override is how it lays out its own.
+        // SAFETY: `void (id, SEL, NSSize)`, which every view answers.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+            f(
+                receiver,
+                objc::sel::get("resizeSubviewsWithOldSize:"),
+                before.size,
+            );
+        }
     }
-    // AppKit keeps a view's layer the size of its bounds.
+    // AppKit keeps a view's layer where the view is.
     let layer = view_of(receiver).layer;
     if !layer.is_null() {
-        crate::layer::set_bounds_of(layer, bounds_of(receiver));
+        crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
     }
     crate::layout::solve();
     let view = view_of(receiver);
@@ -1428,7 +1616,7 @@ fn note_geometry_change(receiver: Id, before: NSRect) {
 /// Each subview is *sent* `-resizeWithOldSuperviewSize:` rather than having its
 /// frame written here, because that is the method AppKit documents as the one a
 /// view overrides to lay itself out - so a guest's override has to be what runs.
-fn resize_subviews(receiver: Id, old: NSSize) {
+pub(crate) fn resize_subviews(receiver: Id, old: NSSize) {
     let view = view_of(receiver);
     if view.does_not_autoresize_subviews != 0 || view.subviews.is_null() {
         return;
@@ -1467,8 +1655,24 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         return;
     }
     let new = view_of(superview).frame.size;
-    let mask = view.autoresizing_mask;
     let before = view.frame;
+    let frame = autoresized(view.autoresizing_mask, before, old, new);
+    if frame == before {
+        return;
+    }
+    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
+    // sends it: a view that tracks its own size overrides `-setFrame:`, and
+    // this path also has to reach the subviews and observers of *this* view.
+    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("setFrame:"), frame);
+    }
+}
+
+/// Where `mask` puts a frame whose parent went from `old` to `new`, for a view
+/// or, `CAAutoresizingMask` being the same bits, a layer.
+pub(crate) fn autoresized(mask: usize, before: NSRect, old: NSSize, new: NSSize) -> NSRect {
     let (x, width) = distribute(
         mask & autoresizing::MIN_X_MARGIN != 0,
         mask & autoresizing::WIDTH_SIZABLE != 0,
@@ -1487,20 +1691,9 @@ unsafe extern "C" fn resize_with_old_superview_size(receiver: Id, _sel: Sel, old
         old.height,
         new.height,
     );
-    let frame = NSRect {
+    NSRect {
         origin: NSPoint { x, y },
         size: NSSize { width, height },
-    };
-    if frame == before {
-        return;
-    }
-    // Sent rather than written, for the reason `-[NSWindow setContentView:]`
-    // sends it: a view that tracks its own size overrides `-setFrame:`, and
-    // this path also has to reach the subviews and observers of *this* view.
-    // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, NSRect) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("setFrame:"), frame);
     }
 }
 
@@ -1673,6 +1866,8 @@ unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
     if view.layer_backing & CLIPS_TO_BOUNDS != 0 && !layer.is_null() {
         crate::layer::set_masks_to_bounds_of(layer, true);
     }
+    // A hosted layer is kept where the view is, as a backing one is.
+    crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
     objc::arc::release(previous);
     notify_metal_scene(receiver);
 }
@@ -1698,14 +1893,11 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
         return;
     }
     // SAFETY: `-makeBackingLayer` is `CALayer *(id, SEL)`, answered at +0.
-    let layer = unsafe {
-        let make: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        make(receiver, objc::sel::get("makeBackingLayer"))
-    };
+    let layer = unsafe { objc::msg_send!(receiver, objc::sel::get("makeBackingLayer"); Id) };
     if layer.is_null() {
         return;
     }
-    crate::layer::set_bounds_of(layer, bounds_of(receiver));
+    crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
     // A backing layer's delegate is its view, which is what routes the
     // layer's `-display` to the view.
     if crate::layer::delegate_of(layer).is_null() {
@@ -1713,10 +1905,10 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     }
     crate::layer::set_contents_gravity_for_placement(layer, contents_placement(receiver));
     send_object(receiver, "setLayer:", layer);
-    // `-setLayer:` may be overridden to refuse; the flag describes the layer
-    // the view ended up with.
+    // `-setLayer:` may be overridden to refuse, or to wrap the layer in one of
+    // its own as Qt does; the flag describes the layer the view ended up with.
     let view = view_of(receiver);
-    if view.layer == layer {
+    if !view.layer.is_null() {
         view.layer_backing |= BACKING_LAYER;
     }
 }
@@ -1724,8 +1916,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
 fn send_object(receiver: Id, name: &str, object: Id) {
     // SAFETY: a `void (id, SEL, id)` method on a live view.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(name), object);
+        objc::msg_send!(receiver, objc::sel::get(name), object => Id; ());
     }
 }
 
@@ -1744,14 +1935,23 @@ unsafe extern "C" fn make_backing_layer(_receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     // SAFETY: `+layer` is `id (Class, SEL)`.
-    unsafe {
-        let make: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        make(objc::class::ptr(class) as Id, objc::sel::get("layer"))
-    }
+    unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("layer"); Id) }
 }
 
 unsafe extern "C" fn wants_layer(receiver: Id, _sel: Sel) -> u8 {
     u8::from(view_of(receiver).layer_backing & WANTS_LAYER != 0)
+}
+
+unsafe extern "C" fn can_draw_subviews_into_layer(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(view_of(receiver).layer_backing & DRAWS_SUBVIEWS_INTO_LAYER != 0)
+}
+
+unsafe extern "C" fn set_can_draw_subviews_into_layer(receiver: Id, _sel: Sel, flag: u8) {
+    let view = view_of(receiver);
+    match flag != 0 {
+        true => view.layer_backing |= DRAWS_SUBVIEWS_INTO_LAYER,
+        false => view.layer_backing &= !DRAWS_SUBVIEWS_INTO_LAYER,
+    }
 }
 
 /// `-layerContentsPlacement`, whose default of zero is
@@ -1968,7 +2168,7 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
     let class = unsafe { objc::object::class_of(view) }.map_or("?", objc::class::Class::name_str);
     let _ = writeln!(
         out,
-        "rosemary: appkit: {:indent$}{class} {view:p} frame {}x{} at ({},{}) mask {:#x}{}",
+        "rosemary: appkit: {:indent$}{class} {view:p} frame {}x{} at ({},{}) mask {:#x}{}{}",
         "",
         v.frame.size.width,
         v.frame.size.height,
@@ -1979,8 +2179,15 @@ pub unsafe fn describe(view: Id, depth: usize, out: &mut String) {
             0 => "",
             _ => " autoresizesSubviews=NO",
         },
+        match v.hidden {
+            0 => "",
+            _ => " hidden",
+        },
         indent = depth * 2,
     );
+    if !v.layer.is_null() {
+        crate::coreanimation::describe(v.layer, depth + 1, out);
+    }
     // SAFETY: the subview list is an array of this runtime's, holding views.
     let children = unsafe { corefoundation::collections::array(v.subviews as *const c_void) };
     for child in children.map(|a| a.values.clone()).unwrap_or_default() {
@@ -2185,6 +2392,19 @@ pub fn holds(view: Id, rect: NSRect, point: NSPoint) -> bool {
 ///
 /// `view` is null or a view of this crate's.
 pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
+    mapped_frame(view, true)
+}
+
+/// Overlays must not inherit the whole-window fallback of an unsized layer.
+pub(crate) fn overlay_frame(view: Id) -> Option<Frame> {
+    let size = frame_of(view).size;
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return None;
+    }
+    mapped_frame(view, false)
+}
+
+fn mapped_frame(view: Id, fallback_to_content: bool) -> Option<Frame> {
     if !is_view(view) {
         return None;
     }
@@ -2207,6 +2427,9 @@ pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
     // edges as the destination clip; the *unclipped* rectangle is needed for
     // Metal's destination-to-source mapping when views overhang the window.
     if rounded.w == 0 || rounded.h == 0 {
+        if !fallback_to_content {
+            return None;
+        }
         let surface = crate::window::surface_frame(window)?;
         let inset = crate::window::content_inset(window).min(surface.size.height);
         rounded = crate::window::pixel_rect_from_surface(
@@ -2234,6 +2457,79 @@ pub unsafe fn presentation_frame(view: Id) -> Option<Frame> {
         window_height: host_pixels.1.max(0) as u32,
     };
     Some(frame)
+}
+
+/// Whether `view` covers all its window shows below the titlebar.
+pub(crate) fn fills_window(view: Id) -> bool {
+    let size = frame_of(view).size;
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return false;
+    }
+    // A render thread can bind a remade popup before SDL publishes its pixel size.
+    let content = unsafe { crate::window::content_view_of(window_of(view)) };
+    let view = rect_in_window(view);
+    let content = rect_in_window(content);
+    content.size.width > 0.0
+        && content.size.height > 0.0
+        && view.origin.x <= content.origin.x
+        && view.origin.y <= content.origin.y
+        && view.origin.x + view.size.width >= content.origin.x + content.size.width
+        && view.origin.y + view.size.height >= content.origin.y + content.size.height
+}
+
+/// Where `layer`, the layer of `view`, shows contents of `size` pixels, in the
+/// window pixels [`presentation_frame`] answers in: the view's own frame under
+/// the default `resize` gravity, and otherwise the contents at their own size,
+/// placed by the layer's `contentsGravity`. The frame may overhang the view.
+///
+/// # Safety
+///
+/// As [`presentation_frame`], and `layer` is null or a layer of this crate's.
+pub unsafe fn contents_frame(view: Id, layer: Id, size: (u32, u32)) -> Option<Frame> {
+    // SAFETY: the caller's obligation.
+    let frame = unsafe { presentation_frame(view) }?;
+    let bounds = bounds_of(view).size;
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return Some(frame);
+    }
+    let rect = crate::backing::Rect {
+        x: frame.x.into(),
+        y: frame.y.into(),
+        width: frame.width.into(),
+        height: frame.height.into(),
+    };
+    let scale = (
+        f64::from(frame.width) / bounds.width,
+        f64::from(frame.height) / bounds.height,
+    );
+    let placed = crate::coreanimation::contents_rect(layer, rect, scale, size)?;
+    Some(Frame {
+        x: i32::try_from(placed.x).ok()?,
+        y: i32::try_from(placed.y).ok()?,
+        width: u32::try_from(placed.width).ok()?,
+        height: u32::try_from(placed.height).ok()?,
+        ..frame
+    })
+}
+
+/// Where the drawables of `layer`, the `CAMetalLayer` of `view`, land: as
+/// [`contents_frame`] places a drawable of the layer's `-drawableSize`, and
+/// the view's own frame while the layer has no drawable size yet.
+///
+/// # Safety
+///
+/// As [`contents_frame`].
+unsafe fn metal_contents_frame(view: Id, layer: Id) -> Option<Frame> {
+    // FIXME (ACCURACY): placed by `-drawableSize`, not by the size of the
+    // drawable presented, so drawables still in flight across a resize land
+    // where the new size would under a gravity other than `resize`.
+    let size = crate::layer::drawable_size_of(layer);
+    if size.width < 1.0 || size.height < 1.0 {
+        // SAFETY: the caller's obligation.
+        return unsafe { presentation_frame(view) };
+    }
+    // SAFETY: the caller's obligation.
+    unsafe { contents_frame(view, layer, (size.width as u32, size.height as u32)) }
 }
 
 /// The part of a view its ancestors and its window leave on screen, in the
@@ -2391,12 +2687,25 @@ unsafe fn hit(view: Id, point: NSPoint, depth: usize) -> Id {
         };
     }
     // SAFETY: validated above.
-    unsafe { hit_base(view, point, depth) }
+    unsafe { hit_from(view, point, depth) }
+}
+
+/// `-[NSView hitTest:]` itself, for a subclass's override to start from.
+///
+/// # Safety
+///
+/// `view` must be a view of this crate's, and `point` in its superview's
+/// coordinates.
+pub(crate) unsafe fn hit_base(view: Id, point: NSPoint) -> Id {
+    unsafe { hit_from(view, point, 0) }
 }
 
 /// The inherited `NSView` hit-test behavior, without redispatching an override
 /// on `view`. This distinction matters when that override calls `super`.
-unsafe fn hit_base(view: Id, point: NSPoint, depth: usize) -> Id {
+unsafe fn hit_from(view: Id, point: NSPoint, depth: usize) -> Id {
+    if view_of(view).hidden != 0 {
+        return std::ptr::null_mut();
+    }
     let frame = view_of(view).frame;
     let superview = view_of(view).superview;
     if !crate::geometry::mouse_in_rect(point, frame, is_flipped(superview)) {
@@ -2426,7 +2735,7 @@ unsafe fn hit_base(view: Id, point: NSPoint, depth: usize) -> Id {
 unsafe extern "C" fn hit_test_method(receiver: Id, _sel: Sel, point: NSPoint) -> Id {
     // SAFETY: the receiver is a live view and the point is in its superview's
     // coordinates, as expected by this module's tree walk.
-    unsafe { hit_base(receiver, point, 0) }
+    unsafe { hit_from(receiver, point, 0) }
 }
 
 /// Send `-updateTrackingAreas` down a view tree.
@@ -2588,10 +2897,26 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
     view_of(receiver).frame
 }
 
+/// `-setFrame:`, which AppKit carries out by sending `-setFrameOrigin:` and
+/// `-setFrameSize:`: a view that tracks its size overrides only the latter,
+/// as Avalonia's does, and must still hear of a resize made through this.
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, frame: NSRect) {
     let before = view_of(receiver).frame;
-    view_of(receiver).frame = frame;
-    note_geometry_change(receiver, before);
+    if before == frame {
+        note_geometry_change(receiver, before);
+        return;
+    }
+    // SAFETY: `void (id, SEL, NSPoint)` and `void (id, SEL, NSSize)`.
+    unsafe {
+        if before.origin != frame.origin {
+            let f: unsafe extern "C" fn(Id, Sel, NSPoint) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get("setFrameOrigin:"), frame.origin);
+        }
+        if before.size != frame.size {
+            let f: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get("setFrameSize:"), frame.size);
+        }
+    }
 }
 
 unsafe extern "C" fn set_frame_size(receiver: Id, _sel: Sel, size: NSSize) {
@@ -2737,6 +3062,26 @@ unsafe extern "C" fn convert_rect_from_backing(receiver: Id, _sel: Sel, rect: NS
     }
 }
 
+unsafe extern "C" fn convert_point_to_backing(receiver: Id, _sel: Sel, point: NSPoint) -> NSPoint {
+    let scale = scale(receiver);
+    NSPoint {
+        x: point.x * scale,
+        y: point.y * scale,
+    }
+}
+
+unsafe extern "C" fn convert_point_from_backing(
+    receiver: Id,
+    _sel: Sel,
+    point: NSPoint,
+) -> NSPoint {
+    let scale = scale(receiver);
+    NSPoint {
+        x: point.x / scale,
+        y: point.y / scale,
+    }
+}
+
 unsafe extern "C" fn convert_size_to_backing(receiver: Id, _sel: Sel, size: NSSize) -> NSSize {
     let scale = scale(receiver);
     NSSize {
@@ -2749,6 +3094,15 @@ unsafe extern "C" fn convert_size_to_backing(receiver: Id, _sel: Sel, size: NSSi
 /// the edge a point on it counts as inside is the top one either way up.
 unsafe extern "C" fn mouse_in_rect(receiver: Id, _sel: Sel, point: NSPoint, rect: NSRect) -> u8 {
     crate::geometry::mouse_in_rect(point, rect, is_flipped(receiver)) as u8
+}
+
+/// `-needsToDrawRect:`.
+///
+/// FIXME (ACCURACY): the rects being drawn are not tracked per view, so any
+/// rect that meets the view's bounds is said to need drawing.
+unsafe extern "C" fn needs_to_draw_rect(receiver: Id, _sel: Sel, rect: NSRect) -> u8 {
+    // SAFETY: plain geometry.
+    unsafe { crate::geometry::NSIntersectsRect(rect, bounds_of(receiver)) }
 }
 
 /// A point from `from`'s coordinates to `to`'s, through their window; `nil`
@@ -2849,6 +3203,44 @@ unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
 /// The first view after `receiver` in the key view loop that can become key,
 /// or nil when the loop returns to `receiver` or ends first.
 unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "nextKeyView")
+}
+
+/// The same the other way.
+unsafe extern "C" fn previous_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    valid_key_view(receiver, "previousKeyView")
+}
+
+/// The view whose `-nextKeyView` is `receiver`.
+unsafe extern "C" fn previous_key_view(receiver: Id, _sel: Sel) -> Id {
+    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    views
+        .iter()
+        .find(|(_, next)| *next == receiver as usize)
+        .map_or(std::ptr::null_mut(), |(view, _)| *view as Id)
+}
+
+/// `-backingAlignedRect:options:`: `rect` with each edge the options name on a
+/// pixel boundary.
+unsafe extern "C" fn backing_aligned_rect(
+    receiver: Id,
+    sel: Sel,
+    rect: NSRect,
+    options: u64,
+) -> NSRect {
+    // SAFETY: a view of this crate's.
+    unsafe {
+        let pixels = convert_rect_to_backing(receiver, sel, rect);
+        let aligned = crate::geometry::NSIntegralRectWithOptions(pixels, options);
+        convert_rect_from_backing(receiver, sel, aligned)
+    }
+}
+
+/// `-showDefinitionForAttributedString:atPoint:`. There is no dictionary to
+/// look the words up in, which on a Mac shows nothing for a word it lacks.
+unsafe extern "C" fn show_definition(_receiver: Id, _sel: Sel, _string: Id, _at: NSPoint) {}
+
+fn valid_key_view(receiver: Id, step: &str) -> Id {
     // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
     let (next, can_become_key): (
         unsafe extern "C" fn(Id, Sel) -> Id,
@@ -2859,10 +3251,7 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
             std::mem::transmute(objc::msg::entry()),
         )
     };
-    let (next_sel, can_become_key_sel) = (
-        objc::sel::get("nextKeyView"),
-        objc::sel::get("canBecomeKeyView"),
-    );
+    let (next_sel, can_become_key_sel) = (objc::sel::get(step), objc::sel::get("canBecomeKeyView"));
     // A loop that never comes back to `receiver` still ends: stop at a view
     // already visited.
     let mut visited = Vec::new();
@@ -2876,30 +3265,6 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
         candidate = unsafe { next(candidate, next_sel) };
     }
     std::ptr::null_mut()
-}
-
-/// `(view, retained tool tip)`. Kept for `-toolTip`; nothing here shows one.
-fn tool_tips() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static TIPS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    &TIPS
-}
-
-unsafe extern "C" fn set_tool_tip(receiver: Id, _sel: Sel, tip: Id) {
-    let mut tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(at) = tips.iter().position(|(view, _)| *view == receiver as usize) {
-        let (_, old) = tips.remove(at);
-        objc::arc::release(old as Id);
-    }
-    if !tip.is_null() {
-        tips.push((receiver as usize, objc::arc::retain(tip) as usize));
-    }
-}
-
-unsafe extern "C" fn tool_tip(receiver: Id, _sel: Sel) -> Id {
-    let tips = tool_tips().lock().unwrap_or_else(|e| e.into_inner());
-    tips.iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, tip)| *tip as Id)
 }
 
 /// `-tag`: a plain view has none, which Apple spells -1. `NSControl`
@@ -2991,6 +3356,26 @@ unsafe extern "C" fn set_subviews(receiver: Id, _sel: Sel, views: Id) {
     }
 }
 
+/// `-sortSubviewsUsingFunction:context:`, stably.
+unsafe extern "C" fn sort_subviews(
+    receiver: Id,
+    _sel: Sel,
+    compare: unsafe extern "C" fn(Id, Id, *mut c_void) -> isize,
+    context: *mut c_void,
+) {
+    let mut views = subviews_of(receiver);
+    // SAFETY: the caller's comparator, given two subviews and its own context.
+    views.sort_by(|a, b| unsafe { compare(*a, *b, context) }.cmp(&0));
+    // SAFETY: this view's own list, of which `views` is a permutation.
+    let list =
+        unsafe { corefoundation::collections::array(view_of(receiver).subviews as *const c_void) };
+    if let Some(list) = list {
+        for (slot, view) in list.values.iter_mut().zip(views) {
+            *slot = view as _;
+        }
+    }
+}
+
 unsafe extern "C" fn subviews(receiver: Id, _sel: Sel) -> Id {
     let view = view_of(receiver);
     if view.subviews.is_null() {
@@ -3012,8 +3397,7 @@ fn tell_tree(view: Id, selector: &str, argument: Id) {
     let sel = objc::sel::get(selector);
     // SAFETY: `void (id, SEL, id)`, which the hierarchy hooks are.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(view, sel, argument);
+        objc::msg_send!(view, sel, argument => Id; ());
     }
     for child in subviews_of(view) {
         tell_tree(child, selector, argument);
@@ -3039,8 +3423,7 @@ fn tell_tree_bare(view: Id, selector: &str) {
 fn tell(view: Id, selector: &str, argument: Id) {
     // SAFETY: `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(view, objc::sel::get(selector), argument);
+        objc::msg_send!(view, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -3049,6 +3432,32 @@ fn tell_bare(view: Id, selector: &str) {
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
         f(view, objc::sel::get(selector));
+    }
+}
+
+/// Tell `view`, and what below it is not hidden itself, that they are now
+/// hidden, or now are not.
+fn tell_hidden(view: Id, hidden: bool) {
+    let hook = match hidden {
+        true => "viewDidHide",
+        false => "viewDidUnhide",
+    };
+    tell_bare(view, hook);
+    for child in subviews_of(view) {
+        if !is_hidden_itself(child) {
+            tell_hidden(child, hidden);
+        }
+    }
+}
+
+/// `view` has left a superview that was hidden, or not, for its current one.
+///
+/// FIXME (ACCURACY): AppKit unhides a view before it takes it out of the old
+/// superview, which `-superview` still answers in `-viewDidUnhide`.
+fn tell_moved_hidden(view: Id, was_hidden: bool) {
+    let hidden = is_hidden_or_has_hidden_ancestor(view_of(view).superview);
+    if hidden != was_hidden && !is_hidden_itself(view) {
+        tell_hidden(view, hidden);
     }
 }
 
@@ -3064,6 +3473,19 @@ pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
     if old != new {
         crate::layout::note_tree_changed();
         tell_tree_bare(view, "viewDidMoveToWindow");
+    }
+    // Reparenting also changes the presentation frame when the window is unchanged.
+    // Retire Metal views from the old SDL window after the hierarchy is updated.
+    notify_metal_view_tree(view);
+}
+
+fn notify_metal_view_tree(view: Id) {
+    if !is_view(view) {
+        return;
+    }
+    crate::layer::notify_metal_view_changed(view_of(view).layer);
+    for child in subviews_of(view) {
+        notify_metal_view_tree(child);
     }
 }
 
@@ -3114,6 +3536,7 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
     let (old_window, new_window) = unsafe { (window_of(subview), window_of(receiver)) };
     will_move_to_window(subview, old_window, new_window);
     tell(subview, "viewWillMoveToSuperview:", receiver);
+    let was_hidden = is_hidden_or_has_hidden_ancestor(view_of(subview).superview);
     if !view_of(subview).superview.is_null() {
         detach_from_superview(subview);
     }
@@ -3128,6 +3551,7 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
             .values
             .push(array.policy.retain(subview as *const c_void));
     }
+    tell_moved_hidden(subview, was_hidden);
     tell_bare(subview, "viewDidMoveToSuperview");
     tell(receiver, "didAddSubview:", subview);
     did_move_to_window(subview, old_window, new_window);
@@ -3193,6 +3617,10 @@ unsafe extern "C" fn set_translates_autoresizing_mask(receiver: Id, _sel: Sel, f
     crate::layout::solve();
 }
 
+unsafe extern "C" fn no_baseline_offset(_receiver: Id, _sel: Sel) -> f64 {
+    0.0
+}
+
 unsafe extern "C" fn translates_autoresizing_mask(receiver: Id, _sel: Sel) -> u8 {
     u8::from(view_of(receiver).constrained == 0)
 }
@@ -3226,6 +3654,7 @@ unsafe extern "C" fn remove_from_superview(receiver: Id, _sel: Sel) {
     will_move_to_window(receiver, old_window, std::ptr::null_mut());
     tell(receiver, "viewWillMoveToSuperview:", std::ptr::null_mut());
     detach_from_superview(receiver);
+    tell_moved_hidden(receiver, is_hidden_or_has_hidden_ancestor(parent));
     tell_bare(receiver, "viewDidMoveToSuperview");
     did_move_to_window(receiver, old_window, std::ptr::null_mut());
     objc::arc::release(receiver);
@@ -3283,6 +3712,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     objc::arc::release(subviews);
     crate::layout::forget(receiver);
     crate::backing::forget(receiver);
+    crate::drag::forget(receiver);
     let tracking_areas = std::mem::replace(&mut view.tracking_areas, std::ptr::null_mut());
     objc::arc::release(tracking_areas);
     let layer = std::mem::replace(&mut view.layer, std::ptr::null_mut());
@@ -3414,15 +3844,15 @@ unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> u8 {
     0
 }
 
-/// Whether `imp` is NSView's own `-acceptsFirstResponder`. It answers yes for
+/// Whether `method` is NSView's own `-acceptsFirstResponder`. It answers yes for
 /// every view, so it says nothing about whether a click should focus one.
 ///
-/// Compared with the IMP NSView holds, not with `yes`: a function's address
-/// is not unique, and codegen can give the registered copy another.
-pub(crate) fn is_default_accepts_first_responder(imp: objc::class::Imp) -> bool {
+/// The method is compared, not its IMP: a function's address is not unique, so
+/// another class's own answer can share it.
+pub(crate) fn is_default_accepts_first_responder(method: &objc::class::Method) -> bool {
     objc::class::lookup(c"NSView")
         .and_then(|class| class.method(objc::sel::get("acceptsFirstResponder")))
-        .is_some_and(|method| method.implementation() == imp)
+        .is_some_and(|default| std::ptr::eq(default, method))
 }
 
 /// `-display`: draw the view now.
@@ -3463,11 +3893,19 @@ unsafe extern "C" fn set_needs_display_in_rect(receiver: Id, _sel: Sel, rect: NS
 unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, hidden: u8) {
     let was = view_of(receiver).hidden != 0;
     view_of(receiver).hidden = usize::from(hidden != 0);
+    // What was hidden may never have been drawn, below the view as well.
     if was && hidden == 0 {
-        crate::backing::needs_display(receiver);
+        crate::backing::needs_display_in_tree(receiver, 0);
     }
     if was != (hidden != 0) {
         notify_metal_scene(receiver);
+        // A stack detaches its hidden views, so the others move.
+        if crate::controls::is_arranged(receiver) {
+            crate::layout::solve();
+        }
+        if !is_hidden_or_has_hidden_ancestor(view_of(receiver).superview) {
+            tell_hidden(receiver, hidden != 0);
+        }
     }
 }
 
@@ -3497,8 +3935,6 @@ pub fn is_hidden_or_has_hidden_ancestor(view: Id) -> bool {
 }
 
 unsafe extern "C" fn ignored(_receiver: Id, _sel: Sel) {}
-
-unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
 
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
@@ -3546,12 +3982,53 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::effective_of(source)
 }
 
+/// `-menuForEvent:`: the view's own menu.
+unsafe extern "C" fn menu_for_event(receiver: Id, _sel: Sel, _event: Id) -> Id {
+    // SAFETY: `-menu` is `NSMenu *(id, SEL)`, sent so an override answers.
+    unsafe { objc::msg_send!(receiver, objc::sel::get("menu"); Id) }
+}
+
+/// `-rightMouseDown:`: the menu `-menuForEvent:` answers, as a context menu;
+/// up the responder chain when there is none.
+unsafe extern "C" fn right_mouse_down(receiver: Id, sel: Sel, event: Id) {
+    // SAFETY: `-menuForEvent:` is `NSMenu *(id, SEL, NSEvent *)`, sent so an
+    // override answers.
+    let menu = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("menuForEvent:"), event)
+    };
+    if menu.is_null() {
+        // SAFETY: an event method of a view.
+        unsafe { crate::responder::forward(receiver, sel, event) };
+        return;
+    }
+    let class = objc::class::ptr(objc::class::lookup(c"NSMenu").expect("NSMenu")) as Id;
+    // SAFETY: `+popUpContextMenu:withEvent:forView:` is
+    // `void (Class, SEL, NSMenu *, NSEvent *, NSView *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id, Id) = std::mem::transmute(objc::msg::entry());
+        f(
+            class,
+            objc::sel::get("popUpContextMenu:withEvent:forView:"),
+            menu,
+            event,
+            receiver,
+        );
+    }
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSView").expect("declared before its methods");
     methods!(class, {
+        "menuForEvent:" => menu_for_event, c"@24@0:8@16";
+        "rightMouseDown:" => right_mouse_down, c"v24@0:8@16";
         "appearance" => appearance, c"@16@0:8";
         "setAppearance:" => set_appearance, c"v24@0:8@16";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        // FIXME (ACCURACY): kept and read back, but every view lays out and
+        // draws left to right whatever it says.
+        "userInterfaceLayoutDirection" => crate::props::get_integer, c"q16@0:8";
+        "setUserInterfaceLayoutDirection:" => crate::props::set_integer, c"v24@0:8q16";
         "init" => init, c"@16@0:8";
         "initWithFrame:" => init_with_frame, c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "frame" => frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
@@ -3569,10 +4046,13 @@ pub(crate) fn install() {
         "convertRectFromBacking:" => convert_rect_from_backing,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "convertSizeToBacking:" => convert_size_to_backing, c"{CGSize=dd}32@0:8{CGSize=dd}16";
+        "convertPointToBacking:" => convert_point_to_backing, c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
+        "convertPointFromBacking:" => convert_point_from_backing, c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
         "convertPoint:fromView:" => convert_point_from_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
         "convertPoint:toView:" => convert_point_to_view, c"{CGPoint=dd}40@0:8{CGPoint=dd}16@32";
         "mouse:inRect:" => mouse_in_rect,
             c"c56@0:8{CGPoint=dd}16{CGRect={CGPoint=dd}{CGSize=dd}}32";
+        "needsToDrawRect:" => needs_to_draw_rect, c"c48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "convertRect:fromView:" => convert_rect_from_view,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "convertRect:toView:" => convert_rect_to_view,
@@ -3581,9 +4061,13 @@ pub(crate) fn install() {
         "convertSize:fromView:" => convert_size_from_view, c"{CGSize=dd}40@0:8{CGSize=dd}16@32";
         "tag" => tag, c"q16@0:8";
         "setNextKeyView:" => set_next_key_view, c"v24@0:8@16";
-        "setToolTip:" => set_tool_tip, c"v24@0:8@16";
-        "toolTip" => tool_tip, c"@16@0:8";
         "nextKeyView" => next_key_view, c"@16@0:8";
+        "previousKeyView" => previous_key_view, c"@16@0:8";
+        "previousValidKeyView" => previous_valid_key_view, c"@16@0:8";
+        "backingAlignedRect:options:" => backing_aligned_rect,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
+        "showDefinitionForAttributedString:atPoint:" => show_definition,
+            c"v40@0:8@16{CGPoint=dd}24";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";
         "window" => window, c"@16@0:8";
@@ -3593,18 +4077,27 @@ pub(crate) fn install() {
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setSubviews:" => set_subviews, c"v24@0:8@16";
         "subviews" => subviews, c"@16@0:8";
+        "sortSubviewsUsingFunction:context:" => sort_subviews, c"v32@0:8^?16^v24";
         "hitTest:" => hit_test_method, c"@32@0:8{CGPoint=dd}16";
         "addSubview:" => add_subview, c"v24@0:8@16";
         "addSubview:positioned:relativeTo:" => add_subview_positioned, c"v40@0:8@16q24@32";
         "setTranslatesAutoresizingMaskIntoConstraints:" => set_translates_autoresizing_mask,
             c"v20@0:8c16";
         "translatesAutoresizingMaskIntoConstraints" => translates_autoresizing_mask, c"c16@0:8";
+        // A view with no text has no baseline of its own.
+        "firstBaselineOffsetFromTop" => no_baseline_offset, c"d16@0:8";
+        "lastBaselineOffsetFromBottom" => no_baseline_offset, c"d16@0:8";
+        // `NSUserInterfaceItemIdentification`.
+        "identifier" => crate::props::get_object, c"@16@0:8";
+        "setIdentifier:" => crate::props::set_copied, c"v24@0:8@16";
         "enclosingScrollView" => enclosing_scroll_view, c"@16@0:8";
         "isDescendantOf:" => is_descendant_of, c"c24@0:8@16";
         "viewWillMoveToWindow:" => hook_with_object, c"v24@0:8@16";
         "viewDidMoveToWindow" => hook, c"v16@0:8";
         "viewWillMoveToSuperview:" => hook_with_object, c"v24@0:8@16";
         "viewDidMoveToSuperview" => hook, c"v16@0:8";
+        "viewDidHide" => hook, c"v16@0:8";
+        "viewDidUnhide" => hook, c"v16@0:8";
         "didAddSubview:" => hook_with_object, c"v24@0:8@16";
         "willRemoveSubview:" => hook_with_object, c"v24@0:8@16";
         "removeFromSuperview" => remove_from_superview, c"v16@0:8";
@@ -3615,6 +4108,7 @@ pub(crate) fn install() {
         "wantsBestResolutionOpenGLSurface" => wants_best_resolution, c"c16@0:8";
         "backingScaleFactor" => backing_scale_factor, c"d16@0:8";
         "acceptsFirstResponder" => yes, c"c16@0:8";
+        "needsPanelToBecomeKey" => no, c"c16@0:8";
         "canBecomeKeyView" => yes, c"c16@0:8";
         "isOpaque" => yes, c"c16@0:8";
         "isFlipped" => no, c"c16@0:8";
@@ -3636,10 +4130,6 @@ pub(crate) fn install() {
         // Drawing focus rings belongs to AppKit's control renderer, which this
         // view does not have; accepting the policy still lets Qt construct it.
         "setFocusRingType:" => ignored_integer, c"v24@0:8Q16";
-        // Drag delivery is not wired to SDL yet, but registration itself has
-        // no observable result other than which future drag messages arrive.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
         "setAutoresizingMask:" => set_autoresizing_mask, c"v24@0:8Q16";
         "autoresizingMask" => autoresizing_mask, c"Q16@0:8";
         "setAutoresizesSubviews:" => set_autoresizes_subviews, c"v20@0:8c16";
@@ -3680,6 +4170,8 @@ pub(crate) fn install() {
         "wantsUpdateLayer" => no, c"c16@0:8";
         "updateLayer" => ignored, c"v16@0:8";
         "wantsLayer" => wants_layer, c"c16@0:8";
+        "setCanDrawSubviewsIntoLayer:" => set_can_draw_subviews_into_layer, c"v20@0:8c16";
+        "canDrawSubviewsIntoLayer" => can_draw_subviews_into_layer, c"c16@0:8";
         "setAllowedTouchTypes:" => set_allowed_touch_types, c"v24@0:8Q16";
         "allowedTouchTypes" => allowed_touch_types, c"Q16@0:8";
         "setClipsToBounds:" => set_clips_to_bounds, c"v20@0:8c16";
@@ -3718,6 +4210,126 @@ mod tests {
         }
     }
 
+    #[test]
+    fn contents_fade_like_the_cpu_only_by_their_layers_own_opacity() {
+        let parent = view(rect(0.0, 0.0, 10.0, 10.0));
+        let child = view(rect(0.0, 0.0, 5.0, 5.0));
+        // SAFETY: both are views, and the selectors' own signatures.
+        unsafe {
+            add_subview(parent, objc::sel::get("addSubview:"), child);
+            set_wants_layer(parent, objc::sel::get("setWantsLayer:"), 1);
+            set_wants_layer(child, objc::sel::get("setWantsLayer:"), 1);
+        }
+        let (above, own) = (view_of(parent).layer, view_of(child).layer);
+        let now = darwin::mach::media_time();
+        // SAFETY: layers, with the setters' own signatures.
+        unsafe { crate::coreanimation::set_opacity_for_test(own, 0.5) };
+        assert!(fades_contents_like_the_cpu(child, now));
+        unsafe { crate::coreanimation::set_opacity_for_test(above, 0.5) };
+        assert!(!fades_contents_like_the_cpu(child, now));
+        unsafe { crate::coreanimation::set_opacity_for_test(above, 1.0) };
+        // A layer of the guest's own between the view's and its superview's.
+        let make: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let add_sublayer: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let calayer = objc::class::lookup(c"CALayer").unwrap();
+        let between = unsafe { make(calayer as *const _ as Id, objc::sel::get("layer")) };
+        unsafe {
+            add_sublayer(above, objc::sel::get("addSublayer:"), between);
+            add_sublayer(between, objc::sel::get("addSublayer:"), own);
+            crate::coreanimation::set_opacity_for_test(between, 0.5);
+        }
+        assert!(!fades_contents_like_the_cpu(child, now));
+    }
+
+    #[test]
+    fn contents_faded_with_subviews_do_not_fade_like_the_cpu() {
+        let parent = view(rect(0.0, 0.0, 10.0, 10.0));
+        let child = view(rect(0.0, 0.0, 5.0, 5.0));
+        // SAFETY: a view, and the selector's own signature.
+        unsafe { set_wants_layer(parent, objc::sel::get("setWantsLayer:"), 1) };
+        unsafe { crate::coreanimation::set_opacity_for_test(view_of(parent).layer, 0.5) };
+        let now = darwin::mach::media_time();
+        assert!(fades_contents_like_the_cpu(parent, now));
+        // SAFETY: both are views, and the selector's own signature.
+        unsafe { add_subview(parent, objc::sel::get("addSubview:"), child) };
+        assert!(!fades_contents_like_the_cpu(parent, now));
+    }
+
+    #[test]
+    fn a_ca_root_is_shown_only_by_a_view_that_is_not_hidden() {
+        let parent = view(rect(0.0, 0.0, 10.0, 10.0));
+        let child = view(rect(0.0, 0.0, 5.0, 5.0));
+        // SAFETY: both are views, and the selectors' own signatures.
+        unsafe {
+            add_subview(parent, objc::sel::get("addSubview:"), child);
+            set_wants_layer(child, objc::sel::get("setWantsLayer:"), 1);
+        }
+        let layer = view_of(child).layer as usize;
+        assert_ne!(layer, 0);
+        assert!(shows_ca_root(parent, 0, &[layer]));
+        assert!(!shows_ca_root(parent, 0, &[layer + 1]));
+        // SAFETY: as above.
+        unsafe { set_hidden(parent, objc::sel::get("setHidden:"), 1) };
+        assert!(!shows_ca_root(parent, 0, &[layer]));
+    }
+
+    static RESIZED_TO: std::sync::Mutex<Option<NSSize>> = std::sync::Mutex::new(None);
+
+    unsafe extern "C" fn recording_set_frame_size(receiver: Id, sel: Sel, size: NSSize) {
+        *RESIZED_TO.lock().unwrap() = Some(size);
+        // SAFETY: the superclass's own implementation, with the same arguments.
+        unsafe { set_frame_size(receiver, sel, size) };
+    }
+
+    #[test]
+    fn set_frame_reaches_a_set_frame_size_override() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"RosemarySizeTrackingTestView").unwrap_or_else(|| {
+            let class = objc::class::allocate_pair(
+                objc::class::lookup(c"NSView"),
+                c"RosemarySizeTrackingTestView",
+                0,
+            )
+            .expect("a subclass");
+            assert!(class.add_method(
+                objc::sel::get("setFrameSize:"),
+                recording_set_frame_size as objc::class::Imp,
+                c"v32@0:8{CGSize=dd}16",
+            ));
+            objc::class::register_pair(class);
+            class
+        });
+        // SAFETY: a fresh instance of an NSView subclass.
+        let tracked = unsafe {
+            init_with_frame(
+                objc::object::create_instance(class, 0),
+                objc::sel::get("initWithFrame:"),
+                rect(0.0, 0.0, 100.0, 100.0),
+            )
+        };
+        *RESIZED_TO.lock().unwrap() = None;
+        let send: unsafe extern "C" fn(Id, Sel, NSRect) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        // SAFETY: `-setFrame:` is `void (id, SEL, NSRect)`.
+        unsafe {
+            send(
+                tracked,
+                objc::sel::get("setFrame:"),
+                rect(5.0, 5.0, 900.0, 600.0),
+            )
+        };
+        assert_eq!(
+            *RESIZED_TO.lock().unwrap(),
+            Some(NSSize {
+                width: 900.0,
+                height: 600.0
+            })
+        );
+        assert_eq!(view_of(tracked).frame, rect(5.0, 5.0, 900.0, 600.0));
+    }
+
     /// A superview and one subview of the given mask, wired as `-addSubview:`
     /// wires them.
     fn tree(parent: NSRect, child: NSRect, mask: usize) -> (Id, Id) {
@@ -3746,6 +4358,16 @@ mod tests {
             set_alpha_value(subview, set, 0.5);
         }
         assert_eq!(effective_alpha(subview), 0.25);
+        objc::arc::release(superview);
+    }
+
+    #[test]
+    fn a_hidden_subview_takes_no_clicks() {
+        let (superview, subview) = tree(rect(0.0, 0.0, 10.0, 10.0), rect(0.0, 0.0, 5.0, 5.0), 0);
+        let point = NSPoint { x: 2.0, y: 2.0 };
+        assert_eq!(unsafe { hit_test(superview, point) }, subview);
+        view_of(subview).hidden = 1;
+        assert_eq!(unsafe { hit_test(superview, point) }, superview);
         objc::arc::release(superview);
     }
 
@@ -4133,6 +4755,11 @@ mod tests {
         let backing =
             unsafe { convert_rect_to_backing(v, objc::sel::get("convertRectToBacking:"), rect) };
         assert_eq!(backing, rect);
+        let point = NSPoint { x: 12.0, y: 34.0 };
+        // SAFETY: `-convertPointToBacking:` is `NSPoint (id, SEL, NSPoint)`.
+        let backing =
+            unsafe { convert_point_to_backing(v, objc::sel::get("convertPointToBacking:"), point) };
+        assert_eq!(backing, point);
     }
 
     /// A subview knows its superview, and the superview lists it.
@@ -4294,6 +4921,175 @@ mod tests {
             "empty redraw left native pixels above the static Metal source"
         );
         crate::backing::forget(native);
+        objc::arc::release(window);
+    }
+
+    /// Whichever was last given a picture: a view that takes a new surface
+    /// gives its overlay up and sets it again.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn overlapping_overlays_are_stacked_as_their_views_are() {
+        const BELOW: [u8; 4] = [0, 0, 255, 255];
+        const ABOVE: [u8; 4] = [0, 255, 0, 255];
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let frame = |width, height| NSRect {
+            origin: NSPoint { x: 0.0, y: 0.0 },
+            size: NSSize { width, height },
+        };
+        let create = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+        };
+        let view = |frame| unsafe {
+            init_with_frame(create(c"NSView"), objc::sel::get("initWithFrame:"), frame)
+        };
+        let window = create(c"NSWindow");
+        let content = view(frame(64.0, 64.0));
+        let (below, above) = (view(frame(64.0, 64.0)), view(frame(64.0, 64.0)));
+        unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, NSRect, u64, u64, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let init_window = objc::sel::get("initWithContentRect:styleMask:backing:defer:");
+            init(window, init_window, frame(64.0, 64.0), 0, 2, 0);
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            send(window, objc::sel::get("setContentView:"), content);
+            send(content, objc::sel::get("addSubview:"), below);
+            send(content, objc::sel::get("addSubview:"), above);
+            send(window, objc::sel::get("orderFront:"), std::ptr::null_mut());
+        }
+        let show = |view, color: [u8; 4]| {
+            crate::backing::set_overlay(
+                view,
+                crate::backing::Overlay {
+                    width: 1,
+                    height: 1,
+                    picture: crate::backing::Picture::Pixels(color.to_vec()),
+                },
+            );
+        };
+        show(above, ABOVE);
+        show(below, BELOW);
+        assert_eq!(crate::backing::shown_pixel_for_tests(window, 32, 32), ABOVE);
+
+        // A GPU frame below the pixels must not cover them on presentation.
+        use crate::backing::{Dmabuf, GpuPicture, Overlay, Picture, Store};
+        let picture = std::sync::Arc::new(Dmabuf {
+            width: 1,
+            height: 1,
+            fourcc: crate::backing::DRM_FORMAT_XRGB8888,
+            modifier: crate::backing::DRM_FORMAT_MOD_INVALID,
+            planes: Vec::new(),
+            surface: None,
+        });
+        crate::backing::set_overlay(
+            below,
+            Overlay {
+                width: 1,
+                height: 1,
+                picture: Picture::Dmabuf(picture),
+            },
+        );
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let overlays = crate::backing::gpu_overlay_instances_for_tests(sdl, &Store::new(64, 64));
+        assert_eq!(overlays.len(), 2);
+        assert!(matches!(overlays[0].picture, GpuPicture::Dmabuf(_)));
+        let GpuPicture::Pixels(pixels) = &overlays[1].picture else {
+            panic!("missing foreground pixels")
+        };
+        assert_eq!(overlays[1].view, above as usize);
+        assert_eq!(&pixels[..4], &ABOVE);
+    }
+
+    /// A drawable larger than its layer, under a gravity other than `resize`,
+    /// reaches the compositor at its own size from where the gravity puts it,
+    /// as the readback path presents it.
+    #[test]
+    fn metal_scene_places_an_oversized_drawable_by_gravity() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        if !unsafe {
+            crate::window::init_with_content_rect_for_tests(window, rect(0.0, 0.0, 320.0, 240.0))
+        } {
+            return;
+        }
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let content = view(rect(0.0, 0.0, 320.0, 240.0));
+        let set_content: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe { set_content(window, objc::sel::get("setContentView:"), content) };
+        let metal_view = view(rect(0.0, 0.0, 320.0, 240.0));
+        let metal_cls = objc::class::lookup(c"CAMetalLayer").unwrap();
+        let maker = objc::sel::get("layer");
+        let make_metal: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id = unsafe {
+            std::mem::transmute(
+                metal_cls
+                    .metaclass()
+                    .method(maker)
+                    .unwrap()
+                    .implementation(),
+            )
+        };
+        let metal = unsafe { make_metal(metal_cls as *const _ as Id, maker) };
+        unsafe {
+            set_layer(metal_view, objc::sel::get("setLayer:"), metal);
+            add_subview(content, objc::sel::get("addSubview:"), metal_view);
+        }
+        let set_drawable_size: unsafe extern "C" fn(Id, objc::sel::Sel, NSSize) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            set_drawable_size(
+                metal,
+                objc::sel::get("setDrawableSize:"),
+                NSSize {
+                    width: 512.0,
+                    height: 256.0,
+                },
+            );
+        }
+        let view_frame = unsafe { presentation_frame(metal_view) }.unwrap();
+        let scene_frame = || {
+            let (scene, _) = capture_metal_scene(sdl, darwin::mach::media_time()).unwrap();
+            scene
+                .iter()
+                .find(|item| item.layer == metal as usize)
+                .unwrap()
+                .frame
+        };
+        let unplaced = scene_frame();
+        assert_eq!(
+            (unplaced.x, unplaced.y, unplaced.width, unplaced.height),
+            (
+                view_frame.x,
+                view_frame.y,
+                view_frame.width,
+                view_frame.height
+            )
+        );
+        crate::coreanimation::set_gravity(metal, crate::coreanimation::Gravity::TopLeft);
+        let placed = scene_frame();
+        assert_eq!((placed.x, placed.y), (view_frame.x, view_frame.y));
+        let pixels_per_point = f64::from(view_frame.width) / 320.0;
+        assert_eq!(
+            (placed.width, placed.height),
+            (
+                (512.0 * pixels_per_point).round() as u32,
+                (256.0 * pixels_per_point).round() as u32
+            )
+        );
         objc::arc::release(window);
     }
 
@@ -5002,6 +5798,87 @@ mod tests {
     }
 
     #[test]
+    fn a_composited_change_updates_the_cached_underlay_in_place() {
+        use crate::backing;
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if !sdl3::may_pump() {
+            return;
+        }
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        if !unsafe {
+            crate::window::init_with_content_rect_for_tests(window, rect(0.0, 0.0, 160.0, 120.0))
+        } {
+            return;
+        }
+        let sdl = unsafe { crate::window::sdl_window(window) };
+        let [content, below, beside, metal_view, above] = [
+            rect(0.0, 0.0, 160.0, 120.0),
+            rect(10.0, 10.0, 40.0, 30.0),
+            rect(100.0, 60.0, 30.0, 20.0),
+            rect(0.0, 0.0, 160.0, 120.0),
+            rect(25.0, 20.0, 30.0, 22.0),
+        ]
+        .map(view);
+        let make: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let set: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let metal_class = objc::class::lookup(c"CAMetalLayer").unwrap() as *const _ as Id;
+        unsafe {
+            let metal = make(metal_class, objc::sel::get("layer"));
+            set(window, objc::sel::get("setContentView:"), content);
+            set_layer(metal_view, objc::sel::get("setLayer:"), metal);
+            for subview in [below, beside, metal_view, above] {
+                add_subview(content, objc::sel::get("addSubview:"), subview);
+            }
+        }
+        let paint = |view: Id, (width, height): (usize, usize), pixel: [u8; 4]| {
+            let pixels = pixel.repeat(width * height);
+            backing::set_native_view_pixels_for_tests(view, width as u32, height as u32, pixels);
+            backing::damage_view(view);
+        };
+        paint(below, (40, 30), [0, 0, 255, 255]);
+        paint(beside, (30, 20), [255, 0, 255, 255]);
+        paint(above, (30, 22), [0, 255, 0, 255]);
+        flush_metal_scenes();
+        accept_published_native_for_tests(sdl);
+        backing::compose_window_for_tests(window);
+        // Sized like the window's composite, which includes the chrome.
+        let (width, height) = sdl3::video::window_size_in_pixels(sdl).unwrap();
+        let source = backing::Store::new(width as u32, height as u32);
+        let underlay = || backing::gpu_under_metal_cached(sdl, &source).unwrap();
+        let renders = backing::gpu_underlay_render_count_for_tests;
+        underlay();
+        let before = renders();
+        paint(below, (40, 30), [255, 0, 0, 255]);
+        backing::compose_window_for_tests(window);
+        let updated = underlay();
+        assert_eq!(renders(), before);
+        let full = backing::gpu_under_metal(sdl, &source).unwrap();
+        assert!(updated.pixels == full.pixels);
+        // Nothing composited this change, so the cache cannot vouch for it.
+        let before = renders();
+        paint(below, (40, 30), [0, 255, 255, 255]);
+        underlay();
+        assert_eq!(renders(), before + 1);
+        // A composite that cannot patch the cache drops it: a later patch of
+        // another region would otherwise vouch for this change unredrawn.
+        invalidate_ca_layer(content as usize);
+        paint(below, (40, 30), [255, 255, 0, 255]);
+        backing::compose_window_for_tests(window);
+        flush_metal_scenes();
+        paint(beside, (30, 20), [0, 0, 0, 255]);
+        backing::compose_window_for_tests(window);
+        let updated = underlay();
+        let full = backing::gpu_under_metal(sdl, &source).unwrap();
+        assert!(updated.pixels == full.pixels);
+        objc::arc::release(window);
+    }
+
+    #[test]
     fn transparent_ca_sibling_is_neutral_to_admitted_native_foreground() {
         if !sdl3::isolated::run_here() {
             return;
@@ -5224,7 +6101,7 @@ mod tests {
         assert_eq!(scene[0].layer, metal as usize);
         assert_eq!(
             scene[1].layer,
-            (native as usize) | (1usize << (usize::BITS - 1))
+            (native as usize) | crate::backing::NATIVE_SOURCE_BIT
         );
         assert_eq!(scene[1].native_pixels.as_ref().unwrap().len(), 30 * 25 * 4);
         let original_revision = scene[1].native_revision;
@@ -5399,9 +6276,7 @@ mod tests {
         let content = view(rect(0.0, 0.0, 320.0, 240.0));
         let set_content = objc::sel::get("setContentView:");
         unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(objc::msg::entry());
-            f(window, set_content, content);
+            objc::msg_send!(window, set_content, content => Id; ());
         }
         let metal = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
         let maker = objc::sel::get("layer");
@@ -5535,9 +6410,7 @@ mod tests {
             "removed-on-completion CA animation did not restore model alpha"
         );
         unsafe {
-            let remove: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(objc::msg::entry());
-            remove(second, objc::sel::get("removeAnimationForKey:"), key);
+            objc::msg_send!(second, objc::sel::get("removeAnimationForKey:"), key => Id; ());
         }
         for value in [key, from, to] {
             objc::arc::release(value);
@@ -6016,6 +6889,78 @@ mod tests {
         assert!(unsafe { presentation_frame(std::ptr::null_mut()) }.is_none());
     }
 
+    /// The order and the cases are real AppKit's, recorded on macOS.
+    #[test]
+    fn views_are_told_when_they_or_an_ancestor_hide_and_unhide() {
+        crate::bootstrap();
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<(Id, bool, bool)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn record(view: Id, hidden: bool) {
+            let effective = is_hidden_or_has_hidden_ancestor(view);
+            TOLD.with_borrow_mut(|told| told.push((view, hidden, effective)));
+        }
+        unsafe extern "C" fn did_hide(receiver: Id, _sel: Sel) {
+            record(receiver, true);
+        }
+        unsafe extern "C" fn did_unhide(receiver: Id, _sel: Sel) {
+            record(receiver, false);
+        }
+        let base = objc::class::lookup(c"NSView").expect("NSView");
+        let class =
+            objc::class::allocate_pair(Some(base), c"HiddenRecorder", 0).expect("a subclass");
+        for (name, hook) in [
+            ("viewDidHide", did_hide as objc::class::Imp),
+            ("viewDidUnhide", did_unhide as objc::class::Imp),
+        ] {
+            assert!(class.add_method(objc::sel::get(name), hook, c"v16@0:8"));
+        }
+        objc::class::register_pair(class);
+        let [top, middle, leaf, hidden, other] =
+            [(); 5].map(|()| objc::object::create_instance(class, 0));
+        let hide = |view, flag| {
+            // SAFETY: a view this test made.
+            unsafe { set_hidden(view, objc::sel::get("setHidden:"), flag) }
+        };
+        let add = |parent, view| {
+            // SAFETY: as above.
+            unsafe { add_subview(parent, objc::sel::get("addSubview:"), view) }
+        };
+        let expect = |views: &[Id], hidden: bool, why: &str| {
+            let told = TOLD.take();
+            let wanted: Vec<_> = views.iter().map(|view| (*view, hidden, hidden)).collect();
+            assert_eq!(told, wanted, "{why}");
+        };
+        add(top, middle);
+        add(middle, leaf);
+        expect(&[], false, "nothing is hidden");
+        hide(top, 1);
+        expect(&[top, middle, leaf], true, "an ancestor hid");
+        hide(top, 1);
+        hide(middle, 1);
+        expect(&[], true, "they were hidden already");
+        hide(top, 0);
+        expect(&[top], false, "the middle is still hidden itself");
+        hide(middle, 0);
+        expect(&[middle, leaf], false, "the last hidden ancestor showed");
+
+        for view in [hidden, other] {
+            hide(view, 1);
+            expect(&[view], true, "a view of its own hid");
+        }
+        add(hidden, middle);
+        expect(&[middle, leaf], true, "moved into a hidden view");
+        add(other, middle);
+        expect(&[], true, "moved between hidden views");
+        // SAFETY: a view this test made.
+        unsafe { remove_from_superview(middle, objc::sel::get("removeFromSuperview")) };
+        expect(&[middle, leaf], false, "taken out of a hidden view");
+        for view in [top, middle, leaf, hidden, other] {
+            objc::arc::release(view);
+        }
+    }
+
     #[test]
     fn next_valid_key_view_skips_views_that_cannot_become_key() {
         crate::bootstrap();
@@ -6387,6 +7332,7 @@ mod tests {
                         fourcc: 0,
                         modifier: 0,
                         planes: vec![],
+                        surface: None,
                     },
                 )),
             },
@@ -6504,7 +7450,7 @@ mod tests {
         assert_eq!(scene[0].layer, metal as usize);
         assert_eq!(
             scene[1].layer,
-            (oversized as usize) | (1usize << (usize::BITS - 1))
+            (oversized as usize) | crate::backing::NATIVE_SOURCE_BIT
         );
         let frame = scene[1].frame;
         let logical = unsafe { presentation_frame(oversized) }.unwrap();
@@ -6668,6 +7614,7 @@ mod tests {
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             native_dma_sample: Some((6016, 3384, 5500, 3200)),
             native_revision: 88,
@@ -6733,6 +7680,7 @@ mod tests {
             fourcc: 0,
             modifier: 0,
             planes: vec![],
+            surface: None,
         });
         for native in [below, above, huge] {
             crate::backing::set_overlay(
@@ -6761,7 +7709,7 @@ mod tests {
         assert!(
             scene
                 .iter()
-                .any(|layer| layer.layer == ((above as usize) | (1usize << (usize::BITS - 1))))
+                .any(|layer| layer.layer == ((above as usize) | crate::backing::NATIVE_SOURCE_BIT))
         );
         let admitted = crate::backing::native_dma_above_metal(sdl);
         assert_eq!(
@@ -6791,7 +7739,7 @@ mod tests {
         assert!(
             overlays
                 .iter()
-                .all(|overlay| std::sync::Arc::ptr_eq(&overlay.picture, &shared))
+                .all(|overlay| matches!(&overlay.picture, crate::backing::GpuPicture::Dmabuf(p) if std::sync::Arc::ptr_eq(p, &shared)))
         );
         // A 6K DMA source is accepted without a full CPU allocation and
         // must remain an independent top layer rather than being flattened.
