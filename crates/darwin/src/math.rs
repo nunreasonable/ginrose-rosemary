@@ -216,12 +216,40 @@ pub const PLAIN: &[&str] = &[
     "__signbitd",
 ];
 
+/// `<math.h>`'s `MATH_ERREXCEPT`.
+const MATH_ERREXCEPT: i32 = 2;
+
+/// `int __math_errhandling(void)`: Darwin's math functions raise exceptions
+/// and leave `errno` alone.
+extern "C" fn math_errhandling() -> i32 {
+    MATH_ERREXCEPT
+}
+
+/// arm64 Darwin's `long double` is a `double`, and this host's is not.
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+mod long_double {
+    use std::ffi::c_int;
+
+    unsafe extern "C" {
+        pub fn fma(x: f64, y: f64, z: f64) -> f64;
+        pub fn frexp(x: f64, exponent: *mut c_int) -> f64;
+        pub fn ldexp(x: f64, exponent: c_int) -> f64;
+        pub fn pow(x: f64, y: f64) -> f64;
+    }
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_M {
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        "fmal" => long_double::fma,
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        "frexpl" => long_double::frexp,
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        "ldexpl" => long_double::ldexp,
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        "powl" => long_double::pow,
         "__sincosf_stret" => sincosf_stret_abi,
         "__sincos_stret" => sincos_stret_abi,
-        "__divdc3" => divdc3_abi,
-        "__mulsc3" => mulsc3_abi,
         "__exp10" => exp10_abi,
         "__exp10f" => exp10f_abi,
         "__isnanf" => classify::isnanf,
@@ -236,6 +264,11 @@ exports::exports! {
         "__signbitd" => classify::signbitd,
         "__fpclassifyf" => classify::fpclassifyf,
         "__fpclassifyd" => classify::fpclassifyd,
+        "__math_errhandling" => math_errhandling,
+    }
+    functions in crate::library::COMPILER_RT {
+        "__divdc3" => divdc3_abi,
+        "__mulsc3" => mulsc3_abi,
     }
 }
 

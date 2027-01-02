@@ -141,6 +141,48 @@ pub unsafe extern "C" fn CGBitmapContextCreate(
     context as CFTypeRef
 }
 
+/// `CGContextRef CGBitmapContextCreateWithData(void *data, size_t width,
+/// size_t height, size_t bitsPerComponent, size_t bytesPerRow, CGColorSpaceRef,
+/// uint32_t bitmapInfo, CGBitmapContextReleaseDataCallback, void *releaseInfo)`
+///
+/// The callback hears of caller-supplied `data` once the context is freed; a
+/// context that allocated its own storage has nothing to report.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn CGBitmapContextCreateWithData(
+    data: *mut c_void,
+    width: usize,
+    height: usize,
+    bits_per_component: usize,
+    bytes_per_row: usize,
+    space: CFTypeRef,
+    bitmap_info: u32,
+    release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    release_info: *mut c_void,
+) -> CFTypeRef {
+    // SAFETY: the caller's arguments, as `CGBitmapContextCreate` takes them.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            data,
+            width,
+            height,
+            bits_per_component,
+            bytes_per_row,
+            space,
+            bitmap_info,
+        )
+    };
+    if let (Some(callback), false, Some(state)) =
+        (release, data.is_null(), crate::quartz::state_of(context))
+    {
+        state.release = Some(crate::quartz::ReleaseData {
+            callback,
+            info: release_info,
+            data,
+        });
+    }
+    context
+}
+
 thread_local! {
     /// The focus context, and the focus it was last answered for.
     static FOCUS_CONTEXT: std::cell::Cell<(usize, Option<(usize, usize)>)> =
@@ -303,6 +345,22 @@ pub unsafe extern "C" fn CGContextRestoreGState(context: CFTypeRef) {
     }
 }
 
+pub unsafe extern "C" fn CGContextBeginTransparencyLayer(context: CFTypeRef, _aux: CFTypeRef) {
+    quartz::begin_layer(context, None);
+}
+
+pub unsafe extern "C" fn CGContextBeginTransparencyLayerWithRect(
+    context: CFTypeRef,
+    rect: NSRect,
+    _aux: CFTypeRef,
+) {
+    quartz::begin_layer(context, Some(rect));
+}
+
+pub unsafe extern "C" fn CGContextEndTransparencyLayer(context: CFTypeRef) {
+    quartz::end_layer(context);
+}
+
 fn gstate<'a>(context: CFTypeRef) -> Option<&'a mut quartz::GState> {
     state_of(context).map(|state| &mut state.current)
 }
@@ -315,6 +373,16 @@ pub unsafe extern "C" fn CGContextConcatCTM(context: CFTypeRef, transform: CGAff
 
 pub unsafe extern "C" fn CGContextGetCTM(context: CFTypeRef) -> CGAffineTransform {
     gstate(context).map_or(IDENTITY, |state| state.ctm)
+}
+
+/// `CGRect CGContextConvertRectToDeviceSpace(CGContextRef, CGRect)`: the box
+/// around the rectangle's image.
+pub unsafe extern "C" fn CGContextConvertRectToDeviceSpace(
+    context: CFTypeRef,
+    rect: NSRect,
+) -> NSRect {
+    // SAFETY: the caller's context.
+    unsafe { CGRectApplyAffineTransform(rect, CGContextGetCTM(context)) }
 }
 
 /// `CGContextSetCTM`, private but exported, and used by Cairo to put back a
@@ -956,7 +1024,7 @@ pub unsafe extern "C" fn CGContextStrokeLineSegments(
     // SAFETY: the caller supplies `count` points.
     let points = unsafe { std::slice::from_raw_parts(points, count) };
     if let Some(shape) = shape(context, |e, m| {
-        for pair in points.chunks_exact(2) {
+        for pair in points.as_chunks::<2>().0 {
             e.move_to(m, pair[0].x, pair[0].y);
             e.line_to(m, pair[1].x, pair[1].y);
         }
@@ -1196,6 +1264,31 @@ pub unsafe extern "C" fn CGContextShowGlyphsWithAdvances(
     show_glyphs(context, glyphs, &advances);
 }
 
+/// `void CGContextShowGlyphsAtPositions(CGContextRef, const CGGlyph *, const
+/// CGPoint *, size_t)`: each glyph at its own place in text space.
+pub unsafe extern "C" fn CGContextShowGlyphsAtPositions(
+    context: CFTypeRef,
+    glyphs: *const u16,
+    positions: *const NSPoint,
+    count: usize,
+) {
+    if glyphs.is_null() || positions.is_null() || count == 0 {
+        return;
+    }
+    let Some((face, size)) = state_face(context) else {
+        return;
+    };
+    // SAFETY: the caller supplies `count` of each.
+    let (glyphs, positions) = unsafe {
+        (
+            std::slice::from_raw_parts(glyphs, count),
+            std::slice::from_raw_parts(positions, count),
+        )
+    };
+    let positions: Vec<(f64, f64)> = positions.iter().map(|p| (p.x, p.y)).collect();
+    quartz::draw_glyphs(context, &face, size, glyphs, &positions);
+}
+
 pub unsafe extern "C" fn CGContextShowGlyphs(context: CFTypeRef, glyphs: *const u16, count: usize) {
     if glyphs.is_null() || count == 0 {
         return;
@@ -1268,6 +1361,9 @@ unsafe extern "C" fn CGContextBeginPage(_context: CFTypeRef, _media: *const NSRe
 /// `CGContextRef CGPDFContextCreateWithURL(CFURLRef, const CGRect *,
 /// CFDictionaryRef)`: NULL - there is no PDF writer, and a program printing to
 /// a file gets the failure it already handles.
+///
+/// `CGPDFContextCreate(CGDataConsumerRef, const CGRect *, CFDictionaryRef)` is
+/// the same for a consumer.
 unsafe extern "C" fn CGPDFContextCreateWithURL(
     _url: CFTypeRef,
     _media: *const NSRect,
@@ -1493,9 +1589,62 @@ const NULL_RECT: NSRect = NSRect {
     },
 };
 
+/// `CGDataConsumerRef CGDataConsumerCreateWithCFData(CFMutableDataRef)`: NULL,
+/// as only the PDF writer would write to one.
+unsafe extern "C" fn CGDataConsumerCreateWithCFData(_data: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `void CGPDFContextClose(CGContextRef)`, of the contexts never made.
+extern "C" fn CGPDFContextClose(_context: CFTypeRef) {}
+
+/// `CGPDFDocumentRef CGPDFDocumentCreateWithProvider(CGDataProviderRef)`: NULL,
+/// as for a file that is not a PDF.
+///
+/// FIXME (ACCURACY): `NSPDFImageRep`'s reader is not behind these calls.
+extern "C" fn CGPDFDocumentCreateWithProvider(_provider: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `size_t CGPDFDocumentGetNumberOfPages(CGPDFDocumentRef)`
+extern "C" fn CGPDFDocumentGetNumberOfPages(_document: CFTypeRef) -> usize {
+    0
+}
+
+/// `CGPDFPageRef CGPDFDocumentGetPage(CGPDFDocumentRef, size_t)`
+extern "C" fn CGPDFDocumentGetPage(_document: CFTypeRef, _page: usize) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CGRect CGPDFPageGetBoxRect(CGPDFPageRef, CGPDFBox)`: `CGRectNull`, as for a
+/// page that is not there.
+extern "C" fn CGPDFPageGetBoxRect(_page: CFTypeRef, _box: i32) -> NSRect {
+    crate::geometry::CG_RECT_NULL
+}
+
+/// `int CGPDFPageGetRotationAngle(CGPDFPageRef)`
+extern "C" fn CGPDFPageGetRotationAngle(_page: CFTypeRef) -> i32 {
+    0
+}
+
+/// `void CGContextDrawPDFPage(CGContextRef, CGPDFPageRef)`
+extern "C" fn CGContextDrawPDFPage(_context: CFTypeRef, _page: CFTypeRef) {}
+
 exports::exports! {
     functions {
+        "CGDataConsumerCreateWithCFData" => CGDataConsumerCreateWithCFData,
+        "CGPDFContextCreate" => CGPDFContextCreateWithURL,
+        "CGPDFContextClose" => CGPDFContextClose,
+        "CGPDFDocumentCreateWithProvider" => CGPDFDocumentCreateWithProvider,
+        "CGPDFDocumentGetNumberOfPages" => CGPDFDocumentGetNumberOfPages,
+        "CGPDFDocumentGetPage" => CGPDFDocumentGetPage,
+        "CGPDFPageGetBoxRect" => CGPDFPageGetBoxRect,
+        "CGPDFPageGetRotationAngle" => CGPDFPageGetRotationAngle,
+        "CGContextDrawPDFPage" => CGContextDrawPDFPage,
+        "CGContextConvertRectToDeviceSpace" => CGContextConvertRectToDeviceSpace,
+        "CGContextShowGlyphsAtPositions" => CGContextShowGlyphsAtPositions,
         "CGBitmapContextCreate" => CGBitmapContextCreate,
+        "CGBitmapContextCreateWithData" => CGBitmapContextCreateWithData,
         "CGBitmapContextGetData" => CGBitmapContextGetData,
         "CGBitmapContextGetWidth" => CGBitmapContextGetWidth,
         "CGBitmapContextGetHeight" => CGBitmapContextGetHeight,
@@ -1508,6 +1657,9 @@ exports::exports! {
         "CGContextRetain" => CGContextRetain,
         "CGContextRelease" => CGContextRelease,
         "CGContextSaveGState" => CGContextSaveGState,
+        "CGContextBeginTransparencyLayer" => CGContextBeginTransparencyLayer,
+        "CGContextBeginTransparencyLayerWithRect" => CGContextBeginTransparencyLayerWithRect,
+        "CGContextEndTransparencyLayer" => CGContextEndTransparencyLayer,
         "CGContextRestoreGState" => CGContextRestoreGState,
         "CGContextConcatCTM" => CGContextConcatCTM,
         "CGContextGetCTM" => CGContextGetCTM,

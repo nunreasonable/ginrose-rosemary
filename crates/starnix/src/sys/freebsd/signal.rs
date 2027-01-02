@@ -4,6 +4,10 @@ use crate::signal::{Code, Context};
 
 pub const SIGEMT: Option<c_int> = Some(libc::SIGEMT);
 pub const SIGINFO: Option<c_int> = Some(libc::SIGINFO);
+/// The fault's code, not its signal, says whether anything was mapped.
+pub const FAULT_SIGNAL_IS_THE_REASON: bool = false;
+/// FreeBSD reports `kill` as `SI_USER`, so code 0 has no sender.
+pub const KERNEL_CODE_HAS_SENDER: bool = false;
 
 // `<sys/signal.h>`; the `libc` crate does not carry these for FreeBSD.
 const SI_NOINFO: c_int = 0;
@@ -253,6 +257,14 @@ pub fn private_signal(index: u8) -> Option<c_int> {
 pub fn send_to_thread(tid: i32, signo: c_int) -> std::io::Result<()> {
     // SAFETY: plain integers; `thr_kill` only reaches this process's threads.
     match unsafe { libc::thr_kill(libc::c_long::from(tid), signo) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+pub fn send_to_thread_of(pid: i32, tid: i32, signo: c_int) -> std::io::Result<()> {
+    // SAFETY: plain integers.
+    match unsafe { libc::thr_kill2(pid, libc::c_long::from(tid), signo) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }

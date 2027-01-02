@@ -20,6 +20,108 @@ pub(super) fn known_helper(
     }
 }
 
+/// AIR intrinsics whose lowering needs constants of the result type.
+///
+/// FIXME (ACCURACY): `saturate(NaN)` is 0 in Metal, but SPIR-V's `FClamp`
+/// leaves a NaN input undefined.
+pub(super) fn typed_air_intrinsic(
+    name: &str,
+    arguments: &[Operand],
+    result: &Type,
+) -> Option<Result<InstructionKind, TranslateError>> {
+    match air_operation(name)? {
+        "convert" => match arguments {
+            [value] => integer_conversion(name, value, result).map(Ok),
+            _ => None,
+        },
+        "saturate" => Some(match arguments {
+            [value] => float_splat(result, 0.0).and_then(|min| {
+                Ok(InstructionKind::FloatClamp {
+                    value: value.clone(),
+                    min,
+                    max: float_splat(result, 1.0)?,
+                })
+            }),
+            _ => Err(semantic(format!("LLVM intrinsic {name} takes one operand"))),
+        }),
+        _ => None,
+    }
+}
+
+/// `air.convert.<kind>.<type>.<kind>.<type>` between integers of two widths.
+/// A conversion to `bool` asks whether the value is nonzero.
+fn integer_conversion(name: &str, value: &Operand, result: &Type) -> Option<InstructionKind> {
+    let suffix: Vec<_> = name.split('.').skip(2).collect();
+    let ["u" | "s", to, source @ ("u" | "s"), from] = suffix.as_slice() else {
+        return None;
+    };
+    // `i32` or `v2i32`.
+    let bits = |ty: &str| ty.rsplit_once('i')?.1.parse::<u32>().ok();
+    let (to, from_bits) = (bits(to)?, bits(from)?);
+    let op = match () {
+        () if to == from_bits => return None,
+        () if to == 1 => {
+            let source = Type::Int {
+                bits: from_bits as u8,
+                signed: false,
+            };
+            let source = match result {
+                Type::Vector { lanes, .. } => Type::Vector {
+                    element: Box::new(source),
+                    lanes: *lanes,
+                },
+                _ => source,
+            };
+            return Some(InstructionKind::IntegerCompare {
+                predicate: IntegerPredicate::NotEqual,
+                lhs: value.clone(),
+                rhs: zero_composite(&source).ok()?,
+            });
+        }
+        () if to < from_bits => ConvertOp::IntegerTruncate,
+        () if *source == "s" => ConvertOp::SignExtend,
+        () => ConvertOp::ZeroExtend,
+    };
+    Some(InstructionKind::Convert {
+        op,
+        value: value.clone(),
+    })
+}
+
+/// The operation of an `air.` intrinsic name, without its accuracy prefix.
+fn air_operation(name: &str) -> Option<&str> {
+    let operation = name.strip_prefix("air.")?.split('.').next()?;
+    Some(
+        operation
+            .strip_prefix("fast_")
+            .or_else(|| operation.strip_prefix("precise_"))
+            .unwrap_or(operation),
+    )
+}
+
+/// `value` in every lane of a floating scalar or vector type.
+pub(super) fn float_splat(ty: &Type, value: f64) -> Result<Operand, TranslateError> {
+    match ty {
+        Type::Float { bits: 16 } => Ok(Operand::Float {
+            ty: ty.clone(),
+            bits: u64::from(half::f16::from_f64(value).to_bits()),
+        }),
+        Type::Float { bits: 32 } => Ok(Operand::Float {
+            ty: ty.clone(),
+            bits: u64::from((value as f32).to_bits()),
+        }),
+        Type::Float { bits: 64 } => Ok(Operand::Float {
+            ty: ty.clone(),
+            bits: value.to_bits(),
+        }),
+        Type::Vector { element, lanes } => Ok(Operand::Composite {
+            ty: ty.clone(),
+            elements: vec![float_splat(element, value)?; usize::from(*lanes)],
+        }),
+        _ => Err(semantic("AIR floating intrinsic has a non-floating type")),
+    }
+}
+
 /// Decode an AIR intrinsic name into a Metal IR operation.
 ///
 /// AIR names are `air.<operation>[.<type suffix>]*`, where the operation may
@@ -199,6 +301,12 @@ pub(super) fn air_intrinsic(
         "asin" => unary(FloatUnaryOp::Asin),
         "acos" => unary(FloatUnaryOp::Acos),
         "atan" => unary(FloatUnaryOp::Atan),
+        "sinh" => unary(FloatUnaryOp::Sinh),
+        "cosh" => unary(FloatUnaryOp::Cosh),
+        "tanh" => unary(FloatUnaryOp::Tanh),
+        "asinh" => unary(FloatUnaryOp::Asinh),
+        "acosh" => unary(FloatUnaryOp::Acosh),
+        "atanh" => unary(FloatUnaryOp::Atanh),
         "floor" => unary(FloatUnaryOp::Floor),
         "ceil" => unary(FloatUnaryOp::Ceil),
         "round" => unary(FloatUnaryOp::Round),
@@ -314,30 +422,27 @@ pub(super) fn barrier_memory(
     })
 }
 
-/// Metal's `memory_scope`, which says what a barrier makes wait and how far an
+// Metal's `__METAL_MEMORY_SCOPE_*__` values, as its compiler defines them.
+const MEMORY_SCOPE_THREAD: u64 = 0;
+const MEMORY_SCOPE_THREADGROUP: u64 = 1;
+const MEMORY_SCOPE_DEVICE: u64 = 2;
+const MEMORY_SCOPE_SYSTEM: u64 = 3;
+const MEMORY_SCOPE_SIMDGROUP: u64 = 4;
+
+/// Metal's `thread_scope`, which says what a barrier makes wait and how far an
 /// atomic's ordering reaches.
 ///
-/// The enumerator is Metal's `memory_scope`, which AIR numbers
-/// `work_item`, `threadgroup`, `device`, `all_gpus`. Two shapes in Apple's own
-/// output fix that numbering: a plain `threadgroup_barrier(mem_threadgroup)`
-/// is `air.wg.barrier(2, 1)`, and an `atomic_fetch_add_explicit` on a `device`
-/// pointer - whose scope defaults to the device - is `air.atomic.global.add(...,
-/// 2)`. Reading 1 as the SIMD-group and 2 as the threadgroup, as this did,
-/// makes every scope one level narrower than Metal asked for: a threadgroup
-/// barrier then synchronises only a SIMD-group, which on a threadgroup wider
-/// than one SIMD-group is no barrier at all.
+/// A plain `threadgroup_barrier(mem_threadgroup)` is `air.wg.barrier(2, 1)`,
+/// and an `atomic_fetch_add_explicit` on a `device` pointer - whose scope
+/// defaults to the device - is `air.atomic.global.add(..., 2)`.
 pub(super) fn barrier_scope(operand: &Operand, name: &str) -> Result<BarrierScope, TranslateError> {
     match air_enumerator(operand, name, "scope")? {
-        // `memory_scope_work_item` orders one invocation against itself, which
-        // is narrower than anything SPIR-V spells.
-        //
-        // FIXME (ACCURACY): it is widened to the SIMD-group. A wider scope
-        // costs a stronger barrier than Metal asked for, never a weaker one.
-        0 => Ok(BarrierScope::Simdgroup),
-        1 => Ok(BarrierScope::Threadgroup),
-        // `memory_scope_all_gpus` reaches further than one device, and this
-        // runtime drives one. Widening it costs ordering, not correctness.
-        2 | 3 => Ok(BarrierScope::Device),
+        MEMORY_SCOPE_THREAD => Ok(BarrierScope::Invocation),
+        MEMORY_SCOPE_SIMDGROUP => Ok(BarrierScope::Simdgroup),
+        MEMORY_SCOPE_THREADGROUP => Ok(BarrierScope::Threadgroup),
+        // The system scope reaches further than one device, and this runtime
+        // drives one. Widening it costs ordering, not correctness.
+        MEMORY_SCOPE_DEVICE | MEMORY_SCOPE_SYSTEM => Ok(BarrierScope::Device),
         scope => Err(semantic(format!(
             "LLVM intrinsic {name} names unknown Metal memory scope {scope}"
         ))),
@@ -388,14 +493,25 @@ pub(super) fn air_atomic(
     })
 }
 
-/// Metal's `memory_order`, of which the language exposes two.
+// Metal's `__METAL_MEMORY_ORDER_*__` values, which follow C11's
+// `__ATOMIC_*` numbering; Metal has no `memory_order_consume` (1).
+const MEMORY_ORDER_RELAXED: u64 = 0;
+const MEMORY_ORDER_ACQUIRE: u64 = 2;
+const MEMORY_ORDER_RELEASE: u64 = 3;
+const MEMORY_ORDER_ACQ_REL: u64 = 4;
+const MEMORY_ORDER_SEQ_CST: u64 = 5;
+
+/// Metal's `memory_order` enumeration.
 pub(super) fn memory_order(operand: &Operand, name: &str) -> Result<MemoryOrder, TranslateError> {
     match air_enumerator(operand, name, "memory order")? {
-        0 => Ok(MemoryOrder::Relaxed),
-        // FIXME (ACCURACY): every other ordering is raised to sequential
-        // consistency. Metal's own `memory_order` has only `relaxed` and
-        // `seq_cst`, and a stronger order costs ordering, not correctness.
-        _ => Ok(MemoryOrder::SequentiallyConsistent),
+        MEMORY_ORDER_RELAXED => Ok(MemoryOrder::Relaxed),
+        MEMORY_ORDER_ACQUIRE => Ok(MemoryOrder::Acquire),
+        MEMORY_ORDER_RELEASE => Ok(MemoryOrder::Release),
+        MEMORY_ORDER_ACQ_REL => Ok(MemoryOrder::AcquireRelease),
+        MEMORY_ORDER_SEQ_CST => Ok(MemoryOrder::SequentiallyConsistent),
+        order => Err(semantic(format!(
+            "LLVM intrinsic {name} names unknown Metal memory order {order}"
+        ))),
     }
 }
 
@@ -456,12 +572,27 @@ pub(super) fn air_texture_intrinsic(
                 rest => (None, rest),
             };
             if access == "gather" {
-                let [_component] = rest else {
-                    return Err(malformed());
+                let (component, trailing) = match rest {
+                    [component] => (component, None),
+                    [component, trailing] => (component, Some(trailing)),
+                    _ => return Err(malformed()),
                 };
-                // FIXME (ACCURACY): the gathered component is a runtime
-                // operand in AIR but a literal in SPIR-V. Lower the common
-                // red-channel gather and reject any other selector.
+                if let Some(trailing) = trailing
+                    && air_enumerator(trailing, operation, "gather qualifier")? != 0
+                {
+                    return Err(semantic(format!(
+                        "AIR intrinsic air.{operation} has a nonzero gather qualifier"
+                    )));
+                }
+                let component = air_enumerator(component, operation, "gather component")?;
+                let component = u32::try_from(component)
+                    .ok()
+                    .filter(|component| *component < 4)
+                    .ok_or_else(|| {
+                        semantic(format!(
+                            "AIR intrinsic air.{operation} names gather component {component}"
+                        ))
+                    })?;
                 return Ok(Some(InstructionKind::TextureSample {
                     texture: texture.clone(),
                     sampler: sampler.clone(),
@@ -471,7 +602,7 @@ pub(super) fn air_texture_intrinsic(
                     lod: None,
                     gradient: None,
                     bias: None,
-                    gather: Some(0),
+                    gather: Some(component),
                     compare: None,
                 }));
             }
@@ -484,6 +615,20 @@ pub(super) fn air_texture_intrinsic(
                     value => {
                         return Err(semantic(format!(
                             "AIR intrinsic air.{operation} has trailing operand {value}, which needs Metal IR lowering"
+                        )));
+                    }
+                },
+                rest => rest,
+            };
+            // Newer AIR ends with a minimum level-of-detail clamp, where 0
+            // clamps nothing; Metal IR has no clamp to carry another.
+            let levels = usize::from(gradient.is_none()) * 2;
+            let rest = match rest {
+                [head @ .., clamp] if head.len() == levels => match clamp {
+                    Operand::Float { bits: 0, .. } => head,
+                    _ => {
+                        return Err(semantic(format!(
+                            "AIR intrinsic air.{operation} has a minimum level-of-detail clamp, which needs Metal IR lowering"
                         )));
                     }
                 },
@@ -510,11 +655,12 @@ pub(super) fn air_texture_intrinsic(
             }))
         }
         "read" => {
-            // (texture, coordinate, [array index], level or sample index).
+            // (texture, coordinate, [array index or cube face], level or
+            //  sample index, [access qualifier]).
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -522,7 +668,7 @@ pub(super) fn air_texture_intrinsic(
             } else {
                 (None, rest)
             };
-            let [selector] = rest else {
+            let ([selector] | [selector, _]) = rest else {
                 return Err(malformed());
             };
             Ok(Some(InstructionKind::TextureRead {
@@ -537,7 +683,7 @@ pub(super) fn air_texture_intrinsic(
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -558,6 +704,12 @@ pub(super) fn air_texture_intrinsic(
                 value: value.clone(),
             }))
         }
+        "get_num_samples" => match arguments {
+            [texture] => Ok(Some(InstructionKind::TextureQuerySamples {
+                texture: texture.clone(),
+            })),
+            _ => Err(malformed()),
+        },
         "get_width" | "get_height" | "get_depth" => {
             let [texture, lod @ ..] = arguments else {
                 return Err(malformed());

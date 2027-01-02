@@ -65,6 +65,11 @@ pub fn database() -> Option<std::path::PathBuf> {
         .find(|dir| dir.is_dir())
 }
 
+type ZoneCache = std::collections::HashMap<String, Option<std::sync::Arc<crate::tzif::Zone>>>;
+
+/// Zones read so far, by name, including names the host turned out not to have.
+static ZONES: std::sync::Mutex<Option<ZoneCache>> = std::sync::Mutex::new(None);
+
 /// The zone called `name`, read from the host's database once and kept, or
 /// `None` for a name the host does not have.
 ///
@@ -72,10 +77,6 @@ pub fn database() -> Option<std::path::PathBuf> {
 /// zone lives even when its name is not in a database this can find; UTC and
 /// GMT are answered without one.
 pub fn zone(name: &str) -> Option<std::sync::Arc<crate::tzif::Zone>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    static ZONES: Mutex<Option<HashMap<String, Option<Arc<crate::tzif::Zone>>>>> = Mutex::new(None);
-
     let mut zones = ZONES.lock().unwrap_or_else(|e| e.into_inner());
     let zones = zones.get_or_insert_default();
     if let Some(found) = zones.get(name) {
@@ -102,11 +103,64 @@ pub fn zone(name: &str) -> Option<std::sync::Arc<crate::tzif::Zone>> {
         })
         .or_else(|| match name {
             "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" => Some(crate::tzif::Zone::fixed(0, name)),
-            _ => None,
+            _ => offset_of_fixed_name(name).map(|offset| crate::tzif::Zone::fixed(offset, name)),
         })
-        .map(Arc::new);
+        .map(std::sync::Arc::new);
     zones.insert(name.to_owned(), found.clone());
     found
+}
+
+/// The largest offset CFTimeZone accepts for a fixed zone, either side of GMT.
+const MAX_FIXED_OFFSET: i64 = 18 * 3600;
+
+/// The name CFTimeZone gives a fixed-offset zone: `GMT`, or `GMT+HHMM` with
+/// `SS` appended only when the offset has seconds.
+fn fixed_name(offset: i64) -> String {
+    if offset == 0 {
+        return "GMT".to_owned();
+    }
+    let sign = if offset < 0 { '-' } else { '+' };
+    let magnitude = offset.unsigned_abs();
+    let (hours, minutes, seconds) = (magnitude / 3600, magnitude / 60 % 60, magnitude % 60);
+    match seconds {
+        0 => format!("GMT{sign}{hours:02}{minutes:02}"),
+        _ => format!("GMT{sign}{hours:02}{minutes:02}{seconds:02}"),
+    }
+}
+
+/// The offset a [`fixed_name`] stands for, so such a zone resolves by name.
+fn offset_of_fixed_name(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix("GMT")?;
+    let (sign, digits) = match rest.as_bytes().first()? {
+        b'+' => (1, &rest[1..]),
+        b'-' => (-1, &rest[1..]),
+        _ => return None,
+    };
+    if !matches!(digits.len(), 4 | 6) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let field = |range: std::ops::Range<usize>| digits.get(range)?.parse::<i64>().ok();
+    let (hours, minutes) = (field(0..2)?, field(2..4)?);
+    let seconds = if digits.len() == 6 { field(4..6)? } else { 0 };
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    let offset = sign * (hours * 3600 + minutes * 60 + seconds);
+    (offset.abs() <= MAX_FIXED_OFFSET && fixed_name(offset) == name).then_some(offset)
+}
+
+/// `CFTimeZoneRef CFTimeZoneCreateWithTimeIntervalFromGMT(CFAllocatorRef, CFTimeInterval)`:
+/// a zone always `interval` seconds from GMT, or NULL beyond +-18 hours.
+pub unsafe extern "C" fn create_with_time_interval_from_gmt(
+    _allocator: CFTypeRef,
+    interval: f64,
+) -> CFTypeRef {
+    let bound = MAX_FIXED_OFFSET as f64;
+    if !(-bound..=bound).contains(&interval) {
+        return std::ptr::null();
+    }
+    // CF drops the fraction of a second, toward zero.
+    new(&fixed_name(interval.trunc() as i64))
 }
 
 /// The zone this host is set to, as an IANA name.
@@ -127,6 +181,19 @@ pub unsafe extern "C" fn copy_default() -> CFTypeRef {
 
 pub unsafe extern "C" fn copy_system() -> CFTypeRef {
     new(&system_name())
+}
+
+/// `void CFTimeZoneResetSystem(void)`: forget what was read for the host's zone,
+/// so the next lookup sees a change to `/etc/localtime` or its contents.
+///
+/// The system name itself is never cached; what can go stale is the zone data
+/// kept under it, which for a name outside the database came from
+/// `/etc/localtime`.
+pub unsafe extern "C" fn reset_system() {
+    let mut zones = ZONES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(zones) = zones.as_mut() {
+        zones.remove(&system_name());
+    }
 }
 
 /// CFTimeZone's default abbreviation dictionary, which is what
@@ -229,6 +296,19 @@ pub unsafe fn name_of(timezone: CFTypeRef) -> Option<String> {
     // SAFETY: the name is a string this module made.
     let text = unsafe { crate::string::as_string(name) }?;
     Some(String::from_utf8_lossy(&text.utf8()).into_owned())
+}
+
+/// Seconds from 1970 to 2001, the reference date a `CFAbsoluteTime` counts from.
+const UNIX_TO_REFERENCE: f64 = 978_307_200.0;
+
+/// `CFTimeInterval CFTimeZoneGetSecondsFromGMT(CFTimeZoneRef, CFAbsoluteTime)`.
+pub unsafe extern "C" fn get_seconds_from_gmt(timezone: CFTypeRef, at: f64) -> f64 {
+    // SAFETY: a timezone from this runtime, or something `name_of` refuses.
+    let name = unsafe { name_of(timezone) };
+    let Some(zone) = name.as_deref().and_then(zone) else {
+        objc::fail!("CFTimeZoneGetSecondsFromGMT: no zone data for {name:?}");
+    };
+    zone.at((at + UNIX_TO_REFERENCE).floor() as i64).offset as f64
 }
 
 pub unsafe extern "C" fn get_name(timezone: CFTypeRef) -> CFTypeRef {

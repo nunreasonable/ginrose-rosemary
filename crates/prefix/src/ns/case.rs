@@ -1,5 +1,5 @@
+use libc::os::ffi::OsStringExt;
 use std::ffi::{CStr, CString};
-use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// `path`, spelled the way the filesystem spells it, or `None` if no
@@ -22,7 +22,8 @@ pub(crate) fn insensitive(path: &CStr) -> Option<CString> {
         return None;
     }
     let wanted = Path::new(text);
-    if wanted.symlink_metadata().is_ok() {
+    // Rooted and yet not absolute is on no drive: `/dev`, which only `libc` knows.
+    if wanted.has_root() && !wanted.is_absolute() || wanted.symlink_metadata().is_ok() {
         return None;
     }
     let mut at = match wanted.is_absolute() {
@@ -76,6 +77,13 @@ pub(crate) fn insensitive_at(dirfd: libc::c_int, path: &CStr) -> Option<CString>
 /// a directory this cannot speak for, and picking either would be a coin toss
 /// the caller has no way to notice.
 fn sole_match(directory: &Path, name: &str) -> Option<PathBuf> {
+    // The exact name already failed, and on such a volume no other spelling
+    // can succeed. Listing the directory anyway costs a scan, and on macOS a
+    // privacy prompt for a protected folder such as `~/Documents`.
+    let host = std::ffi::CString::new(directory.as_os_str().as_encoded_bytes()).ok()?;
+    if starnix::fs::folds_case(&host) {
+        return None;
+    }
     let mut found = None;
     for entry in std::fs::read_dir(directory).ok()? {
         // An incomplete enumeration cannot prove that a match is unique. In

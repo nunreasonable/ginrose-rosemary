@@ -141,19 +141,59 @@ pub(super) unsafe extern "C" fn collection_assign(
 ) {
     // SAFETY: an indexed collection of this crate's.
     let collection = unsafe { object::body::<IndexedCollection>(receiver) };
-    if let Some(element) = collection.elements.get(index) {
-        (collection.assign)(*element, object);
+    if let Some(element) = collection.element(index) {
+        (collection.assign)(element, object);
     }
 }
 
+/// A descriptor's `-colorAttachments`, `-layouts` or `-attributes`.
+///
+/// Its elements are made on first use: a render pass descriptor a game makes
+/// every pass touches one or two of its eight colour attachments, and making
+/// and freeing all eight was most of what a pass cost on the CPU.
 pub(crate) struct IndexedCollection {
+    /// One slot per index, null until [`IndexedCollection::element`] makes it.
     pub elements: Vec<Id>,
+    /// The descriptor elements are made for, until it orphans the collection.
+    pub owner: Id,
+    /// Make element `index` of `owner`, which may be null: an orphaned
+    /// collection's new elements hold their own values.
+    pub make: fn(Id, usize) -> Id,
     /// How to tell one of `elements` that its owner is gone. See [`orphan`].
     pub orphan: fn(Id),
     /// `collection[i] = object`: copy the values of a standalone descriptor,
     /// or the defaults where it is nil, into element `i`. Metal copies rather
     /// than keeping the object, so a later change to it changes nothing here.
     pub assign: fn(Id, Id),
+}
+
+impl IndexedCollection {
+    /// A collection of `count` elements of `owner`, none made yet.
+    pub(crate) fn new(
+        owner: Id,
+        count: usize,
+        make: fn(Id, usize) -> Id,
+        orphan: fn(Id),
+        assign: fn(Id, Id),
+    ) -> Self {
+        Self {
+            elements: vec![std::ptr::null_mut(); count],
+            owner,
+            make,
+            orphan,
+            assign,
+        }
+    }
+
+    /// Element `index`, made the first time it is asked for, or `None` past
+    /// the end.
+    pub(crate) fn element(&mut self, index: usize) -> Option<Id> {
+        let slot = self.elements.get_mut(index)?;
+        if slot.is_null() {
+            *slot = (self.make)(self.owner, index);
+        }
+        Some(*slot)
+    }
 }
 
 /// A child object which mutates the descriptor that vended it.
@@ -186,7 +226,12 @@ pub(crate) fn orphan(collection: Id) {
     }
     // SAFETY: a collection of this crate's.
     let collection = unsafe { object::body::<IndexedCollection>(collection) };
-    for element in &collection.elements {
+    collection.owner = std::ptr::null_mut();
+    for element in collection
+        .elements
+        .iter()
+        .filter(|element| !element.is_null())
+    {
         (collection.orphan)(*element);
     }
 }
@@ -253,34 +298,48 @@ pub(crate) unsafe fn copy_vertex_descriptor(source: Id) -> Id {
 }
 
 pub(super) unsafe extern "C" fn vertex_descriptor_init(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: a freshly allocated vertex descriptor.
+    // SAFETY: a vertex descriptor of this crate's. This is `-reset` as well as
+    // `-init`; collections vended before a reset stay this descriptor's, and
+    // their elements read the reset values through it.
     let descriptor = unsafe { object::body::<VertexDescriptor>(receiver) };
     descriptor.layouts = [VertexLayout::default(); VERTEX_SLOTS];
     descriptor.attributes = [VertexAttribute::default(); VERTEX_SLOTS];
-    // `-init` is `-reset` here, and a reset descriptor still owns whatever a
-    // previous one vended.
-    release_collections(descriptor, false);
     receiver
 }
 
-/// Give up the collections a vertex descriptor vended.
+/// Give up the collections a vertex descriptor vended, as it goes.
 ///
-/// `orphaning` only where the descriptor itself is going: a guest which holds
-/// `-layouts` past the descriptor keeps the collection and its elements alive,
-/// and orphaning leaves their setters harmless rather than writing into freed
-/// memory. A `-reset` must not orphan, because the descriptor is still there
-/// and Metal keeps setting through a collection a guest took before it.
-fn release_collections(descriptor: &mut VertexDescriptor, orphaning: bool) {
+/// A guest which holds `-layouts` past the descriptor keeps the collection and
+/// its elements alive, and orphaning leaves their setters harmless rather than
+/// writing into freed memory.
+fn release_collections(descriptor: &mut VertexDescriptor) {
     for slot in [
         &mut descriptor.layout_objects,
         &mut descriptor.attribute_objects,
     ] {
         let collection = std::mem::replace(slot, std::ptr::null_mut());
-        if orphaning {
-            orphan(collection);
-        }
+        orphan(collection);
         objc::arc::release(collection);
     }
+}
+
+fn make_vertex_element(owner: Id, index: usize, layout: bool) -> Id {
+    object::make(
+        c"RosemaryMTLVertexElement",
+        VertexElement {
+            owner,
+            index,
+            ..VertexElement::standalone(layout)
+        },
+    )
+}
+
+fn make_vertex_layout(owner: Id, index: usize) -> Id {
+    make_vertex_element(owner, index, true)
+}
+
+fn make_vertex_attribute(owner: Id, index: usize) -> Id {
+    make_vertex_element(owner, index, false)
 }
 
 pub(super) fn vertex_collection(receiver: Id, layout: bool) -> Id {
@@ -294,26 +353,21 @@ pub(super) fn vertex_collection(receiver: Id, layout: bool) -> Id {
     if !existing.is_null() {
         return existing;
     }
-    let elements = (0..VERTEX_SLOTS)
-        .map(|index| {
-            object::make(
-                c"RosemaryMTLVertexElement",
-                VertexElement {
-                    owner: receiver,
-                    index,
-                    ..VertexElement::standalone(layout)
-                },
-            )
-        })
-        .collect::<Vec<_>>();
+    let make = if layout {
+        make_vertex_layout
+    } else {
+        make_vertex_attribute
+    };
     let collection = object::make(
         c"RosemaryMTLIndexedCollection",
-        IndexedCollection {
-            elements,
+        IndexedCollection::new(
+            receiver,
+            VERTEX_SLOTS,
+            make,
             // SAFETY: every element of this collection is an `RosemaryMTLVertexElement`.
-            orphan: |element| unsafe { orphan_element::<VertexElement>(element) },
-            assign: assign_vertex_element,
-        },
+            |element| unsafe { orphan_element::<VertexElement>(element) },
+            assign_vertex_element,
+        ),
     );
     let descriptor = unsafe { object::body::<VertexDescriptor>(receiver) };
     if layout {
@@ -335,9 +389,7 @@ pub(super) unsafe extern "C" fn vertex_attributes(receiver: Id, _sel: Sel) -> Id
 pub(super) unsafe extern "C" fn indexed_element(receiver: Id, _sel: Sel, index: usize) -> Id {
     // SAFETY: an indexed collection of this crate's.
     unsafe { object::body::<IndexedCollection>(receiver) }
-        .elements
-        .get(index)
-        .copied()
+        .element(index)
         .unwrap_or(std::ptr::null_mut())
 }
 
@@ -359,7 +411,7 @@ pub(super) unsafe extern "C" fn collection_dealloc(receiver: Id, _sel: Sel) {
 /// `-[MTLVertexDescriptor dealloc]`.
 pub(super) unsafe extern "C" fn vertex_descriptor_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a vertex descriptor of this crate's.
-    release_collections(unsafe { object::body::<VertexDescriptor>(receiver) }, true);
+    release_collections(unsafe { object::body::<VertexDescriptor>(receiver) });
     objc::arc::finalize(receiver);
 }
 
@@ -373,5 +425,32 @@ pub(super) unsafe extern "C" fn set_vertex_element_value(receiver: Id, sel: Sel,
         b"setOffset:" => attribute_of(receiver).offset = value,
         b"setBufferIndex:" => attribute_of(receiver).buffer_index = value,
         _ => (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_collection_held_across_reset_is_orphaned_when_its_descriptor_goes() {
+        crate::bootstrap();
+        let descriptor = new_empty_vertex_descriptor();
+        // SAFETY: the registered methods of a vertex descriptor this test made.
+        unsafe {
+            let layouts = objc::arc::retain(vertex_layouts(descriptor, objc::sel::get("layouts")));
+            let element = indexed_element(layouts, objc::sel::get("objectAtIndexedSubscript:"), 1);
+            set_vertex_element_value(element, objc::sel::get("setStride:"), 16);
+            vertex_descriptor_init(descriptor, objc::sel::get("reset"));
+            assert_eq!(
+                vertex_layouts(descriptor, objc::sel::get("layouts")),
+                layouts
+            );
+            assert_eq!(vertex_element_value(element, objc::sel::get("stride")), 0);
+
+            objc::arc::release(descriptor);
+            assert!(object::body::<VertexElement>(element).owner.is_null());
+            objc::arc::release(layouts);
+        }
     }
 }

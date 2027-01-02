@@ -27,6 +27,8 @@ pub fn publish(executable: &Path) {
     let name = owned(bundle.and_then(|b| b.display_name()))
         .or_else(|| Some(executable.file_stem()?.to_string_lossy().into_owned()));
     if let Some(title) = name.as_deref().and_then(|n| CString::new(n).ok()) {
+        // The host otherwise lists every guest as `rosemary`.
+        sdl3::video::set_display_name(&title);
         let _ = NAME.set(title);
     }
     sdl3::set_app_metadata(&sdl3::AppMetadata {
@@ -39,6 +41,13 @@ pub fn publish(executable: &Path) {
             .map(|category| kind(category).to_string()),
         ..Default::default()
     });
+    // An `LSUIElement` or `LSBackgroundOnly` helper has no Dock icon, even
+    // once something brings up video only to ask the system theme.
+    if let Some(presence) =
+        crate::application::presence(crate::application::initial_activation_policy())
+    {
+        sdl3::video::set_presence(presence);
+    }
 }
 
 /// `LSApplicationCategoryType` as one of the three words SDL knows.

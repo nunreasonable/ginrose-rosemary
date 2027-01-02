@@ -7,8 +7,13 @@ license.workspace = true
 
 [dependencies]
 exports.workspace = true
+darwin.workspace = true
+objc.workspace = true
 corefoundation.workspace = true
 foundation.workspace = true
 chrome.workspace = true
 prefix.workspace = true
 owned_ttf_parser.workspace = true
+
+[lints]
+workspace = true

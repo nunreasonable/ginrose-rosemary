@@ -1,6 +1,6 @@
 #![cfg(not(target_os = "macos"))]
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, VaList, c_char, c_void};
 use std::io::Write;
 
 /// `os_log_type_t`. Apple's values, because the caller passes one in.
@@ -164,6 +164,8 @@ fn items(buffer: &[u8]) -> Vec<Item<'_>> {
 /// `format` is a NUL-terminated string, `buffer` holds `size` readable bytes, and
 /// any pointer argument in it points to a NUL-terminated string.
 unsafe fn format_message(format: *const c_char, buffer: *const u8, size: u32) -> String {
+    use std::io::Write as _;
+
     if format.is_null() {
         return String::new();
     }
@@ -175,16 +177,18 @@ unsafe fn format_message(format: *const c_char, buffer: *const u8, size: u32) ->
     };
     let args = items(bytes);
     let mut next = 0usize;
-    let mut out = String::with_capacity(template.len() + 32);
+    // Bytes until the end: the template is UTF-8, and a character of it is
+    // not one byte.
+    let mut out: Vec<u8> = Vec::with_capacity(template.len() + 32);
     let mut chars = template.iter().copied().peekable();
     while let Some(byte) = chars.next() {
         if byte != b'%' {
-            out.push(byte as char);
+            out.push(byte);
             continue;
         }
         if chars.peek() == Some(&b'%') {
             chars.next();
-            out.push('%');
+            out.push(b'%');
             continue;
         }
         // The annotation, then the flags, width and precision, then the
@@ -229,31 +233,34 @@ unsafe fn format_message(format: *const c_char, buffer: *const u8, size: u32) ->
         let Some(item) = args.get(next) else {
             // More conversions than arguments: say so in place rather than
             // dropping the rest of the line.
-            out.push_str("<missing>");
+            out.extend_from_slice(b"<missing>");
             continue;
         };
         next += 1;
-        match conversion {
+        // Writing to a `Vec` cannot fail.
+        let _ = match conversion {
             // SAFETY: the caller states a pointer argument is a string.
-            b's' | b'S' => out.push_str(&unsafe { item.string() }),
-            b'd' | b'i' => out.push_str(&item.signed().to_string()),
-            b'u' => out.push_str(&item.unsigned().to_string()),
-            b'x' => out.push_str(&format!("{:x}", item.unsigned())),
-            b'X' => out.push_str(&format!("{:X}", item.unsigned())),
-            b'o' => out.push_str(&format!("{:o}", item.unsigned())),
-            b'c' => out.push(item.unsigned() as u8 as char),
-            b'f' | b'F' => out.push_str(&format!("{:.6}", item.double())),
-            b'e' | b'E' | b'g' | b'G' => out.push_str(&format!("{}", item.double())),
-            b'p' | b'P' => out.push_str(&format!("{:#x}", item.unsigned())),
+            b's' | b'S' => out.write_all(unsafe { item.string() }.as_bytes()),
+            b'd' | b'i' => write!(out, "{}", item.signed()),
+            b'u' => write!(out, "{}", item.unsigned()),
+            b'x' => write!(out, "{:x}", item.unsigned()),
+            b'X' => write!(out, "{:X}", item.unsigned()),
+            b'o' => write!(out, "{:o}", item.unsigned()),
+            // As a Latin-1 character, so a high byte stays readable in the
+            // UTF-8 text rather than becoming a replacement character.
+            b'c' => write!(out, "{}", item.unsigned() as u8 as char),
+            b'f' | b'F' => write!(out, "{:.6}", item.double()),
+            b'e' | b'E' | b'g' | b'G' => write!(out, "{}", item.double()),
+            b'p' | b'P' => write!(out, "{:#x}", item.unsigned()),
             // An object's `-description` is Foundation's to answer and this crate
             // is underneath it, so the pointer is what there is. The descriptor
             // is what says it was an object rather than a number.
-            b'@' => out.push_str(&format!("<object {:#x}>", item.unsigned())),
-            other => out.push_str(&format!("<%{}>", other as char)),
-        }
+            b'@' => write!(out, "<object {:#x}>", item.unsigned()),
+            other => write!(out, "<%{}>", other as char),
+        };
         let _ = item.descriptor;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `os_log_t os_log_create(const char *subsystem, const char *category)`
@@ -302,12 +309,18 @@ unsafe extern "C" fn _os_log_impl(
     buffer: *const u8,
     size: u32,
 ) {
+    // SAFETY: the caller's format and buffer.
+    let message = unsafe { format_message(format, buffer, size) };
+    emit(log, kind, &message);
+}
+
+/// Write one message at `kind` to `log`, as a line on stderr.
+pub fn emit(log: *const c_void, kind: u8, message: &str) {
     // Checked here as well as at the call site: a caller is allowed to log
     // without asking first, and `os_log` itself drops a disabled message.
     if kind == log_type::DEBUG && !debug_enabled() {
         return;
     }
-    let message = unsafe { format_message(format, buffer, size) };
     let level = match kind {
         log_type::FAULT => "fault",
         log_type::ERROR => "error",
@@ -334,6 +347,90 @@ unsafe extern "C" fn _os_log_impl(
     // One write, so that a line from another thread cannot land inside this one.
     let line = format!("{prefix}{message}\n");
     let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// `format` as a plain printf format: `os_log`'s annotations dropped, as in
+/// [`format_message`], and `%@` - an object, whose description is
+/// Foundation's to give - written as its address.
+pub fn plain_format(format: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(format.len());
+    let mut bytes = format.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        out.push(byte);
+        if byte != b'%' {
+            continue;
+        }
+        if bytes.peek() == Some(&b'%') {
+            out.push(bytes.next().unwrap_or(b'%'));
+            continue;
+        }
+        if bytes.peek() == Some(&b'{') {
+            for byte in bytes.by_ref() {
+                if byte == b'}' {
+                    break;
+                }
+            }
+        }
+        let mut spec = Vec::new();
+        for byte in bytes.by_ref() {
+            spec.push(byte);
+            if byte.is_ascii_alphabetic() && !b"hljztqL".contains(&byte) || byte == b'@' {
+                break;
+            }
+        }
+        match spec.last() {
+            Some(b'@') => {
+                out.pop();
+                out.extend_from_slice(b"<object %p>");
+            }
+            _ => out.extend_from_slice(&spec),
+        }
+    }
+    out
+}
+
+/// `void _os_log_internal(void *dso, os_log_t log, os_log_type_t type,
+/// const char *message, ...)`: the call the open-source `<os/log.h>` makes,
+/// with the arguments as a C variadic list rather than an encoded buffer.
+///
+/// # Safety
+///
+/// `format` is NUL-terminated and `ap` matches it.
+unsafe extern "C" fn os_log_internal_v(
+    _dso: *const c_void,
+    log: *const c_void,
+    kind: u8,
+    format: *const c_char,
+    ap: VaList,
+) {
+    if format.is_null() || (kind == log_type::DEBUG && !debug_enabled()) {
+        return;
+    }
+    // SAFETY: the caller's NUL-terminated format.
+    let mut plain = plain_format(unsafe { CStr::from_ptr(format) }.to_bytes());
+    plain.push(0);
+    let mut text: *mut c_char = std::ptr::null_mut();
+    // SAFETY: a live slot, a NUL-terminated format, and the caller's arguments,
+    // which consume it as they did the original.
+    if unsafe { crate::sprintf::rosemary_vasprintf(&raw mut text, plain.as_ptr().cast(), ap) } < 0
+        || text.is_null()
+    {
+        return;
+    }
+    // SAFETY: the rendering, NUL-terminated, from this host's `malloc`.
+    unsafe {
+        emit(log, kind, &CStr::from_ptr(text).to_string_lossy());
+        libc::free(text.cast());
+    }
+}
+
+crate::variadic! {
+    fn _os_log_internal(
+        dso: *const c_void,
+        log: *const c_void,
+        kind: u8,
+        format: *const c_char,
+    ) => os_log_internal_v;
 }
 
 /// `void *os_retain(void *)` and `void os_release(void *)`
@@ -384,29 +481,70 @@ unsafe extern "C" fn os_activity_scope_enter(_activity: *mut c_void, state: *mut
 
 unsafe extern "C" fn os_activity_scope_leave(_state: *mut u64) {}
 
+/// `bool os_signpost_enabled(os_log_t)`: only while something records them,
+/// which nothing here does.
+extern "C" fn os_signpost_enabled(_log: *const c_void) -> bool {
+    false
+}
+
+/// `void _os_signpost_emit_with_name_impl(void *dso, os_log_t, os_signpost_type_t,
+/// os_signpost_id_t, const char *name, const char *format, uint8_t *buf,
+/// uint32_t size)`
+extern "C" fn _os_signpost_emit_with_name_impl(
+    _dso: *const c_void,
+    _log: *const c_void,
+    _kind: u8,
+    _id: u64,
+    _name: *const c_char,
+    _format: *const c_char,
+    _buffer: *const u8,
+    _size: u32,
+) {
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_TRACE {
         "os_log_create" => os_log_create,
         "os_log_type_enabled" => os_log_type_enabled,
         // `_os_log_impl` and `_os_activity_create` begin with an underscore of
         // their own, in addition to Mach-O's.
         "_os_log_impl" => _os_log_impl,
+        "_os_log_internal" => _os_log_internal,
         // The level-specific entry points take the same arguments, the level
         // included, and differ only in what Apple records alongside.
         "_os_log_debug_impl" => _os_log_impl,
         "_os_log_error_impl" => _os_log_impl,
         "_os_log_fault_impl" => _os_log_impl,
-        "os_retain" => os_retain,
-        "os_release" => os_release,
         "_os_activity_create" => _os_activity_create,
         "os_activity_scope_enter" => os_activity_scope_enter,
+        "os_signpost_enabled" => os_signpost_enabled,
+        "_os_signpost_emit_with_name_impl" => _os_signpost_emit_with_name_impl,
         "os_activity_scope_leave" => os_activity_scope_leave,
+    }
+    functions in crate::library::DISPATCH {
+        "os_retain" => os_retain,
+        "os_release" => os_release,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `_os_log_internal` takes the same format `_os_log_impl` does, and the
+    /// host's printf must not see the annotations or an object conversion.
+    #[test]
+    fn a_plain_format_keeps_conversions_and_drops_annotations() {
+        assert_eq!(
+            plain_format(b"%{public}s: %d%% of %{private,uuid_t}.16P"),
+            b"%s: %d%% of %.16P"
+        );
+        assert_eq!(
+            plain_format(b"%lld then %{public}@"),
+            b"%lld then <object %p>"
+        );
+        assert_eq!(plain_format(b"no conversions"), b"no conversions");
+    }
 
     /// Build a buffer the way the compiler does at an `os_log` call site.
     fn buffer(items: &[&[u8]]) -> Vec<u8> {
@@ -468,6 +606,21 @@ mod tests {
     fn a_missing_argument_is_named_rather_than_dropped() {
         let bytes = buffer(&[]);
         assert_eq!(render(c"a=%d b=%d", &bytes), "a=<missing> b=<missing>");
+    }
+
+    #[test]
+    fn non_ascii_text_in_the_format_keeps_its_encoding() {
+        let bytes = buffer(&[&3u32.to_le_bytes()]);
+        assert_eq!(
+            render(c"caf\u{e9} \u{2192} %d", &bytes),
+            "caf\u{e9} \u{2192} 3"
+        );
+    }
+
+    #[test]
+    fn a_high_byte_character_reads_as_latin_1() {
+        let bytes = buffer(&[&0xe9u32.to_le_bytes()]);
+        assert_eq!(render(c"%c", &bytes), "\u{e9}");
     }
 
     #[test]

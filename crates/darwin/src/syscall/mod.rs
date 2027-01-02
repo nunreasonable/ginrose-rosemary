@@ -31,6 +31,21 @@ pub fn split_syscall_number(rax: u64) -> (u32, u32) {
     )
 }
 
+/// The inverse of [`split_syscall_number`].
+pub fn join_syscall_number(class: u32, number: u32) -> u64 {
+    u64::from(class << SYSCALL_CLASS_SHIFT | number & SYSCALL_NUMBER_MASK)
+}
+
+/// A raw `syscall` guest code made: `rax` as it was, class bits included, and the
+/// six argument registers. Answers the value for `%rax` or a Darwin `errno`,
+/// leaving the guest's `errno` alone; `None` when nothing here translates it.
+pub fn guest_syscall(rax: u64, args: [u64; 6]) -> Option<Result<u64, i32>> {
+    let _errno = crate::errno::Held::now();
+    let _host = ScopedHostSyscallContext::new();
+    let (class, number) = split_syscall_number(rax);
+    generic::generic_syscall_entry(class, number, args)
+}
+
 pub fn setup_syscall_handler() -> io::Result<()> {
     static SYSCALL_INTERPOSE: LazyLock<bool> = LazyLock::new(|| {
         if let Ok(val) = std::env::var("ROSEMARY_SYSCALL_INTERPOSE") {

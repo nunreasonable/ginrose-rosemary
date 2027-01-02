@@ -12,24 +12,34 @@ pub(super) unsafe extern "C" fn set_purgeable_state(_receiver: Id, _sel: Sel, _s
     MTL_PURGEABLE_STATE_NON_VOLATILE
 }
 
+unsafe extern "C" fn buffer_device(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a buffer of this crate's.
+    crate::device_of_gpu(unsafe { object::body_ref::<Buffer>(receiver) }.gpu)
+}
+
+unsafe extern "C" fn texture_device(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a texture of this crate's.
+    crate::device_of_gpu(unsafe { object::body_ref::<Texture>(receiver) }.gpu)
+}
+
 pub(super) unsafe extern "C" fn buffer_allocated_size(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.inner.length
+    unsafe { object::body_ref::<Buffer>(receiver) }.inner.length
 }
 
 pub(super) unsafe extern "C" fn buffer_resource_options(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.options
+    unsafe { object::body_ref::<Buffer>(receiver) }.options
 }
 
 pub(super) unsafe extern "C" fn texture_allocated_size(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a texture of this crate's.
-    unsafe { object::body::<Texture>(receiver) }.accounted() as u64
+    unsafe { object::body_ref::<Texture>(receiver) }.accounted() as u64
 }
 
 pub(super) unsafe extern "C" fn texture_resource_options(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a texture of this crate's.
-    unsafe { object::body::<Texture>(receiver) }
+    unsafe { object::body_ref::<Texture>(receiver) }
         .descriptor
         .storage_mode
         << 4
@@ -60,6 +70,7 @@ pub(super) fn install(class: &'static objc::class::Class) {
 /// makes a texture from.
 pub(super) fn install_texture(class: &'static objc::class::Class) {
     methods!(class, {
+        "device" => texture_device, c"@16@0:8";
         "allocatedSize" => texture_allocated_size, c"Q16@0:8";
         "resourceOptions" => texture_resource_options, c"Q16@0:8";
         "isFramebufferOnly" => no, c"B16@0:8";
@@ -68,7 +79,8 @@ pub(super) fn install_texture(class: &'static objc::class::Class) {
         "parentTexture" => crate::nil, c"@16@0:8";
         "rootResource" => crate::nil, c"@16@0:8";
         "buffer" => crate::nil, c"@16@0:8";
-        "iosurface" => crate::nil, c"^{__IOSurface=}16@0:8";
+        "iosurface" => surface::texture_surface, c"^{__IOSurface=}16@0:8";
+        "iosurfacePlane" => surface::texture_surface_plane, c"Q16@0:8";
         "parentRelativeLevel" => crate::zero, c"Q16@0:8";
         "parentRelativeSlice" => crate::zero, c"Q16@0:8";
     });
@@ -76,6 +88,7 @@ pub(super) fn install_texture(class: &'static objc::class::Class) {
 
 pub(super) fn install_buffer(class: &'static objc::class::Class) {
     methods!(class, {
+        "device" => buffer_device, c"@16@0:8";
         "allocatedSize" => buffer_allocated_size, c"Q16@0:8";
         "resourceOptions" => buffer_resource_options, c"Q16@0:8";
     });

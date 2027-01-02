@@ -1,5 +1,3 @@
-# Maintainer: effects3d <effects3dee@gmail.com>
-
 pkgname=rosemary
 pkgver=0.2.1
 pkgrel=1
@@ -14,9 +12,8 @@ depends=(
     libxkbcommon
     zlib
 )
-makedepends=(cargo)
+makedepends=(cargo pkgconf sdl3)
 optdepends=(
-    'openal: OpenAL support'
     'sdl3: For running GUI apps'
     'vulkan-driver: Metal support'
     'vulkan-icd-loader: Metal support'

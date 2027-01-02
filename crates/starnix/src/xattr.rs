@@ -4,9 +4,9 @@
 //! convention maps them. A host that cannot keep them answers
 //! [`Unsupported`](std::io::ErrorKind::Unsupported).
 
+use libc::os::fd::RawFd;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::RawFd;
 
 use crate::{fd, sys};
 
@@ -69,4 +69,38 @@ pub fn remove(target: Target<'_>, name: &CStr) -> io::Result<()> {
 /// Whether `error` says the attribute is not on the file.
 pub fn is_missing(error: &io::Error) -> bool {
     sys::xattr_is_missing(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libc::os::error::ErrorExt;
+
+    #[test]
+    fn a_value_is_read_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("starnix-xattr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, b"").unwrap();
+        let path = CString::new(file.to_str().unwrap()).unwrap();
+        let target = Target::Path(&path, true);
+        match set(target, c"user.starnix.test", b"0123456789") {
+            // A filesystem without user attributes has nowhere to keep one.
+            Err(e) if e.errno() == Some(libc::ENOTSUP) => {}
+            Err(e) => panic!("{e}"),
+            Ok(()) => {
+                assert_eq!(get(target, c"user.starnix.test", &mut []).unwrap(), 10);
+                let mut short = [0u8; 4];
+                let error = get(target, c"user.starnix.test", &mut short).unwrap_err();
+                assert_eq!(error.errno(), Some(libc::ERANGE));
+                let mut whole = [0u8; 16];
+                let got = get(target, c"user.starnix.test", &mut whole).unwrap();
+                assert_eq!(&whole[..got], b"0123456789");
+                remove(target, c"user.starnix.test").unwrap();
+                let error = get(target, c"user.starnix.test", &mut whole).unwrap_err();
+                assert!(is_missing(&error), "{error}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

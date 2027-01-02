@@ -1,5 +1,7 @@
 mod helpers;
 pub mod key;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod tpidrro;
 
 pub mod slot {
     pub const SELF: usize = 0;
@@ -47,12 +49,23 @@ thread_local! {
     static BASE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
+/// Guest code reaches this on every `pthread_getspecific` and thread-local
+/// access, so the cached answer is a read, inlined where it is asked for, and
+/// making the array the first time is a call of its own.
 #[cfg(not(target_os = "macos"))]
+#[inline]
 pub fn tsd_base() -> u64 {
     let cached = BASE.with(|base| base.get());
     if cached != 0 {
         return cached;
     }
+    first_tsd_base()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[cold]
+#[inline(never)]
+fn first_tsd_base() -> u64 {
     let key = synthetic_key();
     // SAFETY: `key` was created by `pthread_key_create` below and is never deleted.
     let existing = unsafe { libc::pthread_getspecific(key) };
@@ -65,15 +78,13 @@ pub fn tsd_base() -> u64 {
     // SAFETY: as above; `base` is a leaked allocation this thread now owns, and
     // `release` frees it when the thread ends.
     unsafe { libc::pthread_setspecific(key, base as usize as *const core::ffi::c_void) };
-    // A new thread starts with its parent's thread pointer - `clone` copies it -
-    // so a host thread that runs Darwin code without entering reads the parent's
-    // `pthread_self`, thread-locals and allocator identity. Installed here so that
-    // the first Darwin call on such a thread ends the sharing. Host code never
-    // reads this register.
-    #[cfg(all(
-        any(target_os = "linux", target_os = "freebsd"),
-        target_arch = "x86_64"
-    ))]
+    // A new thread starts with its parent's `%gs` - `clone` copies it - so a
+    // host thread that runs Darwin code without entering reads the parent's
+    // `pthread_self`, thread-locals and allocator identity; on aarch64 Linux it
+    // starts with no `TPIDRRO_EL0` at all. Installed here so that the first
+    // Darwin call on such a thread finds its own. Host code never reads this
+    // register.
+    #[cfg(installs_tsd_register)]
     if INSTALLED.with(|at| at.get()) == 0 {
         set_thread_pointer(base);
     }
@@ -108,10 +119,7 @@ unsafe extern "C" fn release(block: *mut core::ffi::c_void) {
     // SAFETY: the key is this module's own and `block` is the array it held.
     if unsafe { libc::pthread_setspecific(synthetic_key(), block as *const _) } == 0 {
         // SAFETY: just installed as this thread's array.
-        #[cfg(all(
-            any(target_os = "linux", target_os = "freebsd"),
-            target_arch = "x86_64"
-        ))]
+        #[cfg(owns_tsd_keys)]
         unsafe {
             key::run_destructors(words)
         };
@@ -149,6 +157,7 @@ const _: () = assert!(
 /// its control block - and so the block - to a later thread.
 #[cfg(not(target_os = "macos"))]
 fn allocate() -> u64 {
+    crate::pthread::register_current();
     let thread = crate::pthread::handle::current();
     let base = thread + crate::pthread::handle::TSD_OFFSET as u64;
     // SAFETY: `handle` leaked a `SIZE`-byte block for this thread, which the
@@ -164,7 +173,7 @@ fn allocate() -> u64 {
 }
 
 pub fn host_thread_pointer() -> u64 {
-    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    #[cfg(all(not(any(target_os = "macos", windows)), target_arch = "aarch64"))]
     {
         let tp: u64;
         unsafe {
@@ -172,7 +181,7 @@ pub fn host_thread_pointer() -> u64 {
         };
         tp
     }
-    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+    #[cfg(all(not(any(target_os = "macos", windows)), target_arch = "x86_64"))]
     {
         let tp: u64;
         unsafe { std::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags)) };
@@ -180,6 +189,7 @@ pub fn host_thread_pointer() -> u64 {
     }
     #[cfg(any(
         target_os = "macos",
+        windows,
         not(any(target_arch = "aarch64", target_arch = "x86_64"))
     ))]
     {
@@ -211,15 +221,36 @@ pub struct DarwinThread {
     _syscalls: crate::syscall::ScopedGuestSyscallContext,
 }
 
-pub const fn can_enter_darwin() -> bool {
-    cfg!(target_os = "macos")
-        || cfg!(all(
-            any(target_os = "linux", target_os = "freebsd"),
-            target_arch = "x86_64"
-        ))
+/// Whether Darwin code can find this thread's array where it looks for it. On
+/// aarch64 Linux that takes Rosemary's kernel module, probed on first ask.
+pub fn can_enter_darwin() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        tpidrro::available()
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        cfg!(any(target_os = "macos", installs_tsd_register))
+    }
 }
 
-const fn swaps() -> bool {
+/// Why [`can_enter_darwin`] is false, where the host could say.
+pub fn darwin_entry_refusal() -> Option<String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        tpidrro::refusal()
+    }
+    #[cfg(windows)]
+    {
+        Some("Windows gives no thread the gs base a Mac program reads its own state from".into())
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
+    {
+        None
+    }
+}
+
+fn swaps() -> bool {
     can_enter_darwin() && !cfg!(target_os = "macos")
 }
 
@@ -275,6 +306,28 @@ impl Drop for HostThread {
     }
 }
 
+/// `void _thread_set_tsd_base(void *)`: point this thread's Darwin thread
+/// register somewhere else, as Wine does to make `%gs` its TEB.
+///
+/// FIXME (ACCURACY): host code that enters guest code again reinstalls the
+/// Darwin array, where on Darwin the register keeps whatever was last set.
+pub unsafe extern "C" fn _thread_set_tsd_base(base: *mut core::ffi::c_void) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = base;
+        eprintln!("rosemary: _thread_set_tsd_base: the host owns this thread's register");
+        std::process::abort();
+    }
+    #[cfg(not(target_os = "macos"))]
+    set_thread_pointer(base as usize as u64);
+}
+
+exports::exports! {
+    functions in crate::library::SYSTEM_KERNEL {
+        "_thread_set_tsd_base" => _thread_set_tsd_base,
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[inline(always)]
 fn set_thread_pointer(base: u64) {
@@ -316,35 +369,31 @@ fn set_thread_pointer(base: u64) {
     INSTALLED.with(|at| at.set(base));
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "freebsd"),
-    target_arch = "x86_64"
-))]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[inline(always)]
+fn set_thread_pointer(base: u64) {
+    if tpidrro::set(base) {
+        INSTALLED.with(|at| at.set(base));
+    }
+}
+
+#[cfg(installs_tsd_register)]
 thread_local! {
     static INSTALLED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 pub fn entered() -> bool {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "freebsd"),
-        target_arch = "x86_64"
-    ))]
+    #[cfg(installs_tsd_register)]
     {
         INSTALLED.with(|at| at.get()) == tsd_base()
     }
-    #[cfg(not(all(
-        any(target_os = "linux", target_os = "freebsd"),
-        target_arch = "x86_64"
-    )))]
+    #[cfg(not(installs_tsd_register))]
     {
         !swaps()
     }
 }
 
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "freebsd"),
-    target_arch = "x86_64"
-)))]
+#[cfg(not(installs_tsd_register))]
 fn set_thread_pointer(_base: u64) {
     debug_assert!(!swaps(), "a host that swaps must say how");
 }
@@ -403,10 +452,7 @@ mod tests {
     /// Mono's `mono_mach_init` finds a thread's values this way, and falls back to
     /// guessing when no offset it probes holds the value it set.
     #[test]
-    #[cfg(all(
-        any(target_os = "linux", target_os = "freebsd"),
-        target_arch = "x86_64"
-    ))]
+    #[cfg(installs_tsd_register)]
     fn a_value_is_at_its_key_in_pthread_self() {
         let key = key::Key::create(None).unwrap();
         key.set(0xdead_beef as *mut core::ffi::c_void);

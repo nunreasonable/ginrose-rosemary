@@ -576,7 +576,7 @@ pub unsafe extern "C" fn CFPreferencesSetMultiple(
         }
     }
     if let Some(set) = unsafe { crate::collections::dictionary(keys_to_set) } {
-        for (key, value) in set.entries.clone() {
+        for (key, value) in set.entries().to_vec() {
             // SAFETY: a pair from the caller's dictionary and the caller's domain.
             unsafe { CFPreferencesSetAppValue(key, value, application) };
         }
@@ -592,6 +592,14 @@ pub extern "C" fn CFPreferencesAppSynchronize(application: CFTypeRef) -> u8 {
     let domain = unsafe { domain_of(application) };
     with_loaded(&domain, true, |_, _| ());
     1
+}
+
+/// `Boolean CFPreferencesAppValueIsForced(CFStringRef key, CFStringRef application)`
+///
+/// A value is forced only by a managed-preferences profile, which a prefix has
+/// no way to install, so none is.
+pub extern "C" fn CFPreferencesAppValueIsForced(_key: CFTypeRef, _application: CFTypeRef) -> u8 {
+    0
 }
 
 /// `Boolean CFPreferencesSynchronize(CFStringRef, CFStringRef, CFStringRef)`
@@ -615,6 +623,7 @@ exports::exports! {
         "CFPreferencesCopyMultiple" => CFPreferencesCopyMultiple,
         "CFPreferencesSetMultiple" => CFPreferencesSetMultiple,
         "CFPreferencesAppSynchronize" => CFPreferencesAppSynchronize,
+        "CFPreferencesAppValueIsForced" => CFPreferencesAppValueIsForced,
         "CFPreferencesSynchronize" => CFPreferencesSynchronize,
     }
 }

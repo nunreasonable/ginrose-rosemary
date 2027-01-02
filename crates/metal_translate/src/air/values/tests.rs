@@ -42,6 +42,83 @@ fn a_device_atomic_names_the_device_scope() {
 }
 
 #[test]
+fn a_work_item_memory_scope_stays_with_one_invocation() {
+    let kind = air_intrinsic(
+        "air.atomic.local.add.u.i32",
+        &[
+            Operand::Value(ValueId(0)),
+            Operand::u32(1),
+            Operand::u32(0),
+            Operand::u32(0),
+        ],
+    )
+    .expect("the atomic is lowered");
+    let InstructionKind::Atomic { scope, .. } = kind else {
+        panic!("an atomic read-modify-write");
+    };
+    assert_eq!(scope, BarrierScope::Invocation);
+}
+
+/// Metal's compiler defines `__METAL_MEMORY_ORDER_*__` with C11's
+/// `__ATOMIC_*` values and leaves out `consume`.
+#[test]
+fn air_atomic_memory_orders_follow_metal_enumerators() {
+    for (enumerator, expected) in [
+        (0, MemoryOrder::Relaxed),
+        (2, MemoryOrder::Acquire),
+        (3, MemoryOrder::Release),
+        (4, MemoryOrder::AcquireRelease),
+        (5, MemoryOrder::SequentiallyConsistent),
+    ] {
+        let kind = air_intrinsic(
+            "air.atomic.global.add.u.i32",
+            &[
+                Operand::Value(ValueId(0)),
+                Operand::u32(1),
+                Operand::u32(enumerator),
+                Operand::u32(2),
+            ],
+        )
+        .expect("the atomic is lowered");
+        let InstructionKind::Atomic { order, .. } = kind else {
+            panic!("an atomic read-modify-write");
+        };
+        assert_eq!(order, expected);
+    }
+    assert!(
+        air_intrinsic(
+            "air.atomic.global.add.u.i32",
+            &[
+                Operand::Value(ValueId(0)),
+                Operand::u32(1),
+                Operand::u32(1),
+                Operand::u32(2),
+            ],
+        )
+        .is_err()
+    );
+}
+
+/// `__METAL_MEMORY_SCOPE_SIMDGROUP__` is 4, after the system scope.
+#[test]
+fn a_simdgroup_memory_scope_names_the_simdgroup() {
+    let kind = air_intrinsic(
+        "air.atomic.local.add.u.i32",
+        &[
+            Operand::Value(ValueId(0)),
+            Operand::u32(1),
+            Operand::u32(0),
+            Operand::u32(4),
+        ],
+    )
+    .expect("the atomic is lowered");
+    let InstructionKind::Atomic { scope, .. } = kind else {
+        panic!("an atomic read-modify-write");
+    };
+    assert_eq!(scope, BarrierScope::Simdgroup);
+}
+
+#[test]
 fn a_modern_texture_write_accepts_its_trailing_qualifier() {
     let texture = Operand::Value(ValueId(0));
     let coordinate = Operand::Value(ValueId(1));
@@ -126,6 +203,60 @@ fn a_modern_sample_accepts_its_trailing_zero_and_refuses_others() {
     };
     assert_eq!((lod, bias), (Some(Operand::f32(3.0)), None));
     assert!(sample(1).is_err());
+}
+
+#[test]
+fn official_air_gathers_keep_each_literal_component() {
+    let zero_offset = Operand::Composite {
+        ty: Type::Vector {
+            element: Box::new(Type::Int {
+                bits: 32,
+                signed: true,
+            }),
+            lanes: 2,
+        },
+        elements: vec![
+            Operand::Integer {
+                ty: Type::Int {
+                    bits: 32,
+                    signed: true,
+                },
+                value: 0,
+            };
+            2
+        ],
+    };
+    let gather = |component: Operand, trailing: Option<u32>| {
+        let mut arguments = vec![
+            Operand::Value(ValueId(0)),
+            Operand::Value(ValueId(1)),
+            Operand::Value(ValueId(2)),
+            Operand::Bool(true),
+            zero_offset.clone(),
+            component,
+        ];
+        arguments.extend(trailing.map(Operand::u32));
+        air_intrinsic("air.gather_texture_2d.v4f32", &arguments)
+    };
+    for component in 0..4 {
+        let InstructionKind::TextureSample {
+            gather: selected, ..
+        } = gather(Operand::u32(component), Some(0)).expect("an official modern gather")
+        else {
+            panic!("a texture gather");
+        };
+        assert_eq!(selected, Some(component));
+    }
+    let InstructionKind::TextureSample {
+        gather: selected, ..
+    } = gather(Operand::u32(2), None).expect("an older gather")
+    else {
+        panic!("a texture gather");
+    };
+    assert_eq!(selected, Some(2));
+    assert!(gather(Operand::u32(4), Some(0)).is_err());
+    assert!(gather(Operand::Value(ValueId(3)), Some(0)).is_err());
+    assert!(gather(Operand::u32(0), Some(1)).is_err());
 }
 
 #[test]
@@ -267,6 +398,8 @@ fn lowers_extractelement_36_98_using_values_not_record_pattern() {
                 parameter_types: &[1],
                 result_type: 0,
                 opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
             },
         )
         .unwrap();
@@ -338,6 +471,8 @@ fn a_switch_expands_into_a_chain_of_comparisons() {
                 parameter_types: &[],
                 result_type: 2,
                 opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
             },
         )
         .unwrap();
@@ -421,6 +556,8 @@ fn lowers_multiple_blocks_with_a_phi_and_a_forward_reference() {
                 parameter_types: &[],
                 result_type: 2,
                 opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
             },
         )
         .unwrap();
@@ -490,6 +627,8 @@ fn rejects_a_forward_reference_whose_declared_type_is_wrong() {
                     parameter_types: &[],
                     result_type: 2,
                     opaque_types: &HashMap::new(),
+                    callees: None,
+                    inline_samplers: &[],
                 },
             )
             .is_err()
@@ -519,6 +658,8 @@ fn lowers_integer_resize_and_checks_its_direction() {
                 parameter_types: &[0],
                 result_type: 1,
                 opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
             },
         )
         .unwrap();
@@ -542,6 +683,8 @@ fn lowers_integer_resize_and_checks_its_direction() {
                     parameter_types: &[0],
                     result_type: 1,
                     opaque_types: &HashMap::new(),
+                    callees: None,
+                    inline_samplers: &[],
                 }
             )
             .is_err()
@@ -578,6 +721,8 @@ fn lowers_a_modern_load_with_an_explicit_result_type() {
                 parameter_types: &[1],
                 result_type: 0,
                 opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
             },
         )
         .unwrap();
@@ -598,6 +743,8 @@ fn lowers_a_modern_load_with_an_explicit_result_type() {
                     parameter_types: &[1],
                     result_type: 0,
                     opaque_types: &HashMap::new(),
+                    callees: None,
+                    inline_samplers: &[],
                 },
             )
             .is_err()
@@ -640,6 +787,8 @@ fn extraction_uses_constant_contents_and_rejects_bad_indices() {
                 parameter_types: &[1],
                 result_type: 0,
                 opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
             },
         )
         .unwrap();
@@ -658,6 +807,8 @@ fn extraction_uses_constant_contents_and_rejects_bad_indices() {
                     parameter_types: &[1],
                     result_type: 0,
                     opaque_types: &HashMap::new(),
+                    callees: None,
+                    inline_samplers: &[],
                 }
             )
             .is_err()
@@ -673,6 +824,8 @@ fn extraction_uses_constant_contents_and_rejects_bad_indices() {
                     parameter_types: &[1],
                     result_type: 0,
                     opaque_types: &HashMap::new(),
+                    callees: None,
+                    inline_samplers: &[],
                 }
             )
             .is_err()
@@ -728,4 +881,109 @@ fn integer_constants_preserve_signed_bits() {
         Constant::Integer(1u64 << 63)
     );
     assert!(decode_constant(4, &[2, 4], &DecodedType::Integer(32)).is_err());
+}
+
+#[test]
+fn argument_buffer_load_uses_a_descriptor_instead_of_a_pointer_in_memory() {
+    use crate::air::metadata::{ArgumentField, IndirectResource, MetadataResource};
+    let types = [
+        DecodedType::Integer(32),
+        DecodedType::Pointer {
+            pointee: 0,
+            address_space: 1,
+        },
+        DecodedType::Struct {
+            fields: vec![1, 0],
+            packed: false,
+        },
+        DecodedType::Pointer {
+            pointee: 2,
+            address_space: 2,
+        },
+        DecodedType::Pointer {
+            pointee: 1,
+            address_space: 2,
+        },
+    ];
+    let parent = MetadataResource {
+        gate: None,
+        argument: 0,
+        index: 3,
+        kind: ResourceKind::ArgumentBuffer,
+        count: 1,
+        access: Access::Read,
+        name: None,
+        ty: None,
+        fields: vec![
+            ArgumentField {
+                id: 0,
+                count: 1,
+                resource: Some(IndirectResource {
+                    kind: ResourceKind::Buffer,
+                    access: Access::ReadWrite,
+                    name: None,
+                    ty: None,
+                }),
+            },
+            ArgumentField {
+                id: 4,
+                count: 1,
+                resource: None,
+            },
+        ],
+    };
+    let args = Arguments::new(&[parent], &[3], &types, 1).unwrap();
+    assert_eq!(args.resources[0].argument_offset, Some(0));
+    let members = &args.buffers[0].members;
+    assert_eq!(members[0].resource, Some(ResourceKind::Buffer));
+    assert_eq!((members[1].id, members[1].offset), (4, 16));
+    let table = ValueTable {
+        relative: false,
+        globals: Vec::new(),
+        argument_start: 0,
+        values: vec![
+            Value {
+                ty: 3,
+                constant: None,
+            },
+            Value {
+                ty: 0,
+                constant: Some(Constant::Integer(0)),
+            },
+        ],
+    };
+    // GEP to field zero, load the device pointer, load its first word.
+    let body = records_block(
+        12,
+        &[
+            (1, &[1]),
+            (30, &[0, 1, 1]),
+            (20, &[2, 4, 0]),
+            (20, &[3, 3, 0]),
+            (10, &[4]),
+        ],
+    );
+    let f = table
+        .lower_entry(
+            &body,
+            &types,
+            &Signature {
+                names: &HashMap::new(),
+                name: "indirect".into(),
+                parameter_types: &[3],
+                result_type: 0,
+                opaque_types: &HashMap::new(),
+                callees: None,
+                inline_samplers: &[],
+            },
+            &args,
+        )
+        .unwrap();
+    assert_eq!(f.blocks[0].instructions.len(), 1);
+    assert_eq!(
+        f.blocks[0].instructions[0].kind,
+        InstructionKind::Load {
+            pointer: Operand::Value(f.parameters[1].value)
+        }
+    );
 }

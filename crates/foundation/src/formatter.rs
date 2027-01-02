@@ -191,10 +191,31 @@ impl NumberFormat {
         self.settings.grouping_size.unwrap_or(3)
     }
 
+    fn maximum_fraction_digits(&self) -> usize {
+        let default = match self.style {
+            number_style::DECIMAL => 3,
+            _ => 0,
+        };
+        self.settings.maximum_fraction_digits.unwrap_or(default)
+    }
+
+    fn minimum_fraction_digits(&self) -> usize {
+        self.settings.minimum_fraction_digits.unwrap_or(0)
+    }
+
     /// Whether the Objective-C settings shape the digits, which they do for
     /// the plain and decimal styles; the others keep [`NumberFormat::format`].
     fn digit_style(&self) -> bool {
         matches!(self.style, number_style::NONE | number_style::DECIMAL)
+    }
+
+    /// `value` as the CF entry points write it, which honour the same digit
+    /// settings as `-stringFromNumber:`.
+    fn format_value(&self, value: f64, integral: bool) -> String {
+        match self.digit_style() {
+            true => self.format_decimal(&crate::decimal::Decimal::from_f64(value)),
+            false => self.format(value, integral),
+        }
     }
 
     /// `-stringFromNumber:` for the plain and decimal styles: `value` rounded
@@ -208,10 +229,8 @@ impl NumberFormat {
         }
         let decimal = self.style == number_style::DECIMAL;
         let settings = &self.settings;
-        let maximum = settings
-            .maximum_fraction_digits
-            .unwrap_or(if decimal { 3 } else { 0 });
-        let minimum = settings.minimum_fraction_digits.unwrap_or(0).min(maximum);
+        let maximum = self.maximum_fraction_digits();
+        let minimum = self.minimum_fraction_digits().min(maximum);
         let grouping = settings.uses_grouping_separator.unwrap_or(decimal);
         let size = self.grouping_size();
         let scale = i16::try_from(maximum).unwrap_or(i16::MAX - 1);
@@ -305,16 +324,20 @@ struct DateFormat {
     pattern: Option<String>,
     /// Retained, or null for this machine's zone.
     timezone: CFTypeRef,
+    /// `-setCalendar:`, retained, or null. Only Gregorian calendars are made,
+    /// so it changes no field.
+    calendar: CFTypeRef,
 }
 
 impl Drop for DateFormat {
     fn drop(&mut self) {
         objc::arc::release(self.timezone as Id);
+        objc::arc::release(self.calendar as Id);
     }
 }
 
 /// The English month names, long then abbreviated.
-const MONTHS: [(&str, &str); 12] = [
+pub(crate) const MONTHS: [(&str, &str); 12] = [
     ("January", "Jan"),
     ("February", "Feb"),
     ("March", "Mar"),
@@ -333,7 +356,7 @@ const MONTHS: [(&str, &str); 12] = [
 ///
 /// Sunday first because that is the order a `CFDateFormatter` weekday array is
 /// in, and a caller indexes it with a weekday number where Sunday is 1.
-const WEEKDAYS: [(&str, &str); 7] = [
+pub(crate) const WEEKDAYS: [(&str, &str); 7] = [
     ("Sunday", "Sun"),
     ("Monday", "Mon"),
     ("Tuesday", "Tue"),
@@ -350,6 +373,7 @@ impl DateFormat {
             time,
             pattern: None,
             timezone: std::ptr::null(),
+            calendar: std::ptr::null(),
         }
     }
 
@@ -560,6 +584,233 @@ fn render_pattern(pattern: &str, when: f64, offset: i64) -> String {
     out
 }
 
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = of_era * 365 + of_era / 4 - of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The proleptic Gregorian `(year, month, day)` of a day since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let of_era = days - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    days_from_civil(year + month / 12, month % 12 + 1, 1) - days_from_civil(year, month, 1)
+}
+
+/// The fields a pattern read out of a string.
+#[derive(Default)]
+struct Parsed {
+    year: Option<i64>,
+    month: Option<i64>,
+    day: Option<i64>,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    fraction: f64,
+    /// `Some(true)` for PM, from an `a` field.
+    pm: Option<bool>,
+    twelve_hour: bool,
+    /// Seconds east of UTC, from a zone field.
+    offset: Option<i64>,
+}
+
+/// `text` read through an LDML pattern, or `None` when it does not match it
+/// exactly - which is when `-dateFromString:` answers nil.
+///
+/// Numeric fields, month names, the day period and numeric zone offsets are
+/// read. A pattern letter outside those is named and the parse refused, rather
+/// than the field skipped and a different date answered.
+fn parse_pattern(pattern: &str, text: &str) -> Option<Parsed> {
+    parse_pattern_prefix(pattern, text)
+        .filter(|(_, read)| *read == text.chars().count())
+        .map(|(parsed, _)| parsed)
+}
+
+/// [`parse_pattern`] over as much of the start of `text` as the pattern
+/// reads, and how many characters that was.
+fn parse_pattern_prefix(pattern: &str, text: &str) -> Option<(Parsed, usize)> {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let mut parsed = Parsed::default();
+    let (mut at, mut read) = (0, 0);
+    let digits = |read: &mut usize, most: usize| -> Option<i64> {
+        let start = *read;
+        while *read < text.len() && *read - start < most && text[*read].is_ascii_digit() {
+            *read += 1;
+        }
+        (*read > start).then(|| text[start..*read].iter().collect::<String>().parse().ok())?
+    };
+    while at < pattern.len() {
+        let c = pattern[at];
+        if c == '\'' {
+            // `''` is a quote; otherwise everything up to the next quote is literal.
+            at += 1;
+            if pattern.get(at) == Some(&'\'') {
+                (text.get(read) == Some(&'\'')).then_some(())?;
+                read += 1;
+                at += 1;
+                continue;
+            }
+            while at < pattern.len() && pattern[at] != '\'' {
+                (text.get(read) == Some(&pattern[at])).then_some(())?;
+                read += 1;
+                at += 1;
+            }
+            at += 1;
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            (text.get(read) == Some(&c)).then_some(())?;
+            read += 1;
+            at += 1;
+            continue;
+        }
+        let run = pattern[at..].iter().take_while(|next| **next == c).count();
+        at += run;
+        // A field run against the next one has no separator to stop at, so it
+        // takes its own width; otherwise it takes every digit there is.
+        let abutting = pattern
+            .get(at)
+            .is_some_and(|next| next.is_ascii_alphabetic());
+        let width = |natural: usize| match abutting {
+            true => run.max(natural),
+            false => usize::MAX,
+        };
+        match c {
+            'y' | 'u' => {
+                let year = digits(&mut read, width(4))?;
+                parsed.year = Some(match run {
+                    2 => 2000 + year,
+                    _ => year,
+                });
+            }
+            'M' | 'L' if run <= 2 => parsed.month = Some(digits(&mut read, width(2))?),
+            'M' | 'L' => {
+                let rest: String = text[read..].iter().collect();
+                let (index, length) =
+                    MONTHS.iter().enumerate().find_map(|(i, (long, short))| {
+                        let name = if run == 3 { short } else { long };
+                        rest.starts_with(name).then_some((i, name.chars().count()))
+                    })?;
+                parsed.month = Some(index as i64 + 1);
+                read += length;
+            }
+            'd' => parsed.day = Some(digits(&mut read, width(2))?),
+            'H' => parsed.hour = digits(&mut read, width(2))?,
+            'h' => {
+                parsed.hour = digits(&mut read, width(2))? % 12;
+                parsed.twelve_hour = true;
+            }
+            'm' => parsed.minute = digits(&mut read, width(2))?,
+            's' => parsed.second = digits(&mut read, width(2))?,
+            'S' => {
+                let start = read;
+                let value = digits(&mut read, width(run))?;
+                parsed.fraction = value as f64 / 10f64.powi((read - start) as i32);
+            }
+            'a' => {
+                let rest: String = text[read..].iter().take(2).collect();
+                parsed.pm = Some(match rest.as_str() {
+                    "AM" => false,
+                    "PM" => true,
+                    _ => return None,
+                });
+                read += 2;
+            }
+            'Z' | 'x' | 'X' => {
+                // `X` and five `Z`s write a zero offset as `Z`.
+                if (c == 'X' || (c == 'Z' && run == 5)) && text.get(read) == Some(&'Z') {
+                    parsed.offset = Some(0);
+                    read += 1;
+                    continue;
+                }
+                let sign = match text.get(read) {
+                    Some('+') => 1,
+                    Some('-') => -1,
+                    _ => return None,
+                };
+                read += 1;
+                let hours = digits(&mut read, 2)?;
+                if text.get(read) == Some(&':') {
+                    read += 1;
+                }
+                let minutes = match text.get(read).is_some_and(char::is_ascii_digit) {
+                    true => digits(&mut read, 2)?,
+                    false => 0,
+                };
+                parsed.offset = Some(sign * (hours * 3600 + minutes * 60));
+            }
+            other => {
+                eprintln!(
+                    "rosemary: foundation: -dateFromString: cannot read the pattern letter \
+                     {other:?}, so the date is not parsed"
+                );
+                return None;
+            }
+        }
+    }
+    Some((parsed, read))
+}
+
+/// The Unix timestamp `parsed` names, its wall-clock fields read in
+/// `timezone` unless it carried an offset of its own.
+///
+/// # Safety
+///
+/// `timezone` is null or a time zone.
+unsafe fn compose(parsed: &Parsed, timezone: CFTypeRef) -> Option<f64> {
+    let year = parsed.year.unwrap_or(1970);
+    let month = parsed.month.unwrap_or(1);
+    let day = parsed.day.unwrap_or(1);
+    let hour = match parsed.pm == Some(true) && parsed.hour < 12 {
+        true => parsed.hour + 12,
+        false => parsed.hour,
+    };
+    let valid = (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day)
+        && (0..24).contains(&hour)
+        && (0..60).contains(&parsed.minute)
+        && (0..60).contains(&parsed.second);
+    if !valid {
+        return None;
+    }
+    let wall = (days_from_civil(year, month, day) * 86_400
+        + hour * 3600
+        + parsed.minute * 60
+        + parsed.second) as f64
+        + parsed.fraction;
+    let offset = match parsed.offset {
+        Some(offset) => offset,
+        // The zone's offset where that wall time falls, asked twice so a wall
+        // time across a change from the first guess still lands right.
+        // SAFETY: the caller's guarantee.
+        None => unsafe {
+            let first = offset_at(timezone, wall);
+            offset_at(timezone, wall - first as f64)
+        },
+    };
+    Some(wall - offset as f64)
+}
+
 /// Seconds east of UTC at `when` in `timezone`, null being this machine's zone.
 ///
 /// # Safety
@@ -578,6 +829,10 @@ mod objc_api {
     use objc::sel::Sel;
 
     use super::{CFTypeRef, DateFormat, contents, date_class, make};
+    use crate::geometry::NSRange;
+
+    /// `NSFormattingError`, in `NSCocoaErrorDomain`.
+    const FORMATTING_ERROR: i64 = 2048;
 
     /// # Safety
     ///
@@ -667,6 +922,106 @@ mod objc_api {
     /// the module note.
     unsafe extern "C" fn set_locale(_receiver: Id, _sel: Sel, _locale: Id) {}
 
+    unsafe extern "C" fn set_calendar(receiver: Id, _sel: Sel, calendar: Id) {
+        // SAFETY: a formatter.
+        if let Some(format) = unsafe { format(receiver) } {
+            let old = std::mem::replace(
+                &mut format.calendar,
+                objc::arc::retain(calendar) as CFTypeRef,
+            );
+            objc::arc::release(old as Id);
+        }
+    }
+
+    unsafe extern "C" fn calendar(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        unsafe { format(receiver) }.map_or(std::ptr::null_mut(), |format| format.calendar as Id)
+    }
+
+    /// `-dateFromString:`, read through the format the formatter was given.
+    ///
+    /// FIXME (ACCURACY): a formatter with only date and time styles parses
+    /// nothing, where Apple reads the styled form back.
+    unsafe extern "C" fn date_from_string(receiver: Id, _sel: Sel, string: Id) -> Id {
+        // SAFETY: a formatter, and a string or nil.
+        let (Some(format), false) = (unsafe { format(receiver) }, string.is_null()) else {
+            return std::ptr::null_mut();
+        };
+        let Some(pattern) = &format.pattern else {
+            return std::ptr::null_mut();
+        };
+        let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
+        // SAFETY: the zone this formatter retained, or null.
+        super::parse_pattern(pattern, &text)
+            .and_then(|parsed| unsafe { super::compose(&parsed, format.timezone) })
+            .map_or(std::ptr::null_mut(), crate::timer::date_since_1970)
+    }
+
+    /// `-getObjectValue:forString:range:error:`: a date read from the start of
+    /// `range` of `string`, and the range shrunk to what was read.
+    unsafe extern "C" fn get_object_value_for_string_range(
+        receiver: Id,
+        _sel: Sel,
+        object: *mut Id,
+        string: Id,
+        range: *mut NSRange,
+        error: *mut Id,
+    ) -> u8 {
+        // SAFETY: a formatter, and a string or nil.
+        let parsed = match (unsafe { format(receiver) }, string.is_null()) {
+            (Some(format), false) => format
+                .pattern
+                .clone()
+                .map(|pattern| (pattern, format.timezone)),
+            _ => None,
+        };
+        let units: Vec<u16> = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) })
+            .encode_utf16()
+            .collect();
+        // SAFETY: the caller's range, or null for the whole string.
+        let (location, length) = match unsafe { range.as_ref() } {
+            Some(r) => (r.location.min(units.len()), r.length),
+            None => (0, units.len()),
+        };
+        let end = location.saturating_add(length).min(units.len());
+        let text = String::from_utf16_lossy(&units[location..end]);
+        let date = parsed.and_then(|(pattern, timezone)| {
+            let (fields, read) = super::parse_pattern_prefix(&pattern, &text)?;
+            // SAFETY: the zone this formatter retained, or null.
+            let when = unsafe { super::compose(&fields, timezone) }?;
+            let used: usize = text.chars().take(read).map(char::len_utf16).sum();
+            Some((crate::timer::date_since_1970(when), used))
+        });
+        match date {
+            Some((date, used)) => {
+                // SAFETY: the caller's out-pointers, each null or writable.
+                unsafe {
+                    if let Some(out) = object.as_mut() {
+                        *out = date;
+                    }
+                    if let Some(r) = range.as_mut() {
+                        *r = NSRange {
+                            location,
+                            length: used,
+                        };
+                    }
+                }
+                1
+            }
+            None => {
+                // SAFETY: as above.
+                if let Some(out) = unsafe { error.as_mut() } {
+                    *out = crate::error::make(
+                        "NSCocoaErrorDomain",
+                        FORMATTING_ERROR,
+                        "The value is invalid.",
+                    );
+                }
+                0
+            }
+        }
+    }
+
     unsafe extern "C" fn string_from_date(receiver: Id, _sel: Sel, date: Id) -> Id {
         // SAFETY: a formatter.
         let Some(format) = (unsafe { format(receiver) }) else {
@@ -698,7 +1053,332 @@ mod objc_api {
             "setTimeStyle:" => set_time_style, c"v24@0:8Q16";
             "timeStyle" => time_style, c"Q16@0:8";
             "setLocale:" => set_locale, c"v24@0:8@16";
+            "setCalendar:" => set_calendar, c"v24@0:8@16";
+            "calendar" => calendar, c"@16@0:8";
             "stringFromDate:" => string_from_date, c"@24@0:8@16";
+            "dateFromString:" => date_from_string, c"@24@0:8@16";
+            "getObjectValue:forString:range:error:" => get_object_value_for_string_range,
+                c"c48@0:8^@16@24^{_NSRange=QQ}32^@40";
+        });
+        super::calendar_api::install();
+    }
+}
+
+/// `NSCalendar`'s Objective-C interface, and the `NSDateComponents` it
+/// answers with.
+mod calendar_api {
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    use super::{CFTypeRef, Calendar, calendar_class, contents};
+
+    /// `NSDateComponentUndefined`.
+    const UNDEFINED: i64 = i64::MAX;
+
+    /// `NSCalendarUnit`, the units a difference is asked in.
+    mod unit {
+        pub const YEAR: u64 = 1 << 2;
+        pub const MONTH: u64 = 1 << 3;
+        pub const DAY: u64 = 1 << 4;
+        pub const HOUR: u64 = 1 << 5;
+        pub const MINUTE: u64 = 1 << 6;
+        pub const SECOND: u64 = 1 << 7;
+        pub const SUPPORTED: u64 = YEAR | MONTH | DAY | HOUR | MINUTE | SECOND;
+    }
+
+    const SECONDS_PER_DAY: i64 = 86_400;
+
+    struct Components {
+        year: i64,
+        month: i64,
+        day: i64,
+        hour: i64,
+        minute: i64,
+        second: i64,
+    }
+
+    impl Default for Components {
+        fn default() -> Self {
+            Self {
+                year: UNDEFINED,
+                month: UNDEFINED,
+                day: UNDEFINED,
+                hour: UNDEFINED,
+                minute: UNDEFINED,
+                second: UNDEFINED,
+            }
+        }
+    }
+
+    fn components_class() -> &'static objc::class::Class {
+        crate::boxed::register::<Components>(c"NSDateComponents", None)
+    }
+
+    /// # Safety
+    ///
+    /// `object` is null or an object this runtime allocated.
+    unsafe fn components<'a>(object: Id) -> Option<&'a mut Components> {
+        unsafe { crate::boxed::contents::<Components>(object, components_class()) }
+    }
+
+    unsafe extern "C" fn components_init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an instance of the class registered for `Components`.
+        unsafe { crate::boxed::fill(receiver, Components::default()) };
+        receiver
+    }
+
+    macro_rules! field {
+        ($get:ident, $set:ident, $field:ident) => {
+            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> i64 {
+                // SAFETY: a date components object.
+                unsafe { components(receiver) }.map_or(UNDEFINED, |c| c.$field)
+            }
+            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: i64) {
+                // SAFETY: a date components object.
+                if let Some(c) = unsafe { components(receiver) } {
+                    c.$field = value;
+                }
+            }
+        };
+    }
+    field!(year, set_year, year);
+    field!(month, set_month, month);
+    field!(day, set_day, day);
+    field!(hour, set_hour, hour);
+    field!(minute, set_minute, minute);
+    field!(second, set_second, second);
+
+    /// `-initWithCalendarIdentifier:` on the placeholder `+alloc` made from the
+    /// abstract class, which the concrete calendar replaces.
+    unsafe extern "C" fn init_with_identifier(receiver: Id, _sel: Sel, identifier: Id) -> Id {
+        objc::arc::release(receiver);
+        // SAFETY: a string or nil.
+        unsafe { super::cf::create_calendar(identifier as CFTypeRef) as Id }
+    }
+
+    unsafe extern "C" fn calendar_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
+        // SAFETY: a string or nil.
+        let calendar = unsafe { super::cf::create_calendar(identifier as CFTypeRef) } as Id;
+        objc::arc::autorelease(calendar)
+    }
+
+    /// # Safety
+    ///
+    /// `object` is null or an object this runtime allocated.
+    unsafe fn calendar<'a>(object: Id) -> Option<&'a mut Calendar> {
+        unsafe { contents::<Calendar>(object as CFTypeRef, calendar_class()) }
+    }
+
+    /// `-setLocale:`, which decides the day a week starts on by the locale's
+    /// region. The arithmetic is Gregorian whatever the locale.
+    unsafe extern "C" fn set_locale(receiver: Id, _sel: Sel, locale: Id) {
+        // SAFETY: a calendar.
+        let Some(calendar) = (unsafe { calendar(receiver) }) else {
+            return;
+        };
+        if locale.is_null() {
+            return;
+        }
+        // SAFETY: `-countryCode` is `id (id, SEL)` on any locale.
+        let country = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            crate::string::bytes(f(locale, objc::sel::get("countryCode")))
+        };
+        if let Ok(country) = std::str::from_utf8(&country)
+            && !country.is_empty()
+        {
+            calendar.first_weekday = super::first_weekday(country);
+        }
+    }
+
+    unsafe extern "C" fn set_time_zone(receiver: Id, _sel: Sel, timezone: Id) {
+        // SAFETY: a calendar.
+        if let Some(calendar) = unsafe { calendar(receiver) } {
+            let held = objc::arc::retain(timezone) as CFTypeRef;
+            objc::arc::release(calendar.timezone as Id);
+            calendar.timezone = held;
+        }
+    }
+
+    unsafe extern "C" fn time_zone(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a calendar.
+        unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |c| c.timezone as Id)
+    }
+
+    unsafe extern "C" fn first_weekday(receiver: Id, _sel: Sel) -> usize {
+        // SAFETY: a calendar.
+        unsafe { calendar(receiver) }.map_or(1, |c| c.first_weekday as usize)
+    }
+
+    /// The wall-clock seconds of `date` in the calendar's zone, as Unix time.
+    ///
+    /// # Safety
+    ///
+    /// `calendar` is a calendar.
+    unsafe fn wall(calendar: &Calendar, date: Id) -> Option<f64> {
+        let when = crate::timer::interval_since_1970(date)?;
+        // SAFETY: the zone the calendar retained.
+        Some(when + unsafe { super::offset_at(calendar.timezone, when) } as f64)
+    }
+
+    /// `(days since 1970, seconds into that day)` of a wall-clock time.
+    fn split(wall: f64) -> (i64, f64) {
+        let days = (wall / SECONDS_PER_DAY as f64).floor() as i64;
+        (days, wall - (days * SECONDS_PER_DAY) as f64)
+    }
+
+    unsafe extern "C" fn ordinality(
+        receiver: Id,
+        _sel: Sel,
+        small: u64,
+        large: u64,
+        date: Id,
+    ) -> i64 {
+        // SAFETY: a calendar and a date.
+        let Some(time) = (unsafe { calendar(receiver).and_then(|c| wall(c, date)) }) else {
+            return UNDEFINED;
+        };
+        let (days, _) = split(time);
+        let (year, month, day) = super::civil_from_days(days);
+        match (small, large) {
+            (unit::DAY, unit::YEAR) => days - super::days_from_civil(year, 1, 1) + 1,
+            (unit::DAY, unit::MONTH) => day,
+            (unit::MONTH, unit::YEAR) => month,
+            _ => objc::fail!(
+                "NSCalendar ordinality of unit {small:#x} in {large:#x} is not implemented"
+            ),
+        }
+    }
+
+    #[test]
+    fn day_of_year_includes_leap_day_in_the_calendar_zone() {
+        crate::bootstrap();
+        let id = crate::string::from_str("gregorian");
+        let date = crate::timer::date_since_1970(
+            (super::days_from_civil(2024, 3, 1) * SECONDS_PER_DAY) as f64,
+        );
+        // SAFETY: a live identifier, calendar and fixed-offset time zone.
+        unsafe {
+            let cal = super::cf::create_calendar(id as CFTypeRef) as Id;
+            let zone = corefoundation::timezone::create_with_time_interval_from_gmt(
+                std::ptr::null(),
+                -3600.0,
+            ) as Id;
+            set_time_zone(cal, objc::sel::get("setTimeZone:"), zone);
+            let sel = objc::sel::get("ordinalityOfUnit:inUnit:forDate:");
+            assert_eq!(ordinality(cal, sel, unit::DAY, unit::YEAR, date), 60);
+            objc::arc::release(zone);
+            objc::arc::release(cal);
+        }
+        objc::arc::release(id);
+    }
+
+    /// `-components:fromDate:toDate:options:`: the difference between two
+    /// dates in the units asked for, largest first, each in the calendar's
+    /// zone. Only years, months, days, hours, minutes and seconds are asked
+    /// of it; another unit is refused by name.
+    unsafe extern "C" fn components_between(
+        receiver: Id,
+        _sel: Sel,
+        units: u64,
+        from: Id,
+        to: Id,
+        _options: u64,
+    ) -> Id {
+        if units & !unit::SUPPORTED != 0 {
+            objc::fail!(
+                "-[NSCalendar components:fromDate:toDate:options:]: the units {:#x} are not \
+                 implemented",
+                units & !unit::SUPPORTED
+            );
+        }
+        // SAFETY: a calendar, and two dates.
+        let Some(calendar) = (unsafe { calendar(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        let (Some(start), Some(end)) = (unsafe { wall(calendar, from) }, unsafe {
+            wall(calendar, to)
+        }) else {
+            return std::ptr::null_mut();
+        };
+        let sign: i64 = if end >= start { 1 } else { -1 };
+        let (low, high) = if sign > 0 { (start, end) } else { (end, start) };
+        let mut result = Components::default();
+
+        // Whole months first, as the calendar counts them: a month is not a
+        // fixed number of seconds.
+        let mut cursor = low;
+        if units & (unit::YEAR | unit::MONTH) != 0 {
+            let ((low_day, low_time), (high_day, high_time)) = (split(low), split(high));
+            let (ly, lm, ld) = super::civil_from_days(low_day);
+            let (hy, hm, hd) = super::civil_from_days(high_day);
+            let mut months = (hy - ly) * 12 + (hm - lm);
+            if (hd, high_time) < (ld, low_time) {
+                months -= 1;
+            }
+            let years = match units & unit::YEAR != 0 {
+                true => months / 12,
+                false => 0,
+            };
+            let counted = match units & unit::MONTH != 0 {
+                true => months,
+                false => years * 12,
+            };
+            if units & unit::YEAR != 0 {
+                result.year = sign * years;
+            }
+            if units & unit::MONTH != 0 {
+                result.month = sign * (months - years * 12);
+            }
+            let total = lm - 1 + counted;
+            let (year, month) = (ly + total.div_euclid(12), total.rem_euclid(12) + 1);
+            let day = ld.min(super::days_in_month(year, month));
+            cursor = (super::days_from_civil(year, month, day) * SECONDS_PER_DAY) as f64 + low_time;
+        }
+        let mut remaining = (high - cursor).floor() as i64;
+        for (bit, size, field) in [
+            (unit::DAY, SECONDS_PER_DAY, &mut result.day),
+            (unit::HOUR, 3600, &mut result.hour),
+            (unit::MINUTE, 60, &mut result.minute),
+            (unit::SECOND, 1, &mut result.second),
+        ] {
+            if units & bit != 0 {
+                *field = sign * (remaining / size);
+                remaining %= size;
+            }
+        }
+        objc::arc::autorelease(crate::boxed::make(components_class(), result))
+    }
+
+    pub(super) fn install() {
+        let components = components_class();
+        crate::define::methods!(components, {
+            "init" => components_init, c"@16@0:8";
+            "year" => year, c"q16@0:8";
+            "setYear:" => set_year, c"v24@0:8q16";
+            "month" => month, c"q16@0:8";
+            "setMonth:" => set_month, c"v24@0:8q16";
+            "day" => day, c"q16@0:8";
+            "setDay:" => set_day, c"v24@0:8q16";
+            "hour" => hour, c"q16@0:8";
+            "setHour:" => set_hour, c"v24@0:8q16";
+            "minute" => minute, c"q16@0:8";
+            "setMinute:" => set_minute, c"v24@0:8q16";
+            "second" => second, c"q16@0:8";
+            "setSecond:" => set_second, c"v24@0:8q16";
+        });
+        let calendar = objc::class::lookup(c"NSCalendar").expect("registered by calendar_class");
+        crate::define::class_methods!(calendar, {
+            "calendarWithIdentifier:" => calendar_with_identifier, c"@24@0:8@16";
+        });
+        crate::define::methods!(calendar, {
+            "initWithCalendarIdentifier:" => init_with_identifier, c"@24@0:8@16";
+            "setLocale:" => set_locale, c"v24@0:8@16";
+            "setTimeZone:" => set_time_zone, c"v24@0:8@16";
+            "timeZone" => time_zone, c"@16@0:8";
+            "firstWeekday" => first_weekday, c"Q16@0:8";
+            "ordinalityOfUnit:inUnit:forDate:" => ordinality, c"Q40@0:8Q16Q24@32";
+            "components:fromDate:toDate:options:" => components_between, c"@48@0:8Q16@24@32Q40";
         });
     }
 }
@@ -772,14 +1452,7 @@ mod number_api {
     }
 
     unsafe extern "C" fn maximum_fraction_digits(receiver: Id, _sel: Sel) -> usize {
-        with_format!(receiver, 0, |f| f
-            .settings
-            .maximum_fraction_digits
-            .unwrap_or(if f.style == number_style::DECIMAL {
-                3
-            } else {
-                0
-            }))
+        with_format!(receiver, 0, |f| f.maximum_fraction_digits())
     }
 
     unsafe extern "C" fn set_minimum_fraction_digits(receiver: Id, _sel: Sel, digits: usize) {
@@ -788,10 +1461,7 @@ mod number_api {
     }
 
     unsafe extern "C" fn minimum_fraction_digits(receiver: Id, _sel: Sel) -> usize {
-        with_format!(receiver, 0, |f| f
-            .settings
-            .minimum_fraction_digits
-            .unwrap_or(0))
+        with_format!(receiver, 0, |f| f.minimum_fraction_digits())
     }
 
     unsafe extern "C" fn set_uses_grouping_separator(receiver: Id, _sel: Sel, on: u8) {
@@ -908,6 +1578,42 @@ mod number_api {
         }
     }
 
+    /// What a style writes around a number's digits.
+    ///
+    /// # Safety
+    ///
+    /// `receiver` is a formatter.
+    unsafe fn affixes(receiver: Id) -> (String, String) {
+        // SAFETY: per the caller.
+        let Some(format) = (unsafe { format(receiver) }) else {
+            return Default::default();
+        };
+        let prefix = match format.is_currency() {
+            true => format.currency_symbol.clone().unwrap_or_else(|| "$".into()),
+            false => String::new(),
+        };
+        let suffix = match format.style {
+            number_style::PERCENT => "%",
+            _ => "",
+        };
+        (prefix, suffix.into())
+    }
+
+    unsafe extern "C" fn positive_prefix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&unsafe { affixes(receiver) }.0)
+    }
+
+    unsafe extern "C" fn negative_prefix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&format!("-{}", unsafe { affixes(receiver) }.0))
+    }
+
+    unsafe extern "C" fn suffix(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a formatter.
+        autoreleased(&unsafe { affixes(receiver) }.1)
+    }
+
     pub(super) fn install() {
         let base = objc::class::lookup(c"NSNumberFormatter").expect("registered by number_class");
         crate::define::methods!(base, {
@@ -936,6 +1642,10 @@ mod number_api {
             "setFormat:" => ignored_object, c"v24@0:8@16";
             "setLocalizesFormat:" => ignored_flag, c"v20@0:8c16";
             "setHasThousandSeparators:" => set_uses_grouping_separator, c"v20@0:8c16";
+            "positivePrefix" => positive_prefix, c"@16@0:8";
+            "negativePrefix" => negative_prefix, c"@16@0:8";
+            "positiveSuffix" => suffix, c"@16@0:8";
+            "negativeSuffix" => suffix, c"@16@0:8";
             "stringFromNumber:" => string_from_number, c"@24@0:8@16";
             "stringForObjectValue:" => string_from_number, c"@24@0:8@16";
             "numberFromString:" => number_from_string, c"@24@0:8@16";
@@ -1053,11 +1763,9 @@ pub mod cf {
     /// `void CFNumberFormatterSetProperty(CFNumberFormatterRef, CFStringRef key,
     /// CFTypeRef value)`
     ///
-    /// The currency symbol is the one property this honours, because it is the
-    /// one a caller sets: a price in a currency other than the locale's cannot be
-    /// written without it. Any other key is ignored rather than refused - a
-    /// formatter setting this tree does not model is a difference in the output,
-    /// not a reason to stop the guest.
+    /// Honours the currency symbol and the fraction digits. Any other key is
+    /// ignored rather than refused - a formatter setting this tree does not
+    /// model is a difference in the output, not a reason to stop the guest.
     ///
     /// # Safety
     ///
@@ -1074,11 +1782,20 @@ pub mod cf {
         };
         // SAFETY: as above - an `NSString` or nil.
         let key = unsafe { crate::string::bytes(key as Id) };
-        if key.as_slice() != CURRENCY_SYMBOL.as_bytes() {
-            return;
+        // SAFETY: as above - a `CFNumber` or nil for the digit keys.
+        let digits = || {
+            unsafe { corefoundation::collections::number(value) }
+                .and_then(|n| usize::try_from(n.as_i64()).ok())
+        };
+        match std::str::from_utf8(&key) {
+            Ok(CURRENCY_SYMBOL) => {
+                let text = unsafe { crate::string::bytes(value as Id) };
+                format.currency_symbol = String::from_utf8(text).ok();
+            }
+            Ok(MAX_FRACTION_DIGITS) => format.settings.maximum_fraction_digits = digits(),
+            Ok(MIN_FRACTION_DIGITS) => format.settings.minimum_fraction_digits = digits(),
+            _ => {}
         }
-        let text = unsafe { crate::string::bytes(value as Id) };
-        format.currency_symbol = String::from_utf8(text).ok();
     }
 
     /// `CFTypeRef CFNumberFormatterCopyProperty(CFNumberFormatterRef,
@@ -1104,6 +1821,16 @@ pub mod cf {
         match std::str::from_utf8(&key) {
             Ok(GROUPING_SIZE) => corefoundation::collections::new_number(
                 corefoundation::collections::Number::Integer(format.grouping_size() as i64),
+            ),
+            Ok(MAX_FRACTION_DIGITS) => corefoundation::collections::new_number(
+                corefoundation::collections::Number::Integer(
+                    format.maximum_fraction_digits() as i64
+                ),
+            ),
+            Ok(MIN_FRACTION_DIGITS) => corefoundation::collections::new_number(
+                corefoundation::collections::Number::Integer(
+                    format.minimum_fraction_digits() as i64
+                ),
             ),
             Ok(CURRENCY_SYMBOL) => format
                 .currency_symbol
@@ -1135,7 +1862,8 @@ pub mod cf {
         let Some(value) = (unsafe { corefoundation::collections::number(number) }) else {
             return std::ptr::null();
         };
-        crate::string::from_str(&format.format(value.as_f64(), !value.is_float())) as CFTypeRef
+        crate::string::from_str(&format.format_value(value.as_f64(), !value.is_float()))
+            as CFTypeRef
     }
 
     /// `CFStringRef CFNumberFormatterCreateStringWithValue(CFAllocatorRef,
@@ -1150,7 +1878,7 @@ pub mod cf {
     unsafe extern "C" fn CFNumberFormatterCreateStringWithValue(
         _allocator: CFTypeRef,
         formatter: CFTypeRef,
-        kind: i32,
+        kind: corefoundation::base::CFIndex,
         value: *const std::ffi::c_void,
     ) -> CFTypeRef {
         let Some(format) =
@@ -1179,7 +1907,7 @@ pub mod cf {
                 ((raw << shift) >> shift) as f64
             }
         };
-        crate::string::from_str(&format.format(number, !is_float)) as CFTypeRef
+        crate::string::from_str(&format.format_value(number, !is_float)) as CFTypeRef
     }
 
     /// `CFDateFormatterRef CFDateFormatterCreate(CFAllocatorRef, CFLocaleRef,
@@ -1366,10 +2094,22 @@ pub mod cf {
         _allocator: CFTypeRef,
         identifier: CFTypeRef,
     ) -> CFTypeRef {
-        let Some(text) = (unsafe { corefoundation::string::as_string(identifier) }) else {
+        // SAFETY: the caller's guarantee.
+        unsafe { create_calendar(identifier) }
+    }
+
+    /// A calendar for `identifier`, owned by the caller.
+    ///
+    /// # Safety
+    ///
+    /// `identifier` is null or a string.
+    pub(super) unsafe fn create_calendar(identifier: CFTypeRef) -> CFTypeRef {
+        if identifier.is_null() {
             return std::ptr::null();
-        };
-        let text = String::from_utf8_lossy(&text.utf8()).into_owned();
+        }
+        // SAFETY: a string.
+        let text = String::from_utf8_lossy(&unsafe { crate::string::bytes(identifier as Id) })
+            .into_owned();
         if text != "gregorian" && text != "iso8601" {
             objc::fail!(
                 "CFCalendarCreateWithIdentifier: {text} is a calendar this runtime does not \
@@ -1674,6 +2414,9 @@ pub mod cf {
     /// without the leading `k`, which is how CoreFoundation spells them.
     const CURRENCY_SYMBOL: &str = "kCFNumberFormatterCurrencySymbol";
     const GROUPING_SIZE: &str = "kCFNumberFormatterGroupingSize";
+    // These two carry a `Key` suffix their symbols do not.
+    const MAX_FRACTION_DIGITS: &str = "kCFNumberFormatterMaxFractionDigitsKey";
+    const MIN_FRACTION_DIGITS: &str = "kCFNumberFormatterMinFractionDigitsKey";
     const VERY_SHORT_MONTH_SYMBOLS: &str = "kCFDateFormatterVeryShortMonthSymbols";
     const VERY_SHORT_STANDALONE_MONTH_SYMBOLS: &str =
         "kCFDateFormatterVeryShortStandaloneMonthSymbols";
@@ -1699,6 +2442,8 @@ pub mod cf {
     pub const KEYS: &[(&str, &str)] = &[
         ("_kCFNumberFormatterCurrencySymbol", CURRENCY_SYMBOL),
         ("_kCFNumberFormatterGroupingSize", GROUPING_SIZE),
+        ("_kCFNumberFormatterMaxFractionDigits", MAX_FRACTION_DIGITS),
+        ("_kCFNumberFormatterMinFractionDigits", MIN_FRACTION_DIGITS),
         (
             "_kCFDateFormatterVeryShortMonthSymbols",
             VERY_SHORT_MONTH_SYMBOLS,
@@ -1809,6 +2554,24 @@ mod tests {
         assert_eq!(format.format(3.0, true), "\u{a3}3.00");
         format.style = number_style::CURRENCY_ACCOUNTING;
         assert_eq!(format.format(-3.0, true), "(\u{a3}3.00)");
+    }
+
+    /// CrossOver's ratings: a timestamp read first without its zone, which
+    /// stops short of the end, so the caller retries with one.
+    #[test]
+    fn a_pattern_reads_a_prefix_and_says_how_much() {
+        let text = "2025-03-04T05:06:07+0000";
+        let (parsed, read) =
+            parse_pattern_prefix("yyyy'-'MM'-'dd'T'HH':'mm':'ss", text).expect("a timestamp");
+        assert_eq!(read, 19);
+        assert_eq!(
+            (parsed.year, parsed.month, parsed.day),
+            (Some(2025), Some(3), Some(4))
+        );
+        assert!(parse_pattern("yyyy'-'MM'-'dd'T'HH':'mm':'ss", text).is_none());
+        let (_, read) =
+            parse_pattern_prefix("yyyy'-'MM'-'dd'T'HH':'mm':'ssZZZ", text).expect("with its zone");
+        assert_eq!(read, text.len());
     }
 
     /// The patterns are what a caller parses, so their shape is the interface.

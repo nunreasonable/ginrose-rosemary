@@ -58,7 +58,8 @@ pub(super) struct Occlusion {
     spent: Vec<vk::QueryPool>,
     /// The pool queries are being taken from, and the next free one in it.
     current: Option<(vk::QueryPool, u32)>,
-    active: Option<Segment>,
+    /// The query now counting, and the flags it began with.
+    active: Option<(Segment, vk::QueryControlFlags)>,
     /// The queries of the pass being recorded which have ended.
     segments: Vec<Segment>,
 }
@@ -86,22 +87,30 @@ impl Occlusion {
             gpu.device
                 .cmd_begin_query(command_buffer, pool, query, flags)
         };
-        self.active = Some(Segment {
+        let segment = Segment {
             offset,
             pool,
             query,
-        });
+        };
+        self.active = Some((segment, flags));
         Ok(())
     }
 
     /// End the active query, if there is one. It must be ended in the
     /// command buffer and the pass it began in.
     pub(super) fn end(&mut self, device: &ash::Device, command_buffer: vk::CommandBuffer) {
-        if let Some(segment) = self.active.take() {
+        if let Some((segment, _)) = self.active.take() {
             // SAFETY: the query began in this command buffer, in this pass.
             unsafe { device.cmd_end_query(command_buffer, segment.pool, segment.query) };
             self.segments.push(segment);
         }
+    }
+
+    /// Whether the active query already counts into `offset` with `flags`,
+    /// so that setting that again has nothing to record.
+    fn is_counting(&self, offset: u64, flags: vk::QueryControlFlags) -> bool {
+        self.active
+            .is_some_and(|(segment, active)| segment.offset == offset && active == flags)
     }
 
     /// Take over a parallel sub-encoder's pools and the queries it recorded.
@@ -118,6 +127,15 @@ impl Occlusion {
     }
 }
 
+/// How many queries `command_buffer` has taken from its current pool.
+#[cfg(test)]
+pub(crate) fn queries_taken(command_buffer: Id) -> u32 {
+    settle_for_test(command_buffer);
+    // SAFETY: a command buffer of this crate's, whose recorder is idle.
+    let command = unsafe { CommandBuffer::of(command_buffer) };
+    command.occlusion.current.map_or(0, |(_, next)| next)
+}
+
 /// `-[MTLRenderCommandEncoder setVisibilityResultMode:offset:]`.
 pub(super) unsafe extern "C" fn set_visibility_result_mode(
     receiver: Id,
@@ -126,26 +144,40 @@ pub(super) unsafe extern "C" fn set_visibility_result_mode(
     offset: u64,
 ) {
     // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
+    unsafe { EncoderHandle::of(receiver) }.call(move |encoder| set_mode(encoder, mode, offset));
+}
+
+fn set_mode(encoder: &mut Encoder, mode: u64, offset: u64) {
     if encoder.kind != Kind::Render || !encoder.in_render_pass {
         return;
     }
     let command = encoder.command();
     let gpu = command.gpu;
-    command.occlusion.end(&gpu.device, command.command_buffer);
     let flags = match mode {
-        MTL_VISIBILITY_RESULT_MODE_DISABLED => return,
-        MTL_VISIBILITY_RESULT_MODE_BOOLEAN => vk::QueryControlFlags::empty(),
+        MTL_VISIBILITY_RESULT_MODE_DISABLED => None,
+        MTL_VISIBILITY_RESULT_MODE_BOOLEAN => Some(vk::QueryControlFlags::empty()),
         MTL_VISIBILITY_RESULT_MODE_COUNTING if gpu.occlusion_precise => {
-            vk::QueryControlFlags::PRECISE
+            Some(vk::QueryControlFlags::PRECISE)
         }
         MTL_VISIBILITY_RESULT_MODE_COUNTING => {
             // FIXME (ACCURACY): without occlusionQueryPrecise a count is only
             // guaranteed to be non-zero when a sample passed.
             gpu::trace_once("MTLVisibilityResultModeCounting counts imprecisely on this device");
-            vk::QueryControlFlags::empty()
+            Some(vk::QueryControlFlags::empty())
         }
-        _ => return gpu::trace(format!("setVisibilityResultMode: unknown mode {mode}")),
+        _ => {
+            gpu::trace(format!("setVisibilityResultMode: unknown mode {mode}"));
+            None
+        }
+    };
+    if let Some(flags) = flags
+        && command.occlusion.is_counting(offset, flags)
+    {
+        return;
+    }
+    command.occlusion.end(&gpu.device, command.command_buffer);
+    let Some(flags) = flags else {
+        return;
     };
     let Some(target) = encoder.visibility else {
         return gpu::trace_once(
@@ -153,7 +185,7 @@ pub(super) unsafe extern "C" fn set_visibility_result_mode(
         );
     };
     // SAFETY: only a buffer of this crate's is a visibility result buffer.
-    let length = unsafe { object::body::<Buffer>(target.buffer) }
+    let length = unsafe { object::body_ref::<Buffer>(target.buffer) }
         .inner
         .length;
     if !offset.is_multiple_of(RESULT_SIZE) || offset.saturating_add(RESULT_SIZE) > length {
@@ -226,73 +258,64 @@ fn record_resolve(
         }
         previous = Some(segment.offset);
     }
-    let entries = plan.len() as u32;
-    let plan: Vec<u8> = plan
-        .iter()
-        .flatten()
-        .flat_map(|word| word.to_ne_bytes())
-        .collect();
     let results_size = segments.len() as u64 * RESULT_SIZE;
-    if results_size.max(plan.len() as u64) > gpu::UPLOAD_CHUNK {
-        return Err(format!("{} queries in one pass", segments.len()));
-    }
-    let (results, results_offset) = command
-        .upload(&vec![0; results_size as usize])
+    // Not zeroed: a query copy below writes every result. Results past one
+    // upload chunk need dedicated staging, retained until the work retires.
+    let (results, results_offset, _) = command
+        .arena
+        .reserve_any(results_size)
         .ok_or("no upload space for the query results")?;
-    let (plan_buffer, plan_offset) = command
-        .upload(&plan)
-        .ok_or("no upload space for the summation plan")?;
-    let set = command
-        .allocate_set(summation.set_layout)
-        .ok_or("no descriptor set for the summation")?;
     // SAFETY: a buffer of this crate's, retained when the pass began.
-    let visibility = unsafe { object::body::<Buffer>(target.buffer) }.device_buffer();
+    let visibility = unsafe { object::body_ref::<Buffer>(target.buffer) }.device_buffer();
 
-    let infos = [
-        [vk::DescriptorBufferInfo::default()
-            .buffer(results)
-            .offset(results_offset)
-            .range(results_size)],
-        [vk::DescriptorBufferInfo::default()
-            .buffer(plan_buffer)
-            .offset(plan_offset)
-            .range(plan.len() as u64)],
-        [vk::DescriptorBufferInfo::default()
-            .buffer(visibility)
-            .offset(base)
-            .range(end - base)],
-    ];
-    let writes: Vec<_> = infos
-        .iter()
-        .enumerate()
-        .map(|(binding, info)| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(binding as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(info)
-        })
-        .collect();
-    let constants: Vec<u8> = [entries, u32::from(target.accumulate)]
-        .iter()
-        .flat_map(|word| word.to_ne_bytes())
-        .collect();
+    // One plan entry is three words, so one upload chunk holds at most
+    // `UPLOAD_CHUNK / 12` offsets. Prepare every upload and descriptor set
+    // before recording, so a failed allocation cannot resolve only part of
+    // the offsets and leave the rest silently stale.
+    let mut dispatches = Vec::new();
+    for chunk in plan.chunks((gpu::UPLOAD_CHUNK / 12) as usize) {
+        let plan_bytes: Vec<u8> = chunk
+            .iter()
+            .flatten()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect();
+        let (plan_buffer, plan_offset) = command
+            .upload(&plan_bytes)
+            .ok_or("no upload space for the summation plan")?;
+        let set = command
+            .allocate_set(summation.set_layout)
+            .ok_or("no descriptor set for the summation")?;
+        dispatches.push((set, plan_buffer, plan_offset, chunk.len() as u32));
+    }
+
     let command_buffer = command.command_buffer;
     // SAFETY: recording into this command buffer outside any pass; every
     // query has ended, and every handle belongs to this device.
     unsafe {
-        device.update_descriptor_sets(&writes, &[]);
-        for (at, segment) in segments.iter().enumerate() {
+        let mut at = 0;
+        while at < segments.len() {
+            let first = segments[at];
+            let mut count = 1;
+            while at + count < segments.len() {
+                let next = segments[at + count];
+                if next.pool != first.pool
+                    || next.query.checked_sub(first.query) != Some(count as u32)
+                {
+                    break;
+                }
+                count += 1;
+            }
             device.cmd_copy_query_pool_results(
                 command_buffer,
-                segment.pool,
-                segment.query,
-                1,
+                first.pool,
+                first.query,
+                count as u32,
                 results,
                 results_offset + at as u64 * RESULT_SIZE,
                 RESULT_SIZE,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
+            at += count;
         }
         let copied = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -306,27 +329,61 @@ fn record_resolve(
             &[],
             &[],
         );
-        device.cmd_bind_pipeline(
-            command_buffer,
-            vk::PipelineBindPoint::COMPUTE,
-            summation.pipeline,
-        );
-        device.cmd_bind_descriptor_sets(
-            command_buffer,
-            vk::PipelineBindPoint::COMPUTE,
-            summation.layout,
-            0,
-            &[set],
-            &[],
-        );
-        device.cmd_push_constants(
-            command_buffer,
-            summation.layout,
-            vk::ShaderStageFlags::COMPUTE,
-            0,
-            &constants,
-        );
-        device.cmd_dispatch(command_buffer, entries.div_ceil(GROUP), 1, 1);
+        // Each dispatch writes its own disjoint destinations, so they need
+        // no barriers between them.
+        for (set, plan_buffer, plan_offset, entries) in dispatches {
+            let infos = [
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(results)
+                    .offset(results_offset)
+                    .range(results_size)],
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(plan_buffer)
+                    .offset(plan_offset)
+                    .range(u64::from(entries) * 12)],
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(visibility)
+                    .offset(base)
+                    .range(end - base)],
+            ];
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(info)
+                })
+                .collect();
+            let constants: Vec<u8> = [entries, u32::from(target.accumulate)]
+                .iter()
+                .flat_map(|word| word.to_ne_bytes())
+                .collect();
+            device.update_descriptor_sets(&writes, &[]);
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                summation.pipeline,
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                summation.layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_push_constants(
+                command_buffer,
+                summation.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &constants,
+            );
+            device.cmd_dispatch(command_buffer, entries.div_ceil(GROUP), 1, 1);
+        }
     }
     Ok(())
 }
@@ -395,7 +452,7 @@ impl Summation {
             .layout(*layout);
         // SAFETY: every borrowed structure lives across the call.
         let pipeline =
-            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
+            unsafe { device.create_compute_pipelines(gpu.pipeline_cache(), &[info], None) };
         // SAFETY: a pipeline keeps nothing of the module it was made from.
         unsafe { device.destroy_shader_module(module, None) };
         let pipeline = pipeline
@@ -562,6 +619,23 @@ fn build_shader() -> Result<Vec<u32>, rspirv::dr::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_same_offset_and_flags_are_already_counting() {
+        let empty = vk::QueryControlFlags::empty();
+        let precise = vk::QueryControlFlags::PRECISE;
+        let mut occlusion = Occlusion::default();
+        assert!(!occlusion.is_counting(0, empty));
+        let segment = Segment {
+            offset: 8,
+            pool: vk::QueryPool::null(),
+            query: 0,
+        };
+        occlusion.active = Some((segment, empty));
+        assert!(occlusion.is_counting(8, empty));
+        assert!(!occlusion.is_counting(16, empty));
+        assert!(!occlusion.is_counting(8, precise));
+    }
 
     #[test]
     fn the_summation_shader_is_one_compute_entry_point() {

@@ -1,7 +1,29 @@
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, VaList, c_char, c_int, c_void};
 
-extern "C" fn abort_report_np(_: *const c_char) -> ! {
-    todo!()
+crate::variadic! {
+    /// `void abort_report_np(const char *format, ...)`
+    ///
+    /// # Safety
+    ///
+    /// `format` is null or a format that the arguments match.
+    pub fn abort_report_np(format: *const c_char) => vabort_report_np;
+}
+
+/// [`abort_report_np`]'s arguments as a `va_list`. The message is what a crash
+/// report would show, which here is stderr.
+unsafe extern "C" fn vabort_report_np(format: *const c_char, args: VaList) {
+    let mut message: *mut c_char = std::ptr::null_mut();
+    // SAFETY: a live `char *` slot, and the caller's format and arguments.
+    if !format.is_null()
+        && unsafe { crate::sprintf::rosemary_vasprintf(&raw mut message, format, args) } >= 0
+        && !message.is_null()
+    {
+        // SAFETY: a NUL-terminated rendering.
+        let message = unsafe { CStr::from_ptr(message) };
+        eprintln!("rosemary: abort: {}", message.to_string_lossy());
+    }
+    // SAFETY: ends the process.
+    unsafe { libc::abort() }
 }
 
 unsafe extern "C" {
@@ -296,6 +318,13 @@ unsafe extern "C" {
     fn __sigsetjmp(env: *mut c_void, savemask: c_int) -> c_int;
 }
 
+#[cfg(all(target_os = "freebsd", target_arch = "x86_64"))]
+unsafe extern "C" {
+    /// FreeBSD's `sigsetjmp`, a function under its own name.
+    #[link_name = "sigsetjmp"]
+    fn __sigsetjmp(env: *mut c_void, savemask: c_int) -> c_int;
+}
+
 /// `int sigsetjmp(sigjmp_buf, int savemask)`, as a tail jump to the host's.
 ///
 /// A jump rather than a call: `sigsetjmp` records its caller's frame, and a
@@ -305,53 +334,21 @@ unsafe extern "C" {
 /// The buffers are compatible in size, which is the whole question: glibc
 /// writes 80 bytes on x86-64 (registers, the saved-mask flag, and the 8-byte
 /// kernel mask) into Darwin's 152, and 192 on arm64 into Darwin's 196.
+/// FreeBSD's `sigjmp_buf` is 96 bytes on x86-64; arm64's is 512, more than
+/// Darwin's 196, so it is left out.
 ///
 /// FIXME (ACCURACY): I hate this. This will definitely cause unpredictable issues
 /// on another OS or architecture. Please fix this. Please.
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "freebsd", target_arch = "x86_64")
+))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int {
     #[cfg(target_arch = "x86_64")]
     core::arch::naked_asm!("jmp {}", sym __sigsetjmp);
     #[cfg(target_arch = "aarch64")]
     core::arch::naked_asm!("b {}", sym __sigsetjmp);
-}
-
-const CS_OPS_STATUS: u32 = 0;
-
-/// `int csops(pid_t, unsigned int ops, void *useraddr, size_t usersize)`
-///
-/// Only `CS_OPS_STATUS` of this process, answered with no flags: nothing here
-/// is code-signed, and a Mac reports an unsigned process the same way. Apple's
-/// bash asks to learn whether it runs under the installer's restrictions.
-///
-/// FIXME (ACCURACY): No real code signing, this always reports success!
-///
-/// # Safety
-///
-/// `useraddr` is writable for `usersize` bytes.
-pub unsafe extern "C" fn csops(
-    pid: libc::pid_t,
-    ops: u32,
-    useraddr: *mut c_void,
-    usersize: usize,
-) -> c_int {
-    if pid != 0 && pid != crate::process::host_self() {
-        crate::errno::set(libc::ESRCH);
-        return -1;
-    }
-    if ops != CS_OPS_STATUS {
-        crate::errno::set(libc::ENOTSUP);
-        return -1;
-    }
-    // The kernel's own check: the flags word and nothing else.
-    if useraddr.is_null() || usersize != size_of::<u32>() {
-        crate::errno::set(libc::EINVAL);
-        return -1;
-    }
-    // SAFETY: the caller's obligation, checked to be four bytes.
-    unsafe { useraddr.cast::<u32>().write_unaligned(0) };
-    0
 }
 
 /// `void _cthread_init(void)`
@@ -381,26 +378,35 @@ static MACH_INIT_ROUTINE: usize = 0;
 pub extern "C" fn keymgr_dwarf2_register_sections() {}
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "abort_report_np" => abort_report_np,
-        #[cfg(target_os = "linux")]
-        "sigsetjmp" => sigsetjmp,
-        "csops" => csops,
-        "_cthread_init" => cthread_init,
-        "__keymgr_dwarf2_register_sections" => keymgr_dwarf2_register_sections,
-        "__atomic_load" => atomic_load,
-        "__atomic_store" => atomic_store,
         "atexit" => atexit,
         "atexit_b" => atexit_b,
         "__cxa_atexit" => cxa_atexit,
         "__cxa_finalize" => cxa_finalize,
         "exit" => exit,
-        "pthread_atfork" => pthread_atfork,
         "__assert_rtn" => assert_rtn,
         "srandomdev" => srandomdev,
         "memset_s" => memset_s,
         "strtonum" => strtonum,
+    }
+    functions in crate::library::SYSTEM_PLATFORM {
+        #[cfg(any(target_os = "linux", all(target_os = "freebsd", target_arch = "x86_64")))]
+        "sigsetjmp" => sigsetjmp,
         "sys_icache_invalidate" => sys_icache_invalidate,
+    }
+    functions {
+        "_cthread_init" => cthread_init,
+    }
+    functions in crate::library::KEYMGR {
+        "__keymgr_dwarf2_register_sections" => keymgr_dwarf2_register_sections,
+    }
+    functions in crate::library::COMPILER_RT {
+        "__atomic_load" => atomic_load,
+        "__atomic_store" => atomic_store,
+    }
+    functions in crate::library::SYSTEM_PTHREAD {
+        "pthread_atfork" => pthread_atfork,
     }
     // Data keys keep Mach-O's leading underscore, unlike function keys.
     data {
@@ -416,7 +422,10 @@ mod tests {
     /// The host's `sigsetjmp` must fit in a buffer the size of Darwin's. Only
     /// the first return is exercised: Rust has no `returns_twice`, so a test
     /// that `siglongjmp`s back into its own frame would be undefined.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "freebsd", target_arch = "x86_64")
+    ))]
     #[test]
     fn sigsetjmp_fits_a_darwin_sized_buffer() {
         #[cfg(target_arch = "x86_64")]
@@ -452,16 +461,6 @@ mod tests {
             // SAFETY: the address of a live static word.
             assert_eq!(unsafe { *(sym.addr as *const usize) }, 0, "{name}");
         }
-    }
-
-    #[test]
-    fn csops_reports_an_unsigned_process() {
-        let mut flags = u32::MAX;
-        // SAFETY: a live four-byte local.
-        let rc = unsafe { csops(0, CS_OPS_STATUS, (&raw mut flags).cast(), 4) };
-        assert_eq!((rc, flags), (0, 0));
-        let rc = unsafe { csops(0, 99, (&raw mut flags).cast(), 4) };
-        assert_eq!(rc, -1);
     }
 
     #[test]
@@ -536,6 +535,9 @@ mod tests {
 
     #[test]
     fn a_test_process_is_not_setuid() {
+        let _ids = crate::credentials::IDS
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(crate::credentials::issetugid(), 0);
     }
 

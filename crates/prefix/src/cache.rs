@@ -11,6 +11,7 @@ pub struct Cache {
 
 /// `ROSEMARY_ROOTFS_CACHE`, then `$XDG_CACHE_HOME/rosemary/rootfs`, then
 /// `$HOME/.cache/rosemary/rootfs` - the same shape as the shader cache's.
+/// [`Cache::from_env`] takes an unset `$HOME` from the password database.
 pub fn base_directory_from(
     override_directory: Option<OsString>,
     xdg_cache_home: Option<OsString>,
@@ -44,7 +45,8 @@ impl Cache {
         base_directory_from(
             std::env::var_os("ROSEMARY_ROOTFS_CACHE"),
             std::env::var_os("XDG_CACHE_HOME"),
-            std::env::var_os("HOME"),
+            // A guest may `execve` a child with any environment it likes.
+            crate::ns::known_host_home().map(OsString::from),
         )
         .map(Cache::at)
     }
@@ -102,7 +104,7 @@ impl Cache {
     pub fn register(&self, prefix: &Path) -> std::io::Result<()> {
         let refs = self.root.join("refs");
         std::fs::create_dir_all(&refs)?;
-        let absolute = std::path::absolute(prefix)?;
+        let absolute = libc::os::fs::absolute(prefix)?;
         let id = sha256_hex(absolute.as_os_str().as_encoded_bytes());
         std::fs::write(
             refs.join(&id[..16]),
@@ -120,9 +122,7 @@ impl Cache {
             let Ok(bytes) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let path = PathBuf::from(<OsString as std::os::unix::ffi::OsStringExt>::from_vec(
-                bytes,
-            ));
+            let path = PathBuf::from(<OsString as libc::os::ffi::OsStringExt>::from_vec(bytes));
             if crate::layout::created(&path) {
                 out.push(path);
             } else {
@@ -198,12 +198,11 @@ impl Cache {
 /// Remove a file, symlink or directory tree, making directories writable
 /// first so a read-only tree does not stop it.
 pub fn remove_any(path: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = libc::os::fs::symlink_metadata(path)?;
     if !meta.is_dir() {
-        return std::fs::remove_file(path);
+        return libc::os::fs::remove_file(path);
     }
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    let _ = libc::os::fs::set_mode(path, 0o755);
     for entry in std::fs::read_dir(path)? {
         remove_any(&entry?.path())?;
     }
@@ -211,7 +210,7 @@ pub fn remove_any(path: &Path) -> std::io::Result<()> {
 }
 
 fn size_of(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let Ok(meta) = libc::os::fs::symlink_metadata(path) else {
         return 0;
     };
     if !meta.is_dir() {

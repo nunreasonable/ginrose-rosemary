@@ -16,6 +16,7 @@ pub mod object;
 pub mod property;
 pub mod protocol;
 pub mod sel;
+pub mod send;
 pub mod shorthand;
 
 use std::sync::Once;
@@ -55,6 +56,7 @@ exports::exports! {
         "objc_disposeClassPair" => api::objc_disposeClassPair,
         "class_getName" => api::class_getName,
         "class_getSuperclass" => api::class_getSuperclass,
+        "class_setSuperclass" => api::class_setSuperclass,
         "class_isMetaClass" => api::class_isMetaClass,
         "class_getInstanceSize" => api::class_getInstanceSize,
         "class_addMethod" => api::class_addMethod,
@@ -138,12 +140,19 @@ exports::exports! {
         "objc_retain" => api::objc_retain,
         "objc_release" => api::objc_release,
         "objc_autorelease" => api::objc_autorelease,
+        "_objc_rootAutorelease" => api::_objc_rootAutorelease,
+        "objc_setHook_getClass" => api::objc_setHook_getClass,
+        "objc_setHook_getImageName" => api::objc_setHook_getImageName,
+        "objc_setHook_lazyClassNamer" => api::objc_setHook_lazyClassNamer,
+        "_objc_realizeClassFromSwift" => api::_objc_realizeClassFromSwift,
+        "objc_readClassPair" => api::objc_readClassPair,
         "objc_autoreleasePoolPush" => api::objc_autoreleasePoolPush,
         "objc_autoreleasePoolPop" => api::objc_autoreleasePoolPop,
         "objc_autoreleaseReturnValue" => api::objc_autoreleaseReturnValue,
         "objc_retainAutorelease" => api::objc_retainAutorelease,
         "objc_retainAutoreleaseReturnValue" => api::objc_retainAutoreleaseReturnValue,
         "objc_retainAutoreleasedReturnValue" => api::objc_retainAutoreleasedReturnValue,
+        "objc_claimAutoreleasedReturnValue" => api::objc_claimAutoreleasedReturnValue,
         "objc_unsafeClaimAutoreleasedReturnValue" => api::objc_unsafeClaimAutoreleasedReturnValue,
         "objc_storeStrong" => api::objc_storeStrong,
         "objc_initWeak" => api::objc_initWeak,
@@ -173,6 +182,8 @@ exports::exports! {
         "objc_setProperty_atomic_copy" => shorthand::objc_setProperty_atomic_copy,
         "objc_setProperty_nonatomic_copy" => shorthand::objc_setProperty_nonatomic_copy,
         "objc_copyStruct" => shorthand::objc_copyStruct,
+        "objc_copyCppObjectAtomic" => shorthand::objc_copyCppObjectAtomic,
+        "objc_setExceptionPreprocessor" => shorthand::objc_setExceptionPreprocessor,
         "objc_retainBlock" => shorthand::objc_retainBlock,
         "objc_enumerationMutation" => shorthand::objc_enumerationMutation,
         "objc_setEnumerationMutationHandler" => shorthand::objc_setEnumerationMutationHandler,
@@ -224,10 +235,33 @@ static EMPTY_CACHE: ObjcCache = ObjcCache {
     buckets: [0],
 };
 
-/// The classes this crate owns, as opposed to a framework's.
-///
-/// One, and it is the one the system's libobjc owns too.
-pub const ROOT_CLASSES: &[&str] = &["NSObject"];
+/// The classes this crate owns, as opposed to a framework's: the ones the
+/// system's libobjc owns too.
+pub const ROOT_CLASSES: &[&str] = &["NSObject", "Protocol"];
+
+/// The hooks each `objc_setHook_*` chain starts with, by the private name a
+/// guest that is handed one as the hook it replaced calls it through. Two may
+/// share an address, folded as identical code; their signatures agree.
+pub fn default_hooks() -> [(&'static str, u64); 4] {
+    [
+        (
+            "rosemary_objc_default_exception_preprocessor",
+            shorthand::DEFAULT_EXCEPTION_PREPROCESSOR as *const () as u64,
+        ),
+        (
+            "rosemary_objc_default_getClass_hook",
+            api::DEFAULT_GET_CLASS_HOOK as *const () as u64,
+        ),
+        (
+            "rosemary_objc_default_getImageName_hook",
+            api::DEFAULT_GET_IMAGE_NAME_HOOK as *const () as u64,
+        ),
+        (
+            "rosemary_objc_default_lazyClassNamer_hook",
+            api::DEFAULT_LAZY_CLASS_NAMER_HOOK as *const () as u64,
+        ),
+    ]
+}
 
 /// The class objects this runtime exports as *data*.
 ///

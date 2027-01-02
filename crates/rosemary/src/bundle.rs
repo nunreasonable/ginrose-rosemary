@@ -43,6 +43,13 @@ pub fn executable(path: &Path) -> std::io::Result<PathBuf> {
     Ok(exe)
 }
 
+/// The `CFBundleIdentifier` of the bundle at `path`, if it is one.
+pub fn identifier(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path.join("Contents/Info.plist")).ok()?;
+    let info = foundation::plist::parse(&bytes).ok()?;
+    Some(info.get("CFBundleIdentifier")?.as_str()?.to_string())
+}
+
 /// The bundle a path is the main executable of: `<X>.app` for
 /// `<X>.app/Contents/MacOS/<exe>`.
 pub fn enclosing(exe: &Path) -> Option<PathBuf> {
@@ -69,26 +76,41 @@ pub fn remirror(guest: &Path) -> Option<PathBuf> {
         return None;
     }
     // Canonical first.
-    let guest = std::fs::canonicalize(guest).ok()?;
+    let guest = libc::os::fs::canonicalize(guest).ok()?;
     let app = enclosing(&guest)?;
     let host = std::env::current_exe().ok()?;
-    let root = cache_dir()?.join(key(&app, &host)?);
-    let mirror = link_ancestors(&app, &root)?;
-    let exe_name = guest.file_name()?;
+    let root = cache_dir()?.join(key(&app));
+    mirror(&app, &root, guest.file_name()?, &host)
+}
 
+/// Lay out the mirror of `app` under `root`, with `host` standing in for the
+/// executable `exe_name`. Everything else is a symlink into the original, so
+/// what the guest writes lands there; what it made beside those links on an
+/// earlier run is moved over first.
+#[cfg(target_os = "macos")]
+fn mirror(app: &Path, root: &Path, exe_name: &std::ffi::OsStr, host: &Path) -> Option<PathBuf> {
+    let mirror = link_ancestors(app, root)?;
     let contents = mirror.join("Contents");
     let macos = contents.join("MacOS");
     std::fs::create_dir_all(&macos).ok()?;
 
+    adopt(&mirror, app, &["Contents"]);
+    link_children(app, &mirror, &["Contents"]);
+
     let plist = app.join("Contents/Info.plist");
     copy_if_newer(&plist, &contents.join("Info.plist"))?;
+    adopt(&contents, &app.join("Contents"), &["Info.plist", "MacOS"]);
     link_children(&app.join("Contents"), &contents, &["Info.plist", "MacOS"]);
+
+    let exe = exe_name.to_string_lossy();
+    let staging_name = format!(".{exe}.staging");
+    adopt(&macos, &app.join("Contents/MacOS"), &[&exe, &staging_name]);
     link_children(&app.join("Contents/MacOS"), &macos, &[]);
 
     let dest = macos.join(exe_name);
     let _ = std::fs::remove_file(&dest);
-    let staging = macos.join(format!(".{}.staging", exe_name.to_string_lossy()));
-    std::fs::copy(&host, &staging).ok()?;
+    let staging = macos.join(staging_name);
+    std::fs::copy(host, &staging).ok()?;
     std::fs::rename(&staging, &dest).ok()?;
 
     Some(dest)
@@ -97,8 +119,8 @@ pub fn remirror(guest: &Path) -> Option<PathBuf> {
 /// Replace this process with `exe`, keeping the arguments.
 #[cfg(target_os = "macos")]
 pub fn reexec(exe: &Path) -> std::io::Error {
+    use libc::os::ffi::OsStrExt;
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
 
     // SAFETY: `setenv` before any thread has been started; the strings are
     // NUL-terminated and copied by the call.
@@ -125,23 +147,18 @@ fn cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join("Library/Caches/rosemary/bundles"))
 }
 
-/// A directory name that changes when either the application or this binary
-/// does, so a rebuilt `rosemary` never runs from a stale copy of itself.
+/// A directory name for the application. It must not change with this binary:
+/// what the guest created in the mirror is moved into the original on the next
+/// launch, which a fresh mirror would never see. The executable is replaced on
+/// every launch, so a rebuilt `rosemary` never runs from a stale copy.
 #[cfg(target_os = "macos")]
-fn key(app: &Path, host: &Path) -> Option<String> {
-    let stamp = |p: &Path| -> Option<u128> {
-        let m = std::fs::metadata(p).ok()?;
-        let t = m.modified().ok()?;
-        Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())
-    };
-    // Not cryptographic and does not need to be: this distinguishes one
-    // developer's builds from each other, and a collision costs a re-copy.
+fn key(app: &Path) -> String {
+    // Not cryptographic and does not need to be: a collision costs a re-link.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in app.as_os_str().as_encoded_bytes() {
         h = (h ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
     }
-    h = h.wrapping_mul(31).wrapping_add(stamp(host)? as u64);
-    Some(format!("{h:016x}"))
+    format!("{h:016x}")
 }
 
 /// Symlink every entry of `from` into `to`, skipping `except`.
@@ -160,10 +177,13 @@ fn link_ancestors(app: &Path, root: &Path) -> Option<PathBuf> {
 
     // The grandparent's children beside the reproduced parent, then the
     // parent's beside the reproduced `.app`.
+    let (parent_str, app_str) = (parent_name.to_string_lossy(), app_name.to_string_lossy());
     if let Some(grand) = parent.parent() {
-        link_children(grand, root, &[&parent_name.to_string_lossy()]);
+        adopt(root, grand, &[&parent_str]);
+        link_children(grand, root, &[&parent_str]);
     }
-    link_children(parent, &mirror_parent, &[&app_name.to_string_lossy()]);
+    adopt(&mirror_parent, parent, &[&app_str]);
+    link_children(parent, &mirror_parent, &[&app_str]);
     Some(mirror_parent.join(app_name))
 }
 
@@ -181,7 +201,37 @@ fn link_children(from: &Path, to: &Path, except: &[&str]) {
         if std::fs::symlink_metadata(&dest).is_ok() {
             continue;
         }
-        let _ = std::os::unix::fs::symlink(entry.path(), dest);
+        let _ = libc::os::fs::symlink(entry.path(), dest);
+    }
+}
+
+/// Move what the guest created in the mirror directory `from` (anything but a
+/// link) to `to`, the directory it stands for, so that it outlives the mirror
+/// and a run from the original bundle sees it.
+#[cfg(target_os = "macos")]
+fn adopt(from: &Path, to: &Path, except: &[&str]) {
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if except.iter().any(|e| name == **e) || entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
+        let (made, dest) = (entry.path(), to.join(&name));
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            eprintln!(
+                "rosemary: {} is both in the bundle mirror and at {}; leaving both",
+                made.display(),
+                dest.display()
+            );
+        } else if let Err(e) = std::fs::rename(&made, &dest) {
+            eprintln!(
+                "rosemary: could not move {} to {}: {e}",
+                made.display(),
+                dest.display()
+            );
+        }
     }
 }
 
@@ -226,8 +276,8 @@ mod tests {
             assert_eq!(executable(&app).unwrap(), exe);
             assert_eq!(executable(&exe).unwrap(), exe);
             let link = dir.join("Linked.app");
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&app, &link).unwrap();
+            let _ = libc::os::fs::remove_file(&link);
+            libc::os::fs::symlink(&app, &link).unwrap();
             assert_eq!(
                 executable(&link).unwrap(),
                 link.join("Contents/MacOS/Runner")
@@ -279,6 +329,44 @@ mod tests {
             assert!(error.contains(message), "{error}");
         }
         std::fs::remove_dir_all(app).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_guest_writes_beside_contents_into_the_original_bundle() {
+        let dir = std::env::temp_dir().join(format!("rosemary-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("steam/Game/Game.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), b"").unwrap();
+        std::fs::write(app.join("Contents/MacOS/Game"), b"guest").unwrap();
+        std::fs::create_dir_all(app.join("Saves")).unwrap();
+        let host = dir.join("rosemary");
+        std::fs::write(&host, b"host").unwrap();
+        let root = dir.join("cache");
+
+        let exe = mirror(&app, &root, "Game".as_ref(), &host).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"host");
+        let mirrored = exe.parent().unwrap().parent().unwrap().parent().unwrap();
+        // A directory the bundle already has is shared, not shadowed.
+        std::fs::write(mirrored.join("Saves/slot0"), b"save").unwrap();
+        assert_eq!(std::fs::read(app.join("Saves/slot0")).unwrap(), b"save");
+
+        // What the guest makes where the bundle has nothing reaches the
+        // original on the next launch, at every mirrored level.
+        std::fs::create_dir(mirrored.join("New")).unwrap();
+        std::fs::write(mirrored.join("Contents/made"), b"c").unwrap();
+        std::fs::write(mirrored.parent().unwrap().join("beside"), b"p").unwrap();
+        mirror(&app, &root, "Game".as_ref(), &host).unwrap();
+        assert!(app.join("New").is_dir());
+        assert!(mirrored.join("New").is_symlink());
+        assert_eq!(std::fs::read(app.join("Contents/made")).unwrap(), b"c");
+        assert_eq!(std::fs::read(dir.join("steam/Game/beside")).unwrap(), b"p");
+        assert_eq!(
+            std::fs::read(app.join("Contents/MacOS/Game")).unwrap(),
+            b"guest"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
