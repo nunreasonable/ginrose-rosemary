@@ -42,8 +42,9 @@ const VM_INHERIT_NONE: u32 = 2;
 const VM_BEHAVIOR_DEFAULT: i32 = 0;
 
 /// `struct vm_region_basic_info_64`, whose layout is ABI: the guest declared
-/// one on its stack and reads the fields back by name.
-#[repr(C)]
+/// one on its stack and reads the fields back by name. Packed to four bytes, as
+/// `<mach/vm_region.h>` packs all of its structures.
+#[repr(C, packed(4))]
 #[derive(Clone, Copy, Default)]
 struct BasicInfo64 {
     protection: i32,
@@ -59,7 +60,7 @@ struct BasicInfo64 {
 const _: () = {
     // `VM_REGION_BASIC_INFO_COUNT_64` is this size in 32-bit words, and a
     // caller passes it in as the capacity of its buffer.
-    assert!(size_of::<BasicInfo64>() == 40);
+    assert!(size_of::<BasicInfo64>() == 36);
 };
 
 /// `struct vm_region_top_info`. Resident page counts are not tracked and read
@@ -513,7 +514,7 @@ pub unsafe extern "C" fn mach_vm_map(
     if inheritance > VM_INHERIT_NONE || size == 0 {
         return KERN_INVALID_ARGUMENT;
     }
-    let page = super::info::page_size();
+    let page = starnix::system::page_size();
     let anywhere = flags & VM_FLAGS_ANYWHERE != 0;
     // SAFETY: the caller states `address` is readable.
     let hint = unsafe { *address };
@@ -523,6 +524,15 @@ pub unsafe extern "C" fn mach_vm_map(
     };
     let Some((start, length)) = placement else {
         return KERN_INVALID_ARGUMENT;
+    };
+    // Superpages are anonymous memory only.
+    if object != MACH_PORT_NULL && flags & local::VM_FLAGS_SUPERPAGE_MASK != 0 {
+        unsupported_flags("mach_vm_map", flags);
+        return KERN_INVALID_ARGUMENT;
+    }
+    let length = match local::superpage_length(flags, length) {
+        Ok(length) => length,
+        Err(code) => return code,
     };
     let mut protection = cur_protection & VM_PROT_ALL;
     let source = match object {
@@ -753,7 +763,7 @@ pub unsafe extern "C" fn mach_vm_remap(
     if inheritance > VM_INHERIT_NONE || (flags & VM_FLAGS_RESILIENT_MEDIA != 0 && !copy) {
         return KERN_INVALID_ARGUMENT;
     }
-    let page = super::info::page_size();
+    let page = starnix::system::page_size();
     let data_address = flags & VM_FLAGS_RETURN_DATA_ADDR != 0;
     // Without `RETURN_DATA_ADDR` Mach keeps its original rounding: `size` from
     // the start of the source's page, which can leave out the page its last
@@ -781,6 +791,16 @@ pub unsafe extern "C" fn mach_vm_remap(
     let placement = flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_RANDOM_ADDR | VM_FLAGS_OVERWRITE);
     let placed = match (copy, source_target) {
         (true, _) => remap_copy(source_task, start, length, at, mask, placement, inheritance),
+        // Memory neither side can write cannot tell a share from a copy, and
+        // a copy needs nothing from the host: libffi remaps its own trampoline
+        // code this way.
+        // FIXME (ACCURACY): a source later made writable and written is not
+        // seen through the copy, as it would be through a share.
+        (false, Target::Local)
+            if protection & VM_PROT_WRITE == 0 && entry::shared_range(start, length).is_none() =>
+        {
+            remap_copy(source_task, start, length, at, mask, placement, inheritance)
+        }
         (false, Target::Local) => remap_shared(start, length, at, mask, placement),
         (false, Target::Remote { .. }) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -902,6 +922,23 @@ pub unsafe extern "C" fn vm_deallocate(task: Name, address: u64, size: u64) -> i
         Ok(Target::Remote { pid, image }) => {
             remote::done(task, pid, image, TaskOp::Deallocate { address, size })
         }
+    }
+}
+
+/// `kern_return_t vm_purgable_control(vm_map_t, vm_address_t, vm_purgable_t,
+/// int *state)`, and `mach_vm_purgable_control`, the same on a 64-bit task.
+///
+/// `vm_allocate` makes no purgeable memory, and this is what Darwin answers
+/// about any other.
+pub extern "C" fn vm_purgable_control(
+    task: Name,
+    _address: u64,
+    _control: i32,
+    _state: *mut i32,
+) -> i32 {
+    match space::target(task) {
+        Ok(_) => KERN_INVALID_ARGUMENT,
+        Err(code) => code,
     }
 }
 
@@ -1111,18 +1148,23 @@ pub extern "C" fn vm_copy(task: Name, source: u64, size: u64, dest: u64) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mach::info::page_size;
     use crate::mach::space::{HOST_SELF, TASK_SELF};
+    use starnix::system::page_size;
+
+    /// Two host pages, which on a 16 KiB-page host is more than two 4 KiB ones.
+    fn mapped_len() -> u64 {
+        2 * page_size()
+    }
 
     fn map(prot: i32) -> u64 {
         let mut address = 0_u64;
         // SAFETY: a writable out-parameter.
         assert_eq!(
-            unsafe { vm_allocate(TASK_SELF, &mut address, 2 * 4096, VM_FLAGS_ANYWHERE) },
+            unsafe { vm_allocate(TASK_SELF, &mut address, mapped_len(), VM_FLAGS_ANYWHERE) },
             KERN_SUCCESS
         );
         assert_eq!(
-            unsafe { vm_protect(TASK_SELF, address, 2 * 4096, 0, prot) },
+            unsafe { vm_protect(TASK_SELF, address, mapped_len(), 0, prot) },
             KERN_SUCCESS
         );
         address
@@ -1136,7 +1178,8 @@ mod tests {
         let mut address = page.as_ptr() as u64;
         let mut size = 0_u64;
         let mut info = [0_u32; 16];
-        let mut count = (size_of::<BasicInfo64>() / size_of::<u32>()) as u32;
+        // `VM_REGION_BASIC_INFO_COUNT_64` as a Darwin caller compiles it.
+        let mut count = 9;
         let mut object = 1_u32;
         // SAFETY: writable out-parameters, and a buffer whose capacity is what
         // `count` says.
@@ -1152,6 +1195,7 @@ mod tests {
             )
         };
         assert_eq!(status, KERN_SUCCESS);
+        assert_eq!(count, 9);
         assert!(address <= page.as_ptr() as u64);
         assert!(address + size > page.as_ptr() as u64);
         assert_eq!(object, MACH_PORT_NULL);
@@ -1261,7 +1305,7 @@ mod tests {
             marker
         );
         assert_eq!(unsafe { vm_deallocate(TASK_SELF, data, 8) }, KERN_SUCCESS);
-        unsafe { vm_deallocate(TASK_SELF, from, 2 * 4096) };
+        unsafe { vm_deallocate(TASK_SELF, from, mapped_len()) };
     }
 
     /// A read of a hole is an invalid address, and of an unreadable page a
@@ -1278,7 +1322,7 @@ mod tests {
             unsafe { vm_read(TASK_SELF, base + 4000, 200, &mut data, &mut count) },
             KERN_PROTECTION_FAILURE
         );
-        unsafe { vm_deallocate(TASK_SELF, base, 2 * 4096) };
+        unsafe { vm_deallocate(TASK_SELF, base, mapped_len()) };
         // The first page is never mapped, so no other test can be there.
         let mut into = [0_u8; 4];
         assert_eq!(
@@ -1317,7 +1361,7 @@ mod tests {
             vm_write(TASK_SELF, base + 10, data.as_ptr() as u64, 7),
             KERN_PROTECTION_FAILURE
         );
-        unsafe { vm_deallocate(TASK_SELF, base, 2 * 4096) };
+        unsafe { vm_deallocate(TASK_SELF, base, mapped_len()) };
         assert_eq!(
             vm_write(TASK_SELF, 16, data.as_ptr() as u64, 7),
             KERN_INVALID_ADDRESS
@@ -1333,7 +1377,7 @@ mod tests {
         let status = unsafe { vm_allocate(TASK_SELF, &mut address, 100, 0x1400_0001) };
         assert_eq!(status, KERN_SUCCESS);
         assert_ne!(address, 0);
-        assert_eq!(address % super::super::info::page_size(), 0);
+        assert_eq!(address % starnix::system::page_size(), 0);
         // SAFETY: the 100 bytes just allocated.
         let bytes = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, 100) };
         assert!(bytes.iter().all(|byte| *byte == 0));
@@ -1488,7 +1532,7 @@ mod tests {
         unsafe {
             *((source + 5) as *mut u8) = 9;
             assert_eq!(*((copy + 5) as *const u8), 7);
-            vm_deallocate(TASK_SELF, source, 2 * 4096);
+            vm_deallocate(TASK_SELF, source, mapped_len());
             vm_deallocate(TASK_SELF, copy, 2 * 4096);
         }
     }
@@ -1512,7 +1556,7 @@ mod tests {
             assert_eq!(*((data + 1) as *const u8), 0);
             vm_deallocate(TASK_SELF, legacy, page);
             vm_deallocate(TASK_SELF, data - (page - 1), 2 * page);
-            vm_deallocate(TASK_SELF, source, 2 * 4096);
+            vm_deallocate(TASK_SELF, source, mapped_len());
         }
     }
 
@@ -1571,7 +1615,7 @@ mod tests {
     fn a_shared_remap_of_private_memory_is_refused() {
         let source = map(VM_PROT_READ | VM_PROT_WRITE);
         assert_eq!(remap(source, 4096, 0, 0), Err(KERN_INVALID_ARGUMENT));
-        unsafe { vm_deallocate(TASK_SELF, source, 2 * 4096) };
+        unsafe { vm_deallocate(TASK_SELF, source, mapped_len()) };
     }
 
     #[test]

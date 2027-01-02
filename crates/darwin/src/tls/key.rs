@@ -10,8 +10,9 @@
 //! Three backends, fixed at build time:
 //!
 //! * **macOS**: the host's keys. The host's array *is* the Darwin array.
-//! * **x86-64 Linux and FreeBSD**: an allocator over the synthetic array
-//!   [`super::tsd_base`] builds, with libpthread's layout and teardown.
+//! * **x86-64 Linux and FreeBSD, and Windows**: an allocator over the synthetic array
+//!   [`super::tsd_base`] builds, with libpthread's layout and teardown. On Windows only
+//!   emulated guests read it, through the thread pointer they are given.
 //! * **Anywhere else** (AArch64 Linux): the host's keys, which nothing can read off a
 //!   thread pointer - see [`addressable`]. Until the guest's thread pointer can be set
 //!   there, a Darwin index would promise a read that does not work.
@@ -27,6 +28,10 @@ pub type Destructor = unsafe extern "C" fn(*mut c_void);
 /// slots and the static keys frameworks claim by number.
 pub const FIRST_DYNAMIC: u32 = 256;
 
+/// The first static key, `__TSD_RESERVED_MAX + 1`: libpthread's own slots are
+/// below it.
+pub const FIRST_STATIC: u32 = 10;
+
 /// One past the last key: `FIRST_DYNAMIC + PTHREAD_KEYS_MAX`.
 pub const END: u32 = 768;
 
@@ -41,13 +46,7 @@ pub struct Key(u32);
 /// pointer addresses - which is what lets a descriptor carry a key for `tlv_get_addr`
 /// to read directly.
 pub const fn addressable() -> bool {
-    cfg!(any(
-        target_os = "macos",
-        all(
-            any(target_os = "linux", target_os = "freebsd"),
-            target_arch = "x86_64"
-        )
-    ))
+    cfg!(any(target_os = "macos", owns_tsd_keys))
 }
 
 impl Key {
@@ -66,7 +65,13 @@ impl Key {
         self.0
     }
 
-    /// Give the key back. Threads' values for it are not destructed.
+    /// `pthread_key_init_np`: give a static key, one a framework claims by
+    /// number, its destructor.
+    pub fn init_static(self, destructor: Option<Destructor>) -> i32 {
+        imp::init_static(self.0, destructor)
+    }
+
+    /// Give the key back. Threads' values for it are cleared, not destructed.
     pub fn delete(self) -> i32 {
         imp::delete(self.0)
     }
@@ -82,10 +87,7 @@ impl Key {
     }
 }
 
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "freebsd"),
-    target_arch = "x86_64"
-)))]
+#[cfg(not(owns_tsd_keys))]
 mod imp {
     use super::*;
 
@@ -98,6 +100,23 @@ mod imp {
             0 => Ok(key as u32),
             rc => Err(err::from_host(rc)),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn init_static(key: u32, destructor: Option<Destructor>) -> i32 {
+        unsafe extern "C" {
+            fn pthread_key_init_np(key: libc::c_int, destructor: Option<Destructor>)
+            -> libc::c_int;
+        }
+        // SAFETY: the host validates the key; the destructor is the caller's.
+        unsafe { pthread_key_init_np(key as libc::c_int, destructor) }
+    }
+
+    /// No static key here can be read off a thread pointer, which is the only
+    /// reason a framework claims one by number.
+    #[cfg(not(target_os = "macos"))]
+    pub fn init_static(_key: u32, _destructor: Option<Destructor>) -> i32 {
+        err::ENOTSUP
     }
 
     pub fn delete(key: u32) -> i32 {
@@ -116,12 +135,9 @@ mod imp {
     }
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "freebsd"),
-    target_arch = "x86_64"
-))]
+#[cfg(owns_tsd_keys)]
 mod imp {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -136,9 +152,29 @@ mod imp {
     static KEYS: [AtomicUsize; (END - FIRST_DYNAMIC) as usize] =
         [const { AtomicUsize::new(FREE) }; (END - FIRST_DYNAMIC) as usize];
 
+    /// The static keys' destructors, in the same encoding. A static key is
+    /// never held or freed: it exists by number.
+    static STATIC_KEYS: [AtomicUsize; (FIRST_DYNAMIC - FIRST_STATIC) as usize] =
+        [const { AtomicUsize::new(FREE) }; (FIRST_DYNAMIC - FIRST_STATIC) as usize];
+
     fn word(key: u32) -> Option<&'static AtomicUsize> {
         key.checked_sub(FIRST_DYNAMIC)
             .and_then(|i| KEYS.get(i as usize))
+    }
+
+    fn static_word(key: u32) -> Option<&'static AtomicUsize> {
+        key.checked_sub(FIRST_STATIC)
+            .and_then(|i| STATIC_KEYS.get(i as usize))
+    }
+
+    pub fn init_static(key: u32, destructor: Option<Destructor>) -> i32 {
+        match static_word(key) {
+            Some(w) => {
+                w.store(destructor.map_or(FREE, |d| d as usize), Ordering::Release);
+                0
+            }
+            None => err::EINVAL,
+        }
     }
 
     pub fn create(destructor: Option<Destructor>) -> Result<u32, i32> {
@@ -153,13 +189,25 @@ mod imp {
             .ok_or(err::EAGAIN)
     }
 
+    /// As libpthread, clears the key's slot in every thread. Programs rely on it:
+    /// Feral's thread-locals free their per-thread table and delete its key without
+    /// clearing the value, then read the key again.
     pub fn delete(key: u32) -> i32 {
-        // libpthread also clears the slot in every live thread. This allocator has
-        // no list of threads, so a reused key can surface a value set under the old
-        // one - which POSIX leaves to the program to avoid.
-        match word(key) {
-            Some(w) if w.swap(FREE, Ordering::AcqRel) != FREE => 0,
-            _ => err::EINVAL,
+        let Some(w) = word(key).filter(|w| w.load(Ordering::Acquire) != FREE) else {
+            return err::EINVAL;
+        };
+        // Cleared before the key is freed, so `create` never hands out a number
+        // with stale values behind it.
+        crate::pthread::handle::for_each_block(|block| {
+            let offset = crate::pthread::handle::TSD_OFFSET + key as usize * 8;
+            let slot = (block as usize + offset) as *mut u64;
+            // SAFETY: every block is a leaked `pthread_t` holding `END` slots from
+            // `TSD_OFFSET`; another thread may be reading its own slot at the same time.
+            unsafe { AtomicU64::from_ptr(slot).store(0, Ordering::Release) };
+        });
+        match w.swap(FREE, Ordering::AcqRel) != FREE {
+            true => 0,
+            false => err::EINVAL,
         }
     }
 
@@ -194,16 +242,32 @@ mod imp {
     ///
     /// In key order, each value cleared before its destructor sees it, and again
     /// for as many passes as a destructor keeps setting values - up to
-    /// [`DESTRUCTOR_ITERATIONS`].
+    /// [`DESTRUCTOR_ITERATIONS`]. The dynamic keys go first, then the static
+    /// ones, so a framework's static state outlives what the program built on it.
     ///
     /// # Safety
     ///
     /// `slots` is the calling thread's own array, installed as its
     /// [`crate::tls::tsd_base`] for the duration.
     pub(crate) unsafe fn run_destructors(slots: *mut u64) {
+        // SAFETY: the caller's guarantee, passed on.
+        unsafe {
+            run_pass(slots, FIRST_DYNAMIC..END, word);
+            run_pass(slots, FIRST_STATIC..FIRST_DYNAMIC, static_word);
+        }
+    }
+
+    /// # Safety
+    ///
+    /// As [`run_destructors`].
+    unsafe fn run_pass(
+        slots: *mut u64,
+        keys: core::ops::Range<u32>,
+        word: fn(u32) -> Option<&'static AtomicUsize>,
+    ) {
         for _ in 0..DESTRUCTOR_ITERATIONS {
             let mut ran = false;
-            for key in FIRST_DYNAMIC..END {
+            for key in keys.clone() {
                 let Some(w) = word(key) else { continue };
                 let destructor = w.load(Ordering::Acquire);
                 if destructor == FREE || destructor == HELD {
@@ -231,10 +295,7 @@ mod imp {
     }
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "freebsd"),
-    target_arch = "x86_64"
-))]
+#[cfg(owns_tsd_keys)]
 pub(crate) use imp::run_destructors;
 
 #[cfg(test)]
@@ -255,13 +316,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(
-        target_os = "macos",
-        all(
-            any(target_os = "linux", target_os = "freebsd"),
-            target_arch = "x86_64"
-        )
-    ))]
+    #[cfg(any(target_os = "macos", owns_tsd_keys))]
     fn dynamic_keys_are_numbered_as_darwin_numbers_them() {
         let key = Key::create(None).unwrap();
         assert!(
@@ -273,13 +328,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(
-        target_os = "macos",
-        all(
-            any(target_os = "linux", target_os = "freebsd"),
-            target_arch = "x86_64"
-        )
-    ))]
+    #[cfg(any(target_os = "macos", owns_tsd_keys))]
     fn the_value_is_the_word_the_thread_pointer_addresses() {
         let key = Key::create(None).unwrap();
         key.set(0x5eed as *mut c_void);
@@ -287,6 +336,29 @@ mod tests {
         // SAFETY: `key < END`, inside this thread's array.
         assert_eq!(unsafe { *base.add(key.index() as usize) }, 0x5eed);
         key.delete();
+    }
+
+    #[test]
+    fn deleting_a_key_clears_every_thread_s_value() {
+        let key = Key::create(None).unwrap();
+        key.set(0x10 as *mut c_void);
+        let (set, was_set) = std::sync::mpsc::channel::<()>();
+        let (deleted, wait) = std::sync::mpsc::channel::<()>();
+        let theirs = std::thread::spawn(move || {
+            key.set(0x20 as *mut c_void);
+            set.send(()).unwrap();
+            wait.recv().unwrap();
+            key.get() as usize
+        });
+        was_set.recv().unwrap();
+        assert_eq!(key.delete(), 0);
+        deleted.send(()).unwrap();
+        assert_eq!(key.get() as usize, 0, "this thread's value is cleared");
+        assert_eq!(
+            theirs.join().unwrap(),
+            0,
+            "the other thread's value is cleared"
+        );
     }
 
     #[test]
@@ -326,10 +398,30 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(
-        any(target_os = "linux", target_os = "freebsd"),
-        target_arch = "x86_64"
-    ))]
+    #[cfg(owns_tsd_keys)]
+    fn a_static_key_destructor_runs_at_thread_exit() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn record(value: *mut c_void) {
+            SEEN.fetch_add(value as usize, Ordering::SeqCst);
+        }
+        // Swift's first framework key, `__PTK_FRAMEWORK_SWIFT_KEY0`.
+        let key = Key::from_index(100);
+        assert_eq!(key.init_static(Some(record)), 0);
+        std::thread::spawn(move || {
+            key.set(5 as *mut c_void);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(SEEN.load(Ordering::SeqCst), 5);
+        assert_eq!(key.init_static(None), 0);
+        assert_eq!(
+            Key::from_index(FIRST_DYNAMIC).init_static(None),
+            err::EINVAL
+        );
+    }
+
+    #[test]
+    #[cfg(owns_tsd_keys)]
     fn an_uncreated_dynamic_key_cannot_be_set() {
         let key = Key::create(None).unwrap();
         assert_eq!(key.delete(), 0);

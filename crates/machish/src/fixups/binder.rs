@@ -106,6 +106,8 @@ impl<'s> Binder<'s> {
                 library,
                 slot_va,
                 stub_va,
+                addend,
+                kind,
                 weak_import: symbol.weak_import,
             });
             return Ok(());
@@ -120,6 +122,7 @@ impl<'s> Binder<'s> {
             library,
             symbol: symbol.name.to_string(),
             resolved: value,
+            addend,
             kind,
             weak_import: symbol.weak_import,
             tag: r.tag,

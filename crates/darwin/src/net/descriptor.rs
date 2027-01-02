@@ -1,23 +1,22 @@
 /// `int close(int fd)`
 pub unsafe extern "C" fn close(fd: i32) -> i32 {
-    // Before the host close frees the number: another thread's `kqueue` can be
-    // handed it at once, and must not lose its new queue here.
+    crate::guarded::check_close(fd);
+    // Before the host close frees the number: another thread can be handed it
+    // at once, and must neither lose its new state here nor find this one's.
     crate::kqueue::forget(fd);
+    super::sockopt::forget(fd);
+    crate::attrlist::forget(fd);
     // SAFETY: an integer descriptor; the call touches no caller memory.
-    let rc = unsafe { libc::close(fd) };
-    if rc == 0 || crate::errno::get() == libc::EBADF {
-        super::sockopt::forget(fd);
-        crate::attrlist::forget(fd);
-    }
-    rc
+    unsafe { libc::close(fd) }
 }
 
 /// `int dup(int fd)`
 pub(crate) unsafe extern "C" fn dup(fd: i32) -> i32 {
+    crate::guarded::check_dup(fd);
     // SAFETY: an integer descriptor; the call touches no caller memory.
     let copied = unsafe { libc::dup(fd) };
     if copied >= 0 {
-        super::sockopt::inherit_sigpipe_suppression(fd, copied);
+        super::sockopt::inherit(fd, copied);
         crate::kqueue::duplicate(fd, copied);
     }
     copied
@@ -25,6 +24,10 @@ pub(crate) unsafe extern "C" fn dup(fd: i32) -> i32 {
 
 /// `int dup2(int from, int to)`
 pub(crate) unsafe extern "C" fn dup2(from: i32, to: i32) -> i32 {
+    crate::guarded::check_dup(from);
+    if from != to {
+        crate::guarded::check_close(to);
+    }
     // SAFETY: two integer descriptors; the call touches no caller memory.
     let copied = unsafe { libc::dup2(from, to) };
     if copied >= 0 && from != to {
@@ -32,14 +35,14 @@ pub(crate) unsafe extern "C" fn dup2(from: i32, to: i32) -> i32 {
         crate::attrlist::forget(to);
     }
     if copied >= 0 {
-        super::sockopt::inherit_sigpipe_suppression(from, copied);
+        super::sockopt::inherit(from, copied);
         crate::kqueue::duplicate(from, copied);
     }
     copied
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "close" => close,
         "dup" => dup,
         "dup2" => dup2,
@@ -136,6 +139,26 @@ mod tests {
             close(target);
             libc::close(source_peer);
             libc::close(target_peer);
+        }
+    }
+
+    #[test]
+    fn changing_nosigpipe_through_either_alias_changes_both() {
+        let (fd, peer) = pair();
+        let copy = unsafe { dup(fd) };
+        assert!(copy >= 0);
+        suppress(fd);
+        assert!(super::super::sockopt::suppresses_sigpipe(copy));
+        let off = 0i32;
+        unsafe {
+            assert_eq!(
+                super::super::sockopt::setsockopt(copy, 0xffff, 0x1022, (&raw const off).cast(), 4),
+                0
+            );
+            assert!(!super::super::sockopt::suppresses_sigpipe(fd));
+            close(copy);
+            close(fd);
+            close(peer);
         }
     }
 }

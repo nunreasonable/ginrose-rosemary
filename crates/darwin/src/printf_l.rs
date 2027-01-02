@@ -1,96 +1,69 @@
 use std::ffi::{VaList, c_char, c_int};
 
-unsafe extern "C" {
-    fn vsnprintf(buffer: *mut c_char, size: usize, format: *const c_char, ap: VaList) -> c_int;
-    fn vsscanf(input: *const c_char, format: *const c_char, ap: VaList) -> c_int;
-    fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: VaList) -> c_int;
-}
+use crate::sprintf::{rosemary_vsnprintf, vasprintf_into_guest};
 
-/// `int snprintf_l(char *, size_t, locale_t, const char *, ...)`
+/// `int vsnprintf_l(char *, size_t, locale_t, const char *, va_list)`
 ///
 /// # Safety
 ///
 /// `buffer` holds `size` bytes, `locale` is null or a `locale_t` this process
 /// made, and the arguments match `format`.
-unsafe extern "C" fn snprintf_l(
+unsafe extern "C" fn vsnprintf_l(
     buffer: *mut c_char,
     size: usize,
     locale: libc::locale_t,
     format: *const c_char,
-    args: ...
+    ap: VaList,
 ) -> c_int {
     let _switched = crate::xlocale::switch(locale);
     // SAFETY: the caller's buffer, format and arguments.
-    unsafe { vsnprintf(buffer, size, format, args) }
+    unsafe { rosemary_vsnprintf(buffer, size, format, ap) }
 }
 
-/// `int sscanf_l(const char *, locale_t, const char *, ...)`
+/// `int vasprintf_l(char **, locale_t, const char *, va_list)`
+///
+/// The result is in the guest's allocator, as [`vasprintf_into_guest`] says.
 ///
 /// # Safety
 ///
-/// As [`snprintf_l`].
-unsafe extern "C" fn sscanf_l(
-    input: *const c_char,
-    locale: libc::locale_t,
-    format: *const c_char,
-    args: ...
-) -> c_int {
-    let _switched = crate::xlocale::switch(locale);
-    unsafe { vsscanf(input, format, args) }
-}
-
-/// `int asprintf_l(char **, locale_t, const char *, ...)`
-///
-/// The result is **moved into the guest's allocator** before it is handed over.
-/// `vasprintf` allocates with this host's `malloc` and the caller frees it with
-/// whichever `free` its own image binds - which is the crossing
-/// [`crate::heap`] describes, and the one that does not fail at the call: the
-/// guest's allocator accepts the foreign pointer, decides which of its pages
-/// owns it from the pointer's own bits, and pushes a live block onto that
-/// page's free list.
-///
-/// # Safety
-///
-/// As [`snprintf_l`].
-unsafe extern "C" fn asprintf_l(
+/// As [`vsnprintf_l`].
+unsafe extern "C" fn vasprintf_l(
     out: *mut *mut c_char,
     locale: libc::locale_t,
     format: *const c_char,
-    args: ...
+    ap: VaList,
 ) -> c_int {
-    if out.is_null() {
-        return -1;
-    }
-    let mut host: *mut c_char = std::ptr::null_mut();
-    let written = {
-        let _switched = crate::xlocale::switch(locale);
-        // SAFETY: a live `char *` slot, and the caller's format and arguments.
-        unsafe { vasprintf(&raw mut host, format, args) }
-    };
-    if written < 0 || host.is_null() {
-        return -1;
-    }
-    // SAFETY: `vasprintf` NUL-terminates, so the block is `written + 1` bytes.
-    let moved = unsafe { crate::heap::malloc(written as usize + 1) }.cast::<c_char>();
-    if !moved.is_null() {
-        // SAFETY: both blocks hold `written + 1` bytes and do not overlap.
-        unsafe { std::ptr::copy_nonoverlapping(host, moved, written as usize + 1) };
-    }
-    // SAFETY: this host's `malloc` allocated it, inside `vasprintf`.
-    unsafe { libc::free(host.cast()) };
-    if moved.is_null() {
-        return -1;
-    }
-    // SAFETY: the caller states `out` is writable.
-    unsafe { *out = moved };
-    written
+    let _switched = crate::xlocale::switch(locale);
+    // SAFETY: the caller's obligations.
+    unsafe { vasprintf_into_guest(out, format, ap) }
+}
+
+crate::variadic! {
+    /// `int snprintf_l(char *, size_t, locale_t, const char *, ...)`
+    fn snprintf_l(
+        buffer: *mut c_char,
+        size: usize,
+        locale: libc::locale_t,
+        format: *const c_char,
+    ) -> c_int => vsnprintf_l;
+    /// `int asprintf_l(char **, locale_t, const char *, ...)`
+    fn asprintf_l(out: *mut *mut c_char, locale: libc::locale_t, format: *const c_char) -> c_int
+        => vasprintf_l;
+}
+
+crate::va_list! {
+    darwin_vsnprintf_l = vsnprintf_l, 4;
+    darwin_vasprintf_l = vasprintf_l, 3;
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "snprintf_l" => snprintf_l,
-        "sscanf_l" => sscanf_l,
+        "sscanf_l" => crate::stdio::sscanf_l,
         "asprintf_l" => asprintf_l,
+        "vsnprintf_l" => darwin_vsnprintf_l,
+        "vsscanf_l" => crate::stdio::darwin_vsscanf_l,
+        "vasprintf_l" => darwin_vasprintf_l,
     }
 }
 
@@ -99,18 +72,62 @@ mod tests {
     use super::*;
     use std::ffi::CStr;
 
+    type SnprintfL =
+        unsafe extern "C" fn(*mut c_char, usize, libc::locale_t, *const c_char, ...) -> c_int;
+
     /// Called through the published symbol, as a guest would reach it.
-    fn published_snprintf_l()
-    -> unsafe extern "C" fn(*mut c_char, usize, libc::locale_t, *const c_char, ...) -> c_int {
+    #[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
+    fn published_snprintf_l() -> SnprintfL {
         // SAFETY: the export is a variadic function of this shape.
         unsafe { std::mem::transmute(symbol("snprintf_l").expect("published")) }
+    }
+
+    /// The published symbol takes Darwin's convention here, so this host's own
+    /// ellipsis reaches the same `va_list` form; the entry has a test of its own.
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    fn published_snprintf_l() -> SnprintfL {
+        unsafe extern "C" fn host(
+            buffer: *mut c_char,
+            size: usize,
+            locale: libc::locale_t,
+            format: *const c_char,
+            args: ...
+        ) -> c_int {
+            // SAFETY: the caller's obligations.
+            unsafe { vsnprintf_l(buffer, size, locale, format, args) }
+        }
+        host
+    }
+
+    /// Nine integer arguments, as Darwin passes them: the four named ones in
+    /// registers and every variadic one on the stack.
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn a_darwin_caller_reaches_the_published_entry() {
+        let mut buffer = [0 as c_char; 64];
+        let address = symbol("snprintf_l").expect("published");
+        let named = [
+            buffer.as_mut_ptr() as u64,
+            buffer.len() as u64,
+            0,
+            c"%d %s %.1f".as_ptr() as u64,
+        ];
+        let tail = [42, c"x".as_ptr() as u64, 1.5f64.to_bits()];
+        // SAFETY: a buffer this test sized, and a tail matching the format.
+        let written = unsafe { crate::vararg::call_darwin(address, &named, &tail) };
+        assert_eq!(written as c_int, 8);
+        // SAFETY: `vsnprintf` terminated it.
+        assert_eq!(
+            unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes(),
+            b"42 x 1.5"
+        );
     }
 
     /// Six integer arguments and one past them: the seventh is on the caller's
     /// stack, and reading it is the whole reason this is not a register shuffle.
     #[test]
     fn an_argument_past_the_registers_is_still_read() {
-        let mut buffer = [0i8; 64];
+        let mut buffer = [0 as c_char; 64];
         // SAFETY: a buffer this test sized, and a format matching the
         // arguments after it.
         let written = unsafe {
@@ -138,7 +155,7 @@ mod tests {
     /// read out of the other half of the save area.
     #[test]
     fn a_double_is_read_from_the_vector_registers() {
-        let mut buffer = [0i8; 64];
+        let mut buffer = [0 as c_char; 64];
         unsafe {
             published_snprintf_l()(
                 buffer.as_mut_ptr(),
@@ -168,7 +185,7 @@ mod tests {
             eprintln!("skipped: this host has no C locale");
             return;
         }
-        let mut buffer = [0i8; 32];
+        let mut buffer = [0 as c_char; 32];
         // SAFETY: as above, with a real locale rather than a null one.
         unsafe {
             let before = libc::uselocale(std::ptr::null_mut());

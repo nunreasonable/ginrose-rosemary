@@ -1,10 +1,8 @@
 use core::ffi::{c_int, c_void};
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::set_int_return;
 use crate::shims::bind;
 
 /// One of this module's implementations, in the shape [`crate::shims`] wants - the
@@ -14,10 +12,59 @@ pub type Shim = crate::signal::Shim;
 // The host's own libcurl - `/usr/lib/libcurl.4.dylib`, which is the same
 // library the guest links against by install name, so this is the passthrough
 // the rest of the runtime performs through a slot, reached here by name.
+#[cfg(not(windows))]
 #[link(name = "curl")]
 unsafe extern "C" {
     fn curl_easy_setopt(handle: *mut c_void, option: c_int, ...) -> c_int;
     fn curl_easy_getinfo(handle: *mut c_void, info: c_int, ...) -> c_int;
+}
+#[cfg(windows)]
+use loaded::{curl_easy_getinfo, curl_easy_setopt};
+
+/// Windows has no libcurl of its own, so one is used if it is found.
+#[cfg(windows)]
+mod loaded {
+    use super::*;
+
+    const CURLE_NOT_BUILT_IN: c_int = 4;
+    /// The part of a `CURLINFO` that says what it answers.
+    const CURLINFO_TYPEMASK: c_int = 0xf0_0000;
+    const CURLINFO_LONG: c_int = 0x20_0000;
+
+    /// Calls the function `name` of three arguments, which the convention passes alike
+    /// whether or not they are variable.
+    unsafe fn call(name: &str, handle: *mut c_void, number: c_int, value: u64) -> c_int {
+        let Some(function) = darwin::host_symbol(name) else {
+            return CURLE_NOT_BUILT_IN;
+        };
+        // SAFETY: the two functions below have this type.
+        let function: unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int =
+            unsafe { std::mem::transmute(function as usize) };
+        // SAFETY: the caller's obligation.
+        unsafe { function(handle, number, value) }
+    }
+
+    pub unsafe fn curl_easy_setopt(handle: *mut c_void, option: c_int, value: u64) -> c_int {
+        // SAFETY: the caller's obligation.
+        unsafe { call("curl_easy_setopt", handle, option, value) }
+    }
+
+    pub unsafe fn curl_easy_getinfo(handle: *mut c_void, info: c_int, out: u64) -> c_int {
+        if info & CURLINFO_TYPEMASK != CURLINFO_LONG {
+            // SAFETY: the caller's obligation.
+            return unsafe { call("curl_easy_getinfo", handle, info, out) };
+        }
+        // The library's `long` is half as wide as the guest's.
+        let mut value: c_int = 0;
+        // SAFETY: as above, with room for the `long` it writes.
+        unsafe {
+            let status = call("curl_easy_getinfo", handle, info, &raw mut value as u64);
+            if status == 0 {
+                (out as *mut i64).write_unaligned(value.into());
+            }
+            status
+        }
+    }
 }
 
 /// The multiplier curl encodes an option's type with, and the tag that means a function
@@ -38,16 +85,16 @@ fn is_function_option(option: c_int) -> bool {
 /// `CURLcode curl_easy_setopt(CURL *handle, CURLoption option, ...)`
 pub fn easy_setopt(
     symbol: &str,
-    ctx: &mut RegisterContext,
-    _mem: &mut dyn GuestMemory,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let handle = ctx.rdi;
-    let option = ctx.rsi as c_int;
-    let mut value = ctx.rdx;
+    let handle = ctx.arg(0);
+    let option = ctx.arg(1) as c_int;
+    let mut value = ctx.variadic_arg(2, 2, symbol, mem)?;
 
     if handle == 0 {
-        set_int_return(ctx, CURLE_BAD_FUNCTION_ARGUMENT);
+        ctx.set_int_ret(CURLE_BAD_FUNCTION_ARGUMENT);
         return Ok(());
     }
     // The one thing a signature could never have expressed. Null stays null:
@@ -61,30 +108,30 @@ pub fn easy_setopt(
     // `va_arg` reads it. Every type the option list admits is eight bytes on
     // LP64, so one word is the whole of the argument whichever it is.
     let rc = unsafe { curl_easy_setopt(handle as *mut c_void, option, value) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
 /// `CURLcode curl_easy_getinfo(CURL *handle, CURLINFO info, ...)`
 pub fn easy_getinfo(
-    _symbol: &str,
-    ctx: &mut RegisterContext,
-    _mem: &mut dyn GuestMemory,
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
     _callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let handle = ctx.rdi;
-    let info = ctx.rsi as c_int;
-    let out = ctx.rdx;
+    let handle = ctx.arg(0);
+    let info = ctx.arg(1) as c_int;
+    let out = ctx.variadic_arg(2, 2, symbol, mem)?;
 
     if handle == 0 {
-        set_int_return(ctx, CURLE_BAD_FUNCTION_ARGUMENT);
+        ctx.set_int_ret(CURLE_BAD_FUNCTION_ARGUMENT);
         return Ok(());
     }
     // Nothing in `CURLINFO_*` is a function pointer, so there is nothing to
     // substitute - and a guest that found one would be handed a raw guest
     // address rather than a thunk, silently. Checked rather than assumed.
     if is_function_option(info) {
-        set_int_return(ctx, CURLE_BAD_FUNCTION_ARGUMENT);
+        ctx.set_int_ret(CURLE_BAD_FUNCTION_ARGUMENT);
         return Ok(());
     }
 
@@ -92,7 +139,7 @@ pub fn easy_getinfo(
     // through, and the guest is identity-mapped, so it is the storage the guest
     // asked to have filled in.
     let rc = unsafe { curl_easy_getinfo(handle as *mut c_void, info, out) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 

@@ -97,8 +97,7 @@ pub(crate) fn forget(receiver: Id) {
 fn send_view(receiver: Id, selector: &str, argument: Id) {
     // SAFETY: each selector this module sends takes one object.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -450,9 +449,9 @@ unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, event: Id) {
     // `-convertPoint:fromView:` is the view's own.
     let point = unsafe {
         let location: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let convert: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         convert(
             receiver,
             objc::sel::get("convertPoint:fromView:"),

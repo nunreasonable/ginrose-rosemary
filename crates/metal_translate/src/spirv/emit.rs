@@ -7,6 +7,8 @@ mod memory;
 mod sync;
 mod texture;
 
+use std::collections::HashSet;
+
 use super::*;
 
 pub(super) struct Emitter {
@@ -20,12 +22,21 @@ pub(super) struct Emitter {
     /// and the only one `Workgroup` may use.
     pub(super) uses_variable_pointers: Option<Capability>,
     pub(super) builder: Builder,
+    /// What has been declared, since the builder appends a declaration each
+    /// time it is asked and an instruction asks once per operand.
+    capabilities: HashSet<Capability>,
+    extensions: HashSet<&'static str>,
+    /// `OpConstantFalse` and `OpConstantTrue`, indexed by the value.
+    booleans: [Option<u32>; 2],
     pub(super) types: HashMap<Type, u32>,
     pub(super) constants: HashMap<(Type, u64), u32>,
     pub(super) composites: HashMap<Operand, u32>,
     pub(super) buffer_types: HashMap<Type, (u32, u32)>,
     pub(super) interface: Vec<u32>,
     pub(super) parameter_pointers: HashMap<ValueId, u32>,
+    /// The descriptor variable of each sampled cube texture's faces, for the
+    /// ones whose texels are read, and the id they are loaded under.
+    pub(super) cube_faces: HashMap<ValueId, (u32, u32)>,
     /// Each module global's variable and the storage class it lives in.
     pub(super) globals: HashMap<u32, (u32, StorageClass)>,
     /// The storage class of every pointer an access chain produced, so a
@@ -38,19 +49,31 @@ pub(super) struct Emitter {
     pub(super) unlaid_composites: HashMap<Operand, u32>,
     pub(super) undefs: HashMap<Type, u32>,
     pub(super) global_invocation_id: Option<u32>,
+    /// The specialization constant `get_num_samples` reads.
+    pub(super) sample_count: Option<u32>,
     pub(super) glsl_std_450: u32,
     pub(super) stage_inputs: HashMap<ValueId, u32>,
+    /// Parameters taking part of a grid position's three components.
+    pub(super) grid_inputs: HashMap<ValueId, u32>,
     /// The signed type a stage input is declared with, where it differs from
     /// its signless parameter.
     pub(super) signed_inputs: HashMap<ValueId, u32>,
     /// Output variables in the order of the entry point's output list; each
     /// receives one component of the returned value.
-    pub(super) stage_outputs: Vec<u32>,
+    /// The variable of each stage output, and the returned field it holds.
+    pub(super) stage_outputs: Vec<(u32, u32)>,
+    /// The variables of `[[sample_mask]]`, one word in Metal and an array of
+    /// words in Vulkan.
+    pub(super) sample_masks: Vec<u32>,
+    /// Whether the entry point has the derivatives an implicit level of
+    /// detail comes from: only a fragment function does.
+    pub(super) derivatives: bool,
     /// The Metal result type of the entry function, needed to decompose a
     /// returned structure into stage outputs.
     pub(super) return_type: Option<Type>,
     /// Vulkan requires a fragment shader which writes depth to say so.
     pub(super) writes_depth: bool,
+    pub(super) writes_stencil: bool,
 }
 
 impl Emitter {
@@ -68,36 +91,68 @@ impl Emitter {
             uses_int64: false,
             uses_variable_pointers: None,
             builder,
+            capabilities: HashSet::from([Capability::Shader]),
+            extensions: HashSet::new(),
+            booleans: [None; 2],
             types: HashMap::new(),
             constants: HashMap::new(),
             composites: HashMap::new(),
             buffer_types: HashMap::new(),
             interface: Vec::new(),
             parameter_pointers: HashMap::new(),
+            cube_faces: HashMap::new(),
             globals: HashMap::new(),
             pointer_storage: HashMap::new(),
             unlaid_types: HashMap::new(),
             unlaid_composites: HashMap::new(),
             undefs: HashMap::new(),
             global_invocation_id: None,
+            sample_count: None,
             glsl_std_450,
             stage_inputs: HashMap::new(),
+            grid_inputs: HashMap::new(),
             signed_inputs: HashMap::new(),
             stage_outputs: Vec::new(),
+            sample_masks: Vec::new(),
+            derivatives: false,
             return_type: None,
             writes_depth: false,
+            writes_stencil: false,
         }
     }
 
     /// Declare a capability only when the negotiated Vulkan target admits it.
     pub(super) fn capability(&mut self, capability: Capability) -> Result<(), TranslateError> {
+        if self.capabilities.contains(&capability) {
+            return Ok(());
+        }
         if !self.target.supports_capability(&format!("{capability:?}")) {
             return Err(emission(format!(
                 "target profile does not support {capability:?}"
             )));
         }
+        self.capabilities.insert(capability);
         self.builder.capability(capability);
         Ok(())
+    }
+
+    pub(super) fn extension(&mut self, extension: &'static str) {
+        if self.extensions.insert(extension) {
+            self.builder.extension(extension);
+        }
+    }
+
+    pub(super) fn boolean(&mut self, value: bool) -> Result<u32, TranslateError> {
+        if let Some(id) = self.booleans[usize::from(value)] {
+            return Ok(id);
+        }
+        let ty = self.type_id(&Type::Bool)?;
+        let id = match value {
+            true => self.builder.constant_true(ty),
+            false => self.builder.constant_false(ty),
+        };
+        self.booleans[usize::from(value)] = Some(id);
+        Ok(id)
     }
 
     /// Admit a small scalar used for calculations rather than only as the
@@ -149,7 +204,7 @@ impl Emitter {
             };
             self.capability(capability)?;
             if bits == 8 && self.spirv_version < (1, 5) {
-                self.builder.extension("SPV_KHR_8bit_storage");
+                self.extension("SPV_KHR_8bit_storage");
             }
         }
         Ok(())
@@ -200,6 +255,7 @@ impl Emitter {
             | InstructionKind::FloatUnary { .. }
             | InstructionKind::FloatFma { .. }
             | InstructionKind::FloatDot { .. }
+            | InstructionKind::FloatRefract { .. }
             | InstructionKind::FloatClamp { .. }
             | InstructionKind::FloatMix { .. } => {
                 self.emit_arithmetic(function, instruction, values, result_id)
@@ -222,10 +278,12 @@ impl Emitter {
             InstructionKind::TextureWrite { .. }
             | InstructionKind::TextureSample { .. }
             | InstructionKind::TextureRead { .. }
-            | InstructionKind::TextureQuerySize { .. } => {
+            | InstructionKind::TextureQuerySize { .. }
+            | InstructionKind::TextureQuerySamples { .. } => {
                 self.emit_texture(function, instruction, values, result_id)
             }
             InstructionKind::GlobalInvocationId
+            | InstructionKind::SampleCount
             | InstructionKind::DiscardFragment
             | InstructionKind::Barrier { .. }
             | InstructionKind::Atomic { .. }
@@ -341,7 +399,7 @@ impl Emitter {
             self.uses_variable_pointers = Some(capability);
             self.capability(capability)?;
             if self.spirv_version < (1, 3) {
-                self.builder.extension("SPV_KHR_variable_pointers");
+                self.extension("SPV_KHR_variable_pointers");
             }
         }
         Ok(())
@@ -353,6 +411,7 @@ impl Emitter {
             BarrierScope::Device => rspirv::spirv::Scope::Device,
             BarrierScope::Threadgroup => rspirv::spirv::Scope::Workgroup,
             BarrierScope::Simdgroup => rspirv::spirv::Scope::Subgroup,
+            BarrierScope::Invocation => rspirv::spirv::Scope::Invocation,
         };
         self.constant(&Type::u32(), value as u64)
     }
@@ -494,18 +553,27 @@ impl Emitter {
                 if self.stage_outputs.is_empty() {
                     return self.builder.ret_value(value).map_err(build_error);
                 }
-                for (position, variable) in self.stage_outputs.clone().into_iter().enumerate() {
+                for (variable, position) in self.stage_outputs.clone() {
                     let component = match &operand_type {
                         Some(Type::Struct(structure)) => {
-                            let field = structure.fields.get(position).ok_or_else(|| {
-                                emission("stage output has no matching returned field")
-                            })?;
+                            let field =
+                                structure.fields.get(position as usize).ok_or_else(|| {
+                                    emission("stage output has no matching returned field")
+                                })?;
                             let ty = self.type_id(&field.ty)?;
                             self.builder
-                                .composite_extract(ty, None, value, [position as u32])
+                                .composite_extract(ty, None, value, [position])
                                 .map_err(build_error)?
                         }
                         _ => value,
+                    };
+                    let component = if self.sample_masks.contains(&variable) {
+                        let words = self.unlaid_type_id(&declare::sample_mask_words())?;
+                        self.builder
+                            .composite_construct(words, None, [component])
+                            .map_err(build_error)?
+                    } else {
+                        component
                     };
                     self.builder
                         .store(variable, component, None, [])
@@ -523,14 +591,7 @@ impl Emitter {
         values: &HashMap<ValueId, u32>,
     ) -> Result<u32, TranslateError> {
         match operand {
-            Operand::Bool(value) => {
-                let ty = self.type_id(&Type::Bool)?;
-                Ok(if *value {
-                    self.builder.constant_true(ty)
-                } else {
-                    self.builder.constant_false(ty)
-                })
-            }
+            Operand::Bool(value) => self.boolean(*value),
             Operand::Value(value) => values
                 .get(value)
                 .copied()
@@ -601,5 +662,23 @@ fn small_storage_widths(ty: &Type, widths: &mut BTreeSet<u8>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_item_scope_emits_spirv_invocation() {
+        let mut emitter = Emitter::new(&TargetProfile::default());
+        let id = emitter
+            .scope_id(BarrierScope::Invocation)
+            .expect("an invocation scope constant");
+        assert_eq!(
+            emitter.constants.get(&(Type::u32(), 4)),
+            Some(&id),
+            "SPIR-V Scope::Invocation is enumerator 4"
+        );
     }
 }

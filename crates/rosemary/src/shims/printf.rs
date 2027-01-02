@@ -1,8 +1,10 @@
-use microlift::arch::x86_64::context::RegisterContext;
+use std::fmt::Write;
 
 use crate::abi::{AbiError, GuestMemory, Result};
+use crate::guest::{self, Arch, GuestContext};
 
-use super::{bad_pointer, set_int_return};
+use super::bad_pointer;
+use super::fenv::{Rounding, rounding};
 
 /// SysV AMD64 integer argument registers, in order.
 const INT_REGS: usize = 6;
@@ -16,20 +18,23 @@ const FP_REGS: usize = 8;
 const SLOT: u64 = 8;
 
 /// A walk over the variadic tail of a call.
+#[derive(Clone)]
 pub struct VarArgs<'a> {
     symbol: &'a str,
     mem: &'a dyn GuestMemory,
     source: Source<'a>,
+    rounding: Rounding,
     /// How to render `%@`, for a format string that is an `NSString`.
     object: Option<&'a dyn Fn(u64) -> Vec<u8>>,
 }
 
 /// Where the arguments are.
+#[derive(Clone)]
 enum Source<'a> {
     /// The guest's own registers and stack, as SysV lays them out: how many of
     /// each register file the walk has consumed, and how far down the stack.
     Registers {
-        ctx: &'a RegisterContext,
+        ctx: &'a dyn GuestContext,
         int: usize,
         fp: usize,
         stack: u64,
@@ -38,8 +43,7 @@ enum Source<'a> {
     /// backend, where the two have the same layout because they are the same ABI.
     List(VaList),
     /// AArch64's variadic tail, which Darwin puts entirely on the stack: a
-    /// pointer, and every argument one eight-byte slot. Only the native backend
-    /// produces one.
+    /// pointer, and every argument one eight-byte slot.
     Stack(u64),
 }
 
@@ -49,32 +53,46 @@ impl<'a> VarArgs<'a> {
     /// stream and format, three for `snprintf`.
     pub fn new(
         symbol: &'a str,
-        ctx: &'a RegisterContext,
+        ctx: &'a dyn GuestContext,
         mem: &'a dyn GuestMemory,
         fixed_int: usize,
     ) -> Self {
-        VarArgs {
-            symbol,
-            mem,
-            source: Source::Registers {
+        let source = match ctx.arch() {
+            Arch::X86_64 => Source::Registers {
                 ctx,
                 int: fixed_int,
                 fp: 0,
                 stack: 0,
             },
+            Arch::Arm64 => {
+                let named = fixed_int.saturating_sub(ctx.int_arg_count());
+                Source::Stack(ctx.stack_args().wrapping_add(named as u64 * SLOT))
+            }
+        };
+        VarArgs {
+            symbol,
+            mem,
+            source,
+            rounding: rounding(ctx),
             object: None,
         }
     }
 
-    /// Read arguments from the SysV `va_list` at `addr` rather than from the
-    /// register context.
+    /// Read arguments from the guest's `va_list` rather than from the register
+    /// context. `list` is what a `va_list` parameter holds: SysV passes the address of
+    /// the structure, and Darwin's arm64 ABI the address of the next argument.
     pub fn from_list(
         symbol: &'a str,
-        _ctx: &'a RegisterContext,
+        ctx: &dyn GuestContext,
         mem: &'a dyn GuestMemory,
-        addr: u64,
+        list: u64,
     ) -> Result<Self> {
-        VarArgs::from_va_list(symbol, mem, addr)
+        let mut args = match ctx.arch() {
+            Arch::X86_64 => VarArgs::from_va_list(symbol, mem, list)?,
+            Arch::Arm64 => VarArgs::from_stack(symbol, mem, list),
+        };
+        args.rounding = rounding(ctx);
+        Ok(args)
     }
 
     /// [`VarArgs::from_list`] without a register context, for the native
@@ -85,6 +103,7 @@ impl<'a> VarArgs<'a> {
             symbol,
             mem,
             source: Source::List(VaList::read(symbol, mem, addr)?),
+            rounding: Rounding::Nearest,
             object: None,
         })
     }
@@ -96,6 +115,7 @@ impl<'a> VarArgs<'a> {
             symbol,
             mem,
             source: Source::Stack(ap),
+            rounding: Rounding::Nearest,
             object: None,
         }
     }
@@ -119,7 +139,7 @@ impl<'a> VarArgs<'a> {
     /// object's description.
     pub fn with_objects(
         symbol: &'a str,
-        ctx: &'a RegisterContext,
+        ctx: &'a dyn GuestContext,
         mem: &'a dyn GuestMemory,
         fixed_int: usize,
         object: &'a dyn Fn(u64) -> Vec<u8>,
@@ -134,11 +154,11 @@ impl<'a> VarArgs<'a> {
                 ctx, int, stack, ..
             } => {
                 if *int < INT_REGS {
-                    let v = [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9][*int];
+                    let v = ctx.arg(*int);
                     *int += 1;
                     return Ok(v);
                 }
-                let at = ctx.rsp.wrapping_add(*stack);
+                let at = ctx.stack_args().wrapping_add(*stack);
                 *stack += SLOT;
                 at
             }
@@ -169,11 +189,11 @@ impl<'a> VarArgs<'a> {
         let at = match &mut self.source {
             Source::Registers { ctx, fp, stack, .. } => {
                 if *fp < FP_REGS {
-                    let v = ctx.xmm[*fp][0];
+                    let v = ctx.fp_arg(*fp);
                     *fp += 1;
                     return Ok(f64::from_bits(v));
                 }
-                let at = ctx.rsp.wrapping_add(*stack);
+                let at = ctx.stack_args().wrapping_add(*stack);
                 *stack += SLOT;
                 at
             }
@@ -264,8 +284,115 @@ struct Spec {
     prec: Option<usize>,
 }
 
-/// Format `fmt` against `args`, exactly as C would print it.
+/// An argument a numbered format read ahead of rendering.
+#[derive(Clone, Copy)]
+enum Fetched {
+    Int(u64),
+    Fp(f64),
+}
+
+/// `n` in a `%n$` or `*n$` at `fmt[i..]`, and the index past the `$`.
+fn position_at(fmt: &[u8], i: usize) -> Option<(usize, usize)> {
+    let digits = fmt[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let n = std::str::from_utf8(&fmt[i..i + digits])
+        .ok()?
+        .parse()
+        .ok()?;
+    (digits > 0 && n > 0 && fmt.get(i + digits) == Some(&b'$')).then_some((n, i + digits + 1))
+}
+
+/// Whether each argument a numbered format names is floating-point, by
+/// position, or `None` for a format that numbers none.
+///
+/// The arguments are fetched in position order before anything is rendered,
+/// because what kind each one is decides where the next one is.
+fn numbered_kinds(fmt: &[u8]) -> Option<Vec<bool>> {
+    let mut kinds: Vec<Option<bool>> = Vec::new();
+    let mut note = |position: usize, fp: bool| {
+        if kinds.len() < position {
+            kinds.resize(position, None);
+        }
+        kinds[position - 1] = Some(fp);
+    };
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if fmt.get(i) == Some(&b'%') {
+            i += 1;
+            continue;
+        }
+        let position = position_at(fmt, i).map(|(n, after)| {
+            i = after;
+            n
+        });
+        while i < fmt.len() && b"-+ #0'".contains(&fmt[i]) {
+            i += 1;
+        }
+        for _ in 0..2 {
+            if fmt.get(i) == Some(&b'*') {
+                if let Some((n, after)) = position_at(fmt, i + 1) {
+                    note(n, false);
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                i += 1;
+            }
+            if fmt.get(i) == Some(&b'.') {
+                i += 1;
+            }
+        }
+        while i < fmt.len() && b"hlLqjzt".contains(&fmt[i]) {
+            i += 1;
+        }
+        let Some(&conv) = fmt.get(i) else {
+            break;
+        };
+        i += 1;
+        if let Some(n) = position {
+            note(n, b"fFeEgGaA".contains(&conv));
+        }
+    }
+    // An argument no conversion names is still in the list, and its kind is
+    // unknown; an integer slot is the guess C's own `va_arg` walk would make.
+    (!kinds.is_empty()).then(|| kinds.into_iter().map(|k| k.unwrap_or(false)).collect())
+}
+
+/// The integer argument a conversion takes: its numbered one, or the next.
+fn take_int(args: &mut VarArgs<'_>, numbered: &[Fetched], position: Option<usize>) -> Result<u64> {
+    match position.and_then(|n| numbered.get(n - 1)) {
+        Some(Fetched::Int(v)) => Ok(*v),
+        Some(Fetched::Fp(v)) => Ok(v.to_bits()),
+        None => args.next_int(),
+    }
+}
+
+/// The floating-point argument a conversion takes: its numbered one, or the next.
+fn take_fp(args: &mut VarArgs<'_>, numbered: &[Fetched], position: Option<usize>) -> Result<f64> {
+    match position.and_then(|n| numbered.get(n - 1)) {
+        Some(Fetched::Fp(v)) => Ok(*v),
+        Some(Fetched::Int(v)) => Ok(f64::from_bits(*v)),
+        None => args.next_fp(),
+    }
+}
+
+/// Format `fmt` against `args`, exactly as C would print it - numbered
+/// arguments (`%2$d`) included, which a localized format reorders.
 pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
+    let mut numbered = Vec::new();
+    for fp in numbered_kinds(fmt).unwrap_or_default() {
+        numbered.push(match fp {
+            true => Fetched::Fp(args.next_fp()?),
+            false => Fetched::Int(args.next_int()?),
+        });
+    }
+    let numbered = numbered.as_slice();
     let mut out = Vec::with_capacity(fmt.len());
     let mut i = 0usize;
 
@@ -277,6 +404,13 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
         }
         let start = i;
         i += 1;
+        let position = match fmt.get(i) {
+            Some(b'%') => None,
+            _ => position_at(fmt, i).map(|(n, after)| {
+                i = after;
+                n
+            }),
+        };
 
         let mut spec = Spec::default();
         while i < fmt.len() {
@@ -293,7 +427,11 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
 
         if i < fmt.len() && fmt[i] == b'*' {
             i += 1;
-            let w = args.next_int()? as u32 as i32;
+            let at = position_at(fmt, i).map(|(n, after)| {
+                i = after;
+                n
+            });
+            let w = take_int(args, numbered, at)? as u32 as i32;
             if w < 0 {
                 spec.minus = true;
                 spec.width = w.unsigned_abs() as usize;
@@ -311,7 +449,11 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
             i += 1;
             if i < fmt.len() && fmt[i] == b'*' {
                 i += 1;
-                let p = args.next_int()? as u32 as i32;
+                let at = position_at(fmt, i).map(|(n, after)| {
+                    i = after;
+                    n
+                });
+                let p = take_int(args, numbered, at)? as u32 as i32;
                 // A negative `*` precision is as if it were omitted.
                 spec.prec = (p >= 0).then_some(p as usize);
             } else {
@@ -325,6 +467,7 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
         }
 
         let mut len = Len::Int;
+        let mut long_double = false;
         loop {
             match fmt.get(i) {
                 Some(b'h') => {
@@ -349,7 +492,10 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                     len = Len::Size;
                     i += 1;
                 }
-                Some(b'L') => i += 1,
+                Some(b'L') => {
+                    long_double = true;
+                    i += 1;
+                }
                 _ => break,
             }
         }
@@ -365,18 +511,18 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
             b'%' => out.push(b'%'),
             // Cocoa's object conversion.
             b'@' if args.object.is_some() => {
-                let obj = args.next_int()?;
+                let obj = take_int(args, numbered, position)?;
                 let text = args.object.expect("checked")(obj);
                 pad_bytes(&mut out, &text, &spec);
             }
             b'd' | b'i' => {
-                let v = sign_extend(args.next_int()?, len);
+                let v = sign_extend(take_int(args, numbered, position)?, len);
                 let neg = v < 0;
                 let body = digits_with_precision(v.unsigned_abs(), 10, false, spec.prec);
                 pad_number(&mut out, &body, neg, &spec, "", spec.prec);
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let v = zero_extend(args.next_int()?, len);
+                let v = zero_extend(take_int(args, numbered, position)?, len);
                 let (base, upper) = match conv {
                     b'o' => (8, false),
                     b'x' => (16, false),
@@ -397,17 +543,17 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
             // byte - and come out as UTF-8 because that is what this renderer's
             // output is.
             b'C' | b'c' if len == Len::Long || conv == b'C' => {
-                let v = args.next_int()? as u32;
+                let v = take_int(args, numbered, position)? as u32;
                 let body = char::from_u32(v).map(String::from).unwrap_or_default();
                 pad_bytes(&mut out, body.as_bytes(), &spec);
             }
             b'c' => {
-                let v = args.next_int()? as u8;
+                let v = take_int(args, numbered, position)? as u8;
                 pad_bytes(&mut out, &[v], &spec);
             }
             // `%ls` and `%S` are a `wchar_t *`.
             b'S' | b's' if len == Len::Long || conv == b'S' => {
-                let ptr = args.next_int()?;
+                let ptr = take_int(args, numbered, position)?;
                 let mut s = read_wide_string(args, ptr)?;
                 // A wide string's precision counts *characters*, so it is
                 // applied before the UTF-8 encoding rather than after.
@@ -418,7 +564,7 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 pad_bytes(&mut out, body.as_bytes(), &spec);
             }
             b's' => {
-                let ptr = args.next_int()?;
+                let ptr = take_int(args, numbered, position)?;
                 // Read to the NUL first and truncate after.
                 let mut s = read_string(args, ptr)?;
                 if let Some(p) = spec.prec {
@@ -427,7 +573,7 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 pad_bytes(&mut out, &s, &spec);
             }
             b'p' => {
-                let v = args.next_int()?;
+                let v = take_int(args, numbered, position)?;
                 // Apple's libc prints `0x0` for null and lower-case hex
                 // otherwise, with no padding of its own.
                 let body = format!("0x{}", String::from_utf8_lossy(&digits(v, 16, false)));
@@ -435,10 +581,27 @@ pub fn render(fmt: &[u8], args: &mut VarArgs<'_>) -> Result<Vec<u8>> {
                 spec.zero = false;
                 pad_bytes(&mut out, body.as_bytes(), &spec);
             }
-            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
-                let v = args.next_fp()?;
-                let (body, neg) = format_float(v, conv, &spec);
-                pad_number(&mut out, body.as_bytes(), neg, &spec, "", None);
+            // FIXME (ACCURACY): SysV long doubles require an x87 stack argument.
+            b'a' | b'A' if long_double && guest::arch() == Arch::X86_64 => {
+                out.extend_from_slice(&fmt[start..i])
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                let v = take_fp(args, numbered, position)?;
+                let (prefix, body) = match conv {
+                    b'a' if v.is_finite() => ("0x", hexadecimal(v, false, &spec, args.rounding)),
+                    b'A' if v.is_finite() => ("0X", hexadecimal(v, true, &spec, args.rounding)),
+                    _ => ("", format_float(v, conv, &spec)),
+                };
+                // Darwin prints a NaN with no sign at all, and pads neither a
+                // NaN nor an infinity with zeros.
+                let spec = Spec {
+                    plus: spec.plus && !v.is_nan(),
+                    space: spec.space && !v.is_nan(),
+                    zero: spec.zero && v.is_finite(),
+                    ..spec
+                };
+                let negative = v.is_sign_negative() && !v.is_nan();
+                pad_number(&mut out, body.as_bytes(), negative, &spec, prefix, None);
             }
             // Everything unhandled - `%n` included - comes out verbatim and
             // fetches no argument of its own, so the rest of the format still
@@ -538,21 +701,20 @@ fn digits(mut v: u64, base: u64, upper: bool) -> Vec<u8> {
     out
 }
 
-/// Render a float's magnitude, C-style, returning `(body, negative)`.
-fn format_float(v: f64, conv: u8, spec: &Spec) -> (String, bool) {
+/// Render a float's magnitude, C-style; the sign is the caller's.
+fn format_float(v: f64, conv: u8, spec: &Spec) -> String {
     let upper = conv.is_ascii_uppercase();
-    let neg = v.is_sign_negative();
     let mag = v.abs();
 
     if mag.is_nan() {
-        return (if upper { "NAN".into() } else { "nan".into() }, neg);
+        return if upper { "NAN".into() } else { "nan".into() };
     }
     if mag.is_infinite() {
-        return (if upper { "INF".into() } else { "inf".into() }, neg);
+        return if upper { "INF".into() } else { "inf".into() };
     }
 
     let prec = spec.prec.unwrap_or(6);
-    let body = match conv {
+    match conv {
         b'f' | b'F' => format!("{mag:.prec$}"),
         b'e' | b'E' => exponential(mag, prec, upper),
         _ => {
@@ -560,39 +722,97 @@ fn format_float(v: f64, conv: u8, spec: &Spec) -> (String, bool) {
             // and strips trailing zeros unless `#` was given.
             let p = prec.max(1);
             let exp = decimal_exponent(mag, p);
-            let mut s = if exp < -4 || exp >= p as i32 {
+            let s = if exp < -4 || exp >= p as i32 {
                 exponential(mag, p - 1, upper)
             } else {
                 let decimals = (p as i32 - 1 - exp).max(0) as usize;
                 format!("{mag:.decimals$}")
             };
-            if !spec.hash {
-                s = strip_trailing_zeros(&s);
+            match spec.hash {
+                true => s,
+                false => strip_trailing_zeros(&s),
             }
-            s
         }
-    };
-    (body, neg)
+    }
 }
 
-/// `%e`: C requires at least two exponent digits, Rust's `{:e}` emits the
-/// fewest, so the exponent is rebuilt rather than patched.
-fn exponential(mag: f64, prec: usize, upper: bool) -> String {
-    let exp = decimal_exponent(mag, prec + 1);
-    let scaled = if mag == 0.0 { 0.0 } else { mag / powi10(exp) };
-    // Rounding the mantissa can carry it to 10.0 (9.99 at precision 1); when it
-    // does, the exponent is one larger and the mantissa is 1.0.
-    let (mantissa, exp) = {
-        let rounded = format!("{scaled:.prec$}");
-        if rounded.starts_with("10") {
-            (format!("{:.prec$}", scaled / 10.0), exp + 1)
-        } else {
-            (rounded, exp)
-        }
+/// Render a finite binary64 value without the sign or hexadecimal prefix.
+fn hexadecimal(v: f64, upper: bool, spec: &Spec, rounding: Rounding) -> String {
+    const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+    const HEX_BITS: u32 = 4;
+    const HEX_DIGITS: usize = (FRACTION_BITS / HEX_BITS) as usize;
+    const LEADING_BIT: u64 = 1 << FRACTION_BITS;
+    const FRACTION_MASK: u64 = LEADING_BIT - 1;
+    const EXPONENT_BIAS: i32 = f64::MAX_EXP - 1;
+
+    let bits = v.abs().to_bits();
+    let fraction = bits & FRACTION_MASK;
+    let encoded_exponent = (bits >> FRACTION_BITS) as i32;
+    let (significand, exponent) = if encoded_exponent != 0 {
+        (LEADING_BIT | fraction, encoded_exponent - EXPONENT_BIAS)
+    } else if fraction != 0 {
+        // Darwin normalizes subnormals to a leading 1, too.
+        let shift = fraction.leading_zeros() - LEADING_BIT.leading_zeros();
+        (fraction << shift, 1 - EXPONENT_BIAS - shift as i32)
+    } else {
+        (0, 0)
     };
+
+    let precision = spec.prec.unwrap_or_else(|| {
+        let trailing_bits = (significand & FRACTION_MASK)
+            .trailing_zeros()
+            .min(FRACTION_BITS);
+        HEX_DIGITS - (trailing_bits / HEX_BITS) as usize
+    });
+    let digits = precision.min(HEX_DIGITS);
+    let dropped = FRACTION_BITS - HEX_BITS * digits as u32;
+    let mut rounded = significand >> dropped;
+    if dropped != 0 {
+        let first_shift = dropped - HEX_BITS;
+        let first = (significand >> first_shift) & 0xf;
+        // Darwin's nearest mode tests the low bit of the second discarded
+        // digit when the first is 8. Directed modes test the first digit.
+        let round_up = match rounding {
+            Rounding::Down => first != 0 && v.is_sign_negative(),
+            Rounding::Up => first != 0 && v.is_sign_positive(),
+            Rounding::Nearest => {
+                let second_odd =
+                    first_shift >= HEX_BITS && (significand >> (first_shift - HEX_BITS)) & 1 != 0;
+                first > 8 || (first == 8 && second_odd)
+            }
+            Rounding::TowardZero => false,
+        };
+        rounded += u64::from(round_up);
+    }
+
+    let retained_bits = FRACTION_BITS - dropped;
+    let mut body = (rounded >> retained_bits).to_string();
+    if precision != 0 || spec.hash {
+        body.push('.');
+    }
+    if digits != 0 {
+        let fraction = rounded & ((1 << retained_bits) - 1);
+        if upper {
+            write!(body, "{fraction:0digits$X}").unwrap();
+        } else {
+            write!(body, "{fraction:0digits$x}").unwrap();
+        }
+    }
+    body.extend(std::iter::repeat_n('0', precision - digits));
+    let marker = if upper { 'P' } else { 'p' };
+    write!(body, "{marker}{exponent:+}").unwrap();
+    body
+}
+
+/// `%e`, from Rust's exact `{:e}` digits: C wants a signed exponent of at
+/// least two digits where Rust writes the fewest.
+fn exponential(mag: f64, prec: usize, upper: bool) -> String {
+    let exact = format!("{mag:.prec$e}");
+    let (mantissa, exp) = exact.split_once('e').expect("`{:e}` writes an exponent");
+    let exp: i32 = exp.parse().expect("`{:e}` writes a decimal exponent");
     let e = if upper { 'E' } else { 'e' };
     let sign = if exp < 0 { '-' } else { '+' };
-    format!("{mantissa}{e}{sign}{:02}", exp.abs())
+    format!("{mantissa}{e}{sign}{:02}", exp.unsigned_abs())
 }
 
 /// The base-10 exponent of `mag` rounded to `sig` significant digits.
@@ -605,10 +825,6 @@ fn decimal_exponent(mag: f64, sig: usize) -> i32 {
         .nth(1)
         .and_then(|e| e.parse::<i32>().ok())
         .unwrap_or(0)
-}
-
-fn powi10(exp: i32) -> f64 {
-    10f64.powi(exp)
 }
 
 fn strip_trailing_zeros(s: &str) -> String {
@@ -705,48 +921,48 @@ fn written(ok: bool, out: &[u8]) -> i32 {
 }
 
 /// `int printf(const char *fmt, ...)`
-pub fn printf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rdi, 1)?;
-    set_int_return(ctx, written(write_guest(guest_stdout(), &out), &out));
+pub fn printf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(0), 1)?;
+    ctx.set_int_ret(written(write_guest(guest_stdout(), &out), &out));
     Ok(())
 }
 
 /// `void malloc_printf(const char *fmt, ...)`
 pub fn malloc_printf(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rdi, 1)?;
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(0), 1)?;
     write_guest(guest_stderr(), &out);
     Ok(())
 }
 
 /// `int fprintf(FILE *stream, const char *fmt, ...)`
-pub fn fprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
-    set_int_return(
-        ctx,
-        written(write_guest(ctx.rdi as usize as *mut _, &out), &out),
-    );
+pub fn fprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
+    ctx.set_int_ret(written(
+        write_guest(ctx.arg(0) as usize as *mut _, &out),
+        &out,
+    ));
     Ok(())
 }
 
 /// `int sprintf(char *dst, const char *fmt, ...)`
-pub fn sprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let mut out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
+pub fn sprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let mut out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
     let written = out.len();
     out.push(0);
-    mem.write(ctx.rdi, &out)
-        .map_err(|_| bad_pointer(symbol, ctx.rdi))?;
-    set_int_return(ctx, written as i32);
+    mem.write(ctx.arg(0), &out)
+        .map_err(|_| bad_pointer(symbol, ctx.arg(0)))?;
+    ctx.set_int_ret(written as i32);
     Ok(())
 }
 
 /// `int snprintf(char *dst, size_t n, const char *fmt, ...)`
-pub fn snprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rdx, 3)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rsi, out)
+pub fn snprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(2), 3)?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(1), out, ctx, mem)
 }
 
 /// `int snprintf_l(char *dst, size_t n, locale_t loc, const char *fmt, ...)`
@@ -757,23 +973,27 @@ pub fn snprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 /// point, no digit grouping.
 pub fn snprintf_l(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rdx)?;
-    let out = format_from(symbol, ctx, &*mem, ctx.rcx, 4)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rsi, out)
+    c_locale_or_refuse(symbol, ctx.arg(2))?;
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(3), 4)?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(1), out, ctx, mem)
 }
 
 /// `int sprintf_l(char *dst, locale_t loc, const char *fmt, ...)`
-pub fn sprintf_l(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    c_locale_or_refuse(symbol, ctx.rsi)?;
-    let mut out = format_from(symbol, ctx, &*mem, ctx.rdx, 3)?;
+pub fn sprintf_l(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    c_locale_or_refuse(symbol, ctx.arg(1))?;
+    let mut out = format_from(symbol, ctx, &*mem, ctx.arg(2), 3)?;
     let written = out.len();
     out.push(0);
-    mem.write(ctx.rdi, &out)
-        .map_err(|_| bad_pointer(symbol, ctx.rdi))?;
-    set_int_return(ctx, written as i32);
+    mem.write(ctx.arg(0), &out)
+        .map_err(|_| bad_pointer(symbol, ctx.arg(0)))?;
+    ctx.set_int_ret(written as i32);
     Ok(())
 }
 
@@ -793,29 +1013,29 @@ pub(crate) fn c_locale_or_refuse(symbol: &str, loc: u64) -> Result<()> {
 /// `int __sprintf_chk(char *dst, int flag, size_t dstlen, const char *fmt, ...)`
 pub fn sprintf_chk(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rcx, 4)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rdx, out)
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(3), 4)?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(2), out, ctx, mem)
 }
 
 /// `int __snprintf_chk(char *dst, size_t n, int flag, size_t dstlen, const char *fmt, ...)`
 pub fn snprintf_chk(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.r8, 5)?;
-    let limit = ctx.rsi.min(ctx.rcx);
-    store_bounded(symbol, ctx, mem, ctx.rdi, limit, out)
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(4), 5)?;
+    let limit = ctx.arg(1).min(ctx.arg(3));
+    store_bounded(symbol, ctx.arg(0), limit, out, ctx, mem)
 }
 
 /// Write `out` to `dst`, truncated to `limit` bytes including the terminator, and leave
 /// the length the whole rendering would have had in `rax`.
 pub(crate) fn format_from_list(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &mut dyn GuestMemory,
     fmt_ptr: u64,
     list_ptr: u64,
@@ -835,28 +1055,28 @@ pub(crate) fn format_from_list(
     Ok(out)
 }
 
-pub fn vprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rdi, ctx.rsi)?;
-    set_int_return(ctx, written(write_guest(guest_stdout(), &out), &out));
+pub fn vprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(0), ctx.arg(1))?;
+    ctx.set_int_ret(written(write_guest(guest_stdout(), &out), &out));
     Ok(())
 }
 
-pub fn vfprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
-    set_int_return(
-        ctx,
-        written(write_guest(ctx.rdi as usize as *mut _, &out), &out),
-    );
+pub fn vfprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
+    ctx.set_int_ret(written(
+        write_guest(ctx.arg(0) as usize as *mut _, &out),
+        &out,
+    ));
     Ok(())
 }
 
-pub fn vsprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let mut out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
+pub fn vsprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let mut out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
     let written = out.len();
     out.push(0);
-    let dst = ctx.rdi;
+    let dst = ctx.arg(0);
     mem.write(dst, &out).map_err(|_| bad_pointer(symbol, dst))?;
-    set_int_return(ctx, written as i32);
+    ctx.set_int_ret(written as i32);
     Ok(())
 }
 
@@ -866,8 +1086,12 @@ pub fn vsprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 ///
 /// `swprintf` and `snprintf` disagree about truncation, and the difference is
 /// load-bearing rather than pedantic.
-pub fn vswprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let (fmt, list_ptr) = (ctx.rdx, ctx.rcx);
+pub fn vswprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let (fmt, list_ptr) = (ctx.arg(2), ctx.arg(3));
     let (out, walked) = {
         let mut args = VarArgs::from_list(symbol, ctx, &*mem, list_ptr)?;
         let fmt = wide_format(&args, fmt)?;
@@ -879,11 +1103,11 @@ pub fn vswprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMem
     }
 
     let wide = wide_from_utf8(&out);
-    let (dst, limit) = (ctx.rdi, ctx.rsi);
+    let (dst, limit) = (ctx.arg(0), ctx.arg(1));
     // `n` counts wide characters including the terminator, so a rendering of
     // exactly `n` units does not fit.
     if limit == 0 || wide.len() as u64 >= limit {
-        set_int_return(ctx, -1);
+        ctx.set_int_ret(-1);
         return Ok(());
     }
     let mut buf = Vec::with_capacity((wide.len() + 1) * 4);
@@ -892,59 +1116,91 @@ pub fn vswprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMem
     }
     buf.extend_from_slice(&0u32.to_le_bytes());
     mem.write(dst, &buf).map_err(|_| bad_pointer(symbol, dst))?;
-    set_int_return(ctx, wide.len() as i32);
+    ctx.set_int_ret(wide.len() as i32);
     Ok(())
 }
 
-pub fn vsnprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rdx, ctx.rcx)?;
-    store_bounded(symbol, ctx, mem, ctx.rdi, ctx.rsi, out)
+pub fn vsnprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(2), ctx.arg(3))?;
+    store_bounded(symbol, ctx.arg(0), ctx.arg(1), out, ctx, mem)
 }
 
 /// `__vsnprintf_chk(buf, maxlen, flag, os, fmt, ap)` - the fortified form, whose fourth
 /// argument is the destination's compile-time size.
 pub fn vsnprintf_chk(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.r8, ctx.r9)?;
-    let limit = ctx.rsi.min(ctx.rcx);
-    store_bounded(symbol, ctx, mem, ctx.rdi, limit, out)
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(4), ctx.arg(5))?;
+    let limit = ctx.arg(1).min(ctx.arg(3));
+    store_bounded(symbol, ctx.arg(0), limit, out, ctx, mem)
 }
 
 /// `vasprintf(char **ret, const char *fmt, va_list ap)`.
-pub fn vasprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from_list(symbol, ctx, mem, ctx.rsi, ctx.rdx)?;
+pub fn vasprintf(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let out = format_from_list(symbol, ctx, mem, ctx.arg(1), ctx.arg(2))?;
     store_allocated(symbol, ctx, mem, out)
 }
 
 /// `void syslog(int priority, const char *fmt, ...)`, rendered here and handed
 /// to the host's logger whole. The priorities and facilities are the same
 /// numbers on both.
-pub fn syslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
+pub fn syslog(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
     let text = std::ffi::CString::new(out).unwrap_or_default();
     // SAFETY: a constant format consuming the one NUL-terminated string.
-    unsafe { libc::syslog(ctx.rdi as i32, c"%s".as_ptr(), text.as_ptr()) };
+    unsafe { libc::syslog(ctx.arg(0) as i32, c"%s".as_ptr(), text.as_ptr()) };
+    Ok(())
+}
+
+/// `void _os_log_internal(void *dso, os_log_t, os_log_type_t, const char *, ...)`,
+/// which the open-source `<os/log.h>` calls: rendered as `darwin::oslog`
+/// renders the native form, through the same writer. Off Darwin only: a Mac's
+/// own logging answers there.
+#[cfg(not(target_os = "macos"))]
+pub fn os_log_internal(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    if ctx.arg(3) == 0 {
+        return Err(bad_pointer(symbol, 0));
+    }
+    let format = darwin::oslog::plain_format(&mem.read_cstr(ctx.arg(3), symbol)?);
+    let mut args = VarArgs::new(symbol, ctx, &*mem, 4);
+    let out = render(&format, &mut args)?;
+    darwin::oslog::emit(
+        ctx.arg(1) as *const core::ffi::c_void,
+        ctx.arg(2) as u8,
+        &String::from_utf8_lossy(&out),
+    );
     Ok(())
 }
 
 /// `int asl_log(aslclient, aslmsg, int level, const char *format, ...)`, sent to the
 /// host's logger as `syslog` would be: ASL's levels are syslog's priorities.
-pub fn asl_log(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rcx, 4)?;
+pub fn asl_log(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(3), 4)?;
     let text = std::ffi::CString::new(out).unwrap_or_default();
-    let priority = (ctx.rdx as i32).clamp(libc::LOG_EMERG, libc::LOG_DEBUG);
+    let priority = (ctx.arg(2) as i32).clamp(libc::LOG_EMERG, libc::LOG_DEBUG);
     // SAFETY: a constant format consuming the one NUL-terminated string.
     unsafe { libc::syslog(priority, c"%s".as_ptr(), text.as_ptr()) };
-    set_int_return(ctx, 0);
+    ctx.set_int_ret(0);
     Ok(())
 }
 
 /// `int asprintf(char **ret, const char *fmt, ...)`
-pub fn asprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;
+pub fn asprintf(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let out = format_from(symbol, ctx, &*mem, ctx.arg(1), 2)?;
     store_allocated(symbol, ctx, mem, out)
 }
 
@@ -952,7 +1208,7 @@ pub fn asprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
 /// `asprintf` pair answers.
 fn store_allocated(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     out: Vec<u8>,
 ) -> Result<()> {
@@ -960,7 +1216,7 @@ fn store_allocated(
     // anything is written through it.
     let buf = unsafe { libc::malloc(out.len() + 1) };
     if buf.is_null() {
-        set_int_return(ctx, -1);
+        ctx.set_int_ret(-1);
         return Ok(());
     }
     // SAFETY: `buf` has `out.len() + 1` bytes and the two do not overlap.
@@ -968,20 +1224,20 @@ fn store_allocated(
         std::ptr::copy_nonoverlapping(out.as_ptr(), buf.cast::<u8>(), out.len());
         buf.cast::<u8>().add(out.len()).write(0);
     }
-    let dst = ctx.rdi;
+    let dst = ctx.arg(0);
     mem.write(dst, &(buf as usize as u64).to_le_bytes())
         .map_err(|_| bad_pointer(symbol, dst))?;
-    set_int_return(ctx, out.len() as i32);
+    ctx.set_int_ret(out.len() as i32);
     Ok(())
 }
 
 fn store_bounded(
     symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
     dst: u64,
     limit: u64,
     out: Vec<u8>,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let would_be = out.len();
     if limit > 0 {
@@ -990,7 +1246,7 @@ fn store_bounded(
         buf.push(0);
         mem.write(dst, &buf).map_err(|_| bad_pointer(symbol, dst))?;
     }
-    set_int_return(ctx, would_be as i32);
+    ctx.set_int_ret(would_be as i32);
     Ok(())
 }
 
@@ -998,7 +1254,7 @@ fn store_bounded(
 /// registers already spoken for by named parameters.
 pub(crate) fn format_from(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     fmt_ptr: u64,
     fixed_int: usize,

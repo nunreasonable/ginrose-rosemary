@@ -1,5 +1,14 @@
 use super::*;
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+
+#[derive(Clone)]
+pub struct EventSignal {
+    pub semaphore: vk::Semaphore,
+    pub value: u64,
+    pub(crate) submitted_value: Option<Arc<AtomicU64>>,
+}
 
 /// One `VkSubmitInfo`: a command buffer, the timeline values it waits for
 /// before it starts, and those it signals once it is done. A Metal command
@@ -7,7 +16,7 @@ use std::sync::atomic::Ordering;
 pub struct Batch {
     pub waits: Vec<(vk::Semaphore, u64)>,
     pub command_buffer: vk::CommandBuffer,
-    pub signals: Vec<(vk::Semaphore, u64)>,
+    pub signals: Vec<EventSignal>,
 }
 
 impl Batch {
@@ -18,9 +27,116 @@ impl Batch {
             signals: Vec::new(),
         }
     }
+
+    /// Whether no event orders it against other work.
+    fn is_plain(&self) -> bool {
+        self.waits.is_empty() && self.signals.is_empty()
+    }
+}
+
+/// A committed command buffer on its way to the queue.
+pub struct Commit {
+    pub batches: Vec<Batch>,
+    pub fence: vk::Fence,
+    /// Called with the commit's place in queue order once the batches reach
+    /// the queue, or with why they did not, and the fence which signals once
+    /// they are done: `fence`, or a later commit's submitted with it. Called
+    /// with the queue held, so in that order, and so it must not take the
+    /// queue itself.
+    pub submitted: Box<dyn FnOnce(u64, Result<(), String>, vk::Fence) + Send>,
+}
+
+/// The most commits submitted together, so the first of a long run is not
+/// held back until the last is recorded into the call.
+const MERGED_COMMITS: usize = 64;
+
+/// Commits waiting for the submission thread, oldest first.
+pub(crate) struct Commits {
+    pending: Mutex<VecDeque<Commit>>,
+    ready: Condvar,
+    worker: Once,
+}
+
+impl Default for Commits {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            worker: Once::new(),
+        }
+    }
 }
 
 impl Gpu {
+    /// Hand a committed command buffer to the submission thread.
+    ///
+    /// Metal's `-commit` returns before the work reaches the device, and
+    /// `vkQueueSubmit` costs tens of microseconds of driver and kernel time,
+    /// so that time is spent off the thread which commits.
+    pub(crate) fn commit(&'static self, commit: Commit) {
+        self.commits.worker.call_once(|| {
+            std::thread::Builder::new()
+                .name("metal:submit".to_string())
+                .spawn(move || {
+                    crate::enter_darwin_thread();
+                    self.submit_worker()
+                })
+                .expect("a thread for Metal submissions");
+        });
+        let mut pending = self.commits.pending.lock().expect("Metal commits");
+        pending.push_back(commit);
+        self.commits.ready.notify_one();
+    }
+
+    fn submit_worker(&self) {
+        loop {
+            {
+                let mut pending = self.commits.pending.lock().expect("Metal commits");
+                while pending.is_empty() {
+                    pending = self.commits.ready.wait(pending).expect("Metal commits");
+                }
+            }
+            drop(self.lock_queue());
+            // Outside the queue lock: this destroys buffers and images.
+            self.retire_deferred();
+        }
+    }
+
+    /// The queue, once every command buffer committed before this call is on
+    /// it, so whatever is submitted next lands behind them as it would have
+    /// had they been submitted when committed.
+    pub(super) fn lock_queue(&self) -> MutexGuard<'_, vk::Queue> {
+        let queue = self.queue.lock().expect("Vulkan queue");
+        loop {
+            let commits: Vec<Commit> = {
+                let mut pending = self.commits.pending.lock().expect("Metal commits");
+                let count = pending.len().min(MERGED_COMMITS);
+                pending.drain(..count).collect()
+            };
+            let Some(last) = commits.last() else {
+                break;
+            };
+            // One fence for all of them: it signals once the last is done,
+            // and they retire in order, so it outlives every wait on it.
+            let fence = last.fence;
+            let batches = commits.iter().flat_map(|commit| &commit.batches);
+            let result = crate::stats::timed(crate::stats::Counter::SubmitMicros, || {
+                self.submit_locked(*queue, batches, fence)
+            });
+            for commit in commits {
+                (commit.submitted)(self.submissions.next_serial(), result.clone(), fence);
+            }
+        }
+        queue
+    }
+
+    /// Put every command buffer committed before this call on the queue, for
+    /// work outside any command buffer which reuses memory they use.
+    pub(crate) fn flush_commits(&self) {
+        self.recorder.wait_for_commits();
+        drop(self.lock_queue());
+    }
+
     /// Test controlled device-wide queue contention while AppKit presents
     /// another window. No guest or production path calls this.
     #[cfg(test)]
@@ -44,19 +160,81 @@ impl Gpu {
 
     /// Submit batches in order, `fence` signalling once all are done.
     pub fn submit_batches(&self, batches: &[Batch], fence: vk::Fence) -> Result<(), String> {
+        let submitted = {
+            let waiting = crate::stats::timer();
+            let queue = self.lock_queue();
+            crate::stats::finish_timer(crate::stats::Counter::SubmitLockMicros, waiting);
+            self.submit_locked(*queue, batches.iter(), fence)
+        };
+        // Outside the queue lock: this destroys buffers and images.
+        self.retire_deferred();
+        submitted
+    }
+
+    /// [`Self::submit_batches`], with the queue already held.
+    fn submit_locked<'a>(
+        &self,
+        queue: vk::Queue,
+        batches: impl Iterator<Item = &'a Batch> + Clone,
+        fence: vk::Fence,
+    ) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("Vulkan logical device is lost".into());
+        }
+        // Most commits encode no events; skip the grouping below, since this
+        // runs with the queue held and presentation waits on it.
+        if batches.clone().all(Batch::is_plain) {
+            let buffers: Vec<_> = batches.map(|batch| batch.command_buffer).collect();
+            let submit = vk::SubmitInfo::default().command_buffers(&buffers);
+            return self.queue_submit_locked(queue, &[submit], fence);
+        }
+        // Batches nothing separates - no event signalled after the first or
+        // waited for before the second - share one `VkSubmitInfo`, which the
+        // driver hands the kernel as one submission. Each submission costs
+        // the kernel a validation of every host import, every time.
+        let mut groups: Vec<(Vec<vk::CommandBuffer>, &Batch, &Batch)> = Vec::new();
+        for batch in batches {
+            match groups.last_mut() {
+                Some((buffers, _, last)) if last.signals.is_empty() && batch.waits.is_empty() => {
+                    buffers.push(batch.command_buffer);
+                    *last = batch;
+                }
+                _ => groups.push((vec![batch.command_buffer], batch, batch)),
+            }
         }
         let split = |pairs: &[(vk::Semaphore, u64)]| -> (Vec<vk::Semaphore>, Vec<u64>) {
             pairs.iter().copied().unzip()
         };
-        let waits: Vec<_> = batches.iter().map(|batch| split(&batch.waits)).collect();
-        let signals: Vec<_> = batches.iter().map(|batch| split(&batch.signals)).collect();
-        let stages: Vec<_> = batches
+        let waits: Vec<_> = groups
             .iter()
-            .map(|batch| vec![vk::PipelineStageFlags::ALL_COMMANDS; batch.waits.len()])
+            .map(|(_, first, _)| split(&first.waits))
             .collect();
-        let buffers: Vec<_> = batches.iter().map(|batch| [batch.command_buffer]).collect();
+        let mut submitted_values: BTreeMap<usize, (&AtomicU64, u64)> = BTreeMap::new();
+        let signals: Vec<(Vec<vk::Semaphore>, Vec<u64>)> = groups
+            .iter()
+            .map(|(_, _, last)| {
+                last.signals
+                    .iter()
+                    .filter_map(|signal| {
+                        if let Some(state) = &signal.submitted_value {
+                            let (_, maximum) = submitted_values
+                                .entry(Arc::as_ptr(state) as usize)
+                                .or_insert_with(|| (state.as_ref(), state.load(Ordering::Relaxed)));
+                            // IOAccel's default event ignores non-increasing submitted values.
+                            if signal.value <= *maximum {
+                                return None;
+                            }
+                            *maximum = signal.value;
+                        }
+                        Some((signal.semaphore, signal.value))
+                    })
+                    .unzip()
+            })
+            .collect();
+        let stages: Vec<_> = groups
+            .iter()
+            .map(|(_, first, _)| vec![vk::PipelineStageFlags::ALL_COMMANDS; first.waits.len()])
+            .collect();
         let mut timelines: Vec<_> = waits
             .iter()
             .zip(&signals)
@@ -68,63 +246,82 @@ impl Gpu {
             .collect();
         let submits: Vec<_> = timelines
             .iter_mut()
+            .zip(&groups)
             .enumerate()
-            .map(|(index, timeline)| {
+            .map(|(index, (timeline, (buffers, first, last)))| {
                 let submit = vk::SubmitInfo::default()
-                    .command_buffers(&buffers[index])
+                    .command_buffers(buffers)
                     .wait_semaphores(&waits[index].0)
                     .wait_dst_stage_mask(&stages[index])
                     .signal_semaphores(&signals[index].0);
                 // Only an event's semaphores are timelines; a plain batch
                 // must not name the structure on a device without them.
-                match batches[index].waits.is_empty() && batches[index].signals.is_empty() {
+                match first.waits.is_empty() && last.signals.is_empty() {
                     true => submit,
                     false => submit.push_next(timeline),
                 }
             })
             .collect();
-        {
-            let queue = self.queue.lock().expect("Vulkan queue");
-            self.flush_deferred(*queue);
-            // SAFETY: the queue is held exclusively for the submission.
-            unsafe { self.device.reset_fences(&[fence]) }
-                .map_err(|error| format!("vkResetFences failed with {error:?}"))?;
-            // SAFETY: as above; the command buffers have finished recording
-            // and every borrowed array lives across the call.
-            if let Err(error) = unsafe { self.device.queue_submit(*queue, &submits, fence) } {
-                if error == vk::Result::ERROR_DEVICE_LOST {
-                    crate::swapchain::record_device_loss(self);
-                }
-                return Err(format!("vkQueueSubmit failed with {error:?}"));
-            }
+        self.queue_submit_locked(queue, &submits, fence)?;
+        // Queue serialization keeps this publication in actual submission order.
+        for (_, (state, value)) in submitted_values {
+            state.store(value, Ordering::Relaxed);
         }
-        // Outside the queue lock: this destroys buffers and images.
-        self.retire_deferred();
         Ok(())
     }
 
-    /// Submit guest work and attach its presentation submissions as one
-    /// ordering transaction. Presentation preparation and recording happen
-    /// after the Vulkan queue mutex is released, while concurrent guest
-    /// commits remain ordered by `submission_boundary`.
-    pub fn submit_ordered(
+    /// Run the deferred transfers, then `submits`, with the queue held.
+    fn queue_submit_locked(
         &self,
-        batches: &[Batch],
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo<'_>],
         fence: vk::Fence,
-        submitted: impl FnOnce(u64),
     ) -> Result<(), String> {
-        let _boundary = self
-            .submission_boundary
-            .lock()
-            .expect("Vulkan submission boundary");
-        self.submit_batches(batches, fence)?;
-        submitted(self.submissions.next_serial());
+        crate::stats::timed(crate::stats::Counter::SubmitFlushMicros, || {
+            self.flush_deferred(queue)
+        });
+        let driver = crate::stats::timer();
+        // SAFETY: the caller holds the queue exclusively for the submission.
+        unsafe { self.device.reset_fences(&[fence]) }
+            .map_err(|error| format!("vkResetFences failed with {error:?}"))?;
+        // SAFETY: as above; the command buffers have finished recording and
+        // every array `submits` borrows lives across the call.
+        let submitted = unsafe { self.device.queue_submit(queue, submits, fence) };
+        crate::stats::finish_timer(crate::stats::Counter::SubmitDriverMicros, driver);
+        if let Err(error) = submitted {
+            if error == vk::Result::ERROR_DEVICE_LOST {
+                crate::swapchain::record_device_loss(self);
+            }
+            return Err(format!("vkQueueSubmit failed with {error:?}"));
+        }
         Ok(())
     }
 
     /// `VK_KHR_swapchain`'s device functions, where this device has them.
     pub fn swapchain_api(&self) -> Option<&ash::khr::swapchain::Device> {
         self.swapchain_api.as_ref()
+    }
+
+    /// Have a Metal-backed driver take the drawable behind an acquired WSI
+    /// image now. MoltenVK only takes it from the `CAMetalLayer` when the
+    /// image is first used, which would be inside `vkQueueSubmit`, holding
+    /// the queue every other submitter needs for as long as Core Animation
+    /// withholds a drawable (until the next display refresh).
+    ///
+    /// FIXME (ACCURACY): `VK_EXT_metal_objects` asks for images created to
+    /// be exported, which a swapchain's images are not; MoltenVK answers
+    /// for them anyway, and this relies on that.
+    pub fn take_drawable(&self, image: vk::Image) {
+        let Some(metal_objects) = self.metal_objects.as_ref() else {
+            return;
+        };
+        let mut texture = vk::ExportMetalTextureInfoEXT::default()
+            .image(image)
+            .plane(vk::ImageAspectFlags::PLANE_0);
+        let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut texture);
+        // SAFETY: an image of this device's, acquired by the caller, and the
+        // export chain lives across the call.
+        unsafe { (metal_objects.fp().export_metal_objects_ext)(self.device.handle(), &mut info) };
     }
 
     /// Whether `vkQueuePresentKHR` can signal a fence when its objects are no
@@ -173,7 +370,7 @@ impl Gpu {
             .wait_semaphores(&wait_semaphores)
             .wait_dst_stage_mask(&wait_stages)
             .signal_semaphores(signal);
-        let queue = self.queue.lock().expect("Vulkan queue");
+        let queue = self.lock_queue();
         self.flush_deferred(*queue);
         // SAFETY: the queue is held exclusively; the fence and semaphores
         // belong to this device.
@@ -207,7 +404,7 @@ impl Gpu {
             .wait_semaphores(&semaphores)
             .wait_dst_stage_mask(&stages);
         {
-            let queue = self.queue.lock().expect("Vulkan queue");
+            let queue = self.lock_queue();
             // The failed render submission did not associate the fence with
             // queued work. Reset here even if recording failed before the
             // original vkResetFences operation.
@@ -259,9 +456,9 @@ impl Gpu {
             info = info.push_next(&mut fence_info);
         }
         let lock_timer = crate::stats::timer();
-        let _commits = sdl3::video::vulkan::surface_commit_guard();
+        let _commits = sdl3::compositor::guard();
         let _wsi = self.wsi.lock().expect("Vulkan WSI");
-        let queue = self.queue.lock().expect("Vulkan queue");
+        let queue = self.lock_queue();
         crate::stats::finish_timer(crate::stats::Counter::QueuePresentLockMicros, lock_timer);
         // SAFETY: the queue is held exclusively, every borrowed slice lives
         // across the call, and the image was acquired from this swapchain.
@@ -286,7 +483,7 @@ impl Gpu {
     /// swapchain, which is a resize or a teardown and never a frame.
     pub fn wait_queue_idle(&self) {
         let idle = {
-            let queue = self.queue.lock().expect("Vulkan queue");
+            let queue = self.lock_queue();
             // SAFETY: the queue is held exclusively for the wait.
             unsafe { self.device.queue_wait_idle(*queue) }.is_ok()
         };
@@ -341,18 +538,18 @@ impl Gpu {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn inject_immediate_wait_failure_for_test(&self) {
         self.fail_immediate_wait_after_submit
             .store(true, Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn immediate_quarantine_count_for_test(&self) -> usize {
         self.immediate.lock().unwrap().quarantined.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn wait_first_quarantined_for_test(&self) -> Result<(), String> {
         let fence = self
             .immediate
@@ -405,6 +602,7 @@ impl Gpu {
     /// Metal performs some work outside any command buffer the guest holds:
     /// putting a fresh texture into a usable layout, and copying bytes a guest
     /// handed to `-replaceRegion:`. Those go through here.
+    #[cfg(test)]
     pub fn one_shot(&self, body: impl FnOnce(&Device, vk::CommandBuffer)) -> Result<(), String> {
         self.one_shot_owned((), |device, cb, _| body(device, cb))
     }
@@ -414,18 +612,32 @@ impl Gpu {
         resources: R,
         body: impl FnOnce(&Device, vk::CommandBuffer, &R),
     ) -> Result<(), String> {
+        self.one_shot_synchronized(resources, &[], &[], body)
+    }
+
+    /// [`Self::one_shot_owned`], after `wait` and signalling `signal`, which
+    /// `resources` keep.
+    pub(crate) fn one_shot_synchronized<R: Send + 'static>(
+        &self,
+        resources: R,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
+        body: impl FnOnce(&Device, vk::CommandBuffer, &R),
+    ) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("Vulkan logical device is lost".into());
         }
         crate::stats::count(crate::stats::Counter::ImmediateCalls);
         crate::stats::timed(crate::stats::Counter::ImmediateMicros, || {
-            self.one_shot_inner(resources, body)
+            self.one_shot_inner(resources, wait, signal, body)
         })
     }
 
     fn one_shot_inner<R: Send + 'static>(
         &self,
         resources: R,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
         body: impl FnOnce(&Device, vk::CommandBuffer, &R),
     ) -> Result<(), String> {
         const MAX_IMMEDIATE_CONTEXTS: usize = 8;
@@ -525,7 +737,13 @@ impl Gpu {
         // becomes uncertain. Recording/reset failures leave the owner safe to
         // recycle; a panic during the submit call must conservatively retain it.
         slot.completed = false;
-        if let Err(error) = self.submit(immediate.command_buffer, immediate.fence) {
+        let submitted = match wait.is_empty() && signal.is_empty() {
+            true => self.submit(immediate.command_buffer, immediate.fence),
+            false => {
+                self.submit_synchronized(immediate.command_buffer, immediate.fence, wait, signal)
+            }
+        };
+        if let Err(error) = submitted {
             // vkQueueSubmit did not queue the command buffer.
             slot.completed = true;
             return Err(error);

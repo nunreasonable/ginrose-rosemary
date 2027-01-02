@@ -7,12 +7,16 @@ mod backend;
 mod engine;
 mod format;
 mod open;
+mod parseln;
+mod scan;
 mod wide;
 
 pub use api::*;
 pub use backend::{fmemopen, funopen, open_memstream, open_wmemstream};
 pub use format::*;
 pub use open::{fclose, fdopen, fopen, freopen, pclose, popen, tmpfile};
+pub use parseln::fparseln;
+pub use scan::*;
 pub use wide::*;
 
 pub type ReadFn = unsafe extern "C" fn(*mut c_void, *mut c_char, c_int) -> c_int;
@@ -445,6 +449,10 @@ pub unsafe fn write(stream: *mut c_void, bytes: &[u8]) -> usize {
     unsafe {
         match crate::libc_backend::using_builtin() {
             true => fwrite(bytes.as_ptr().cast(), 1, bytes.len(), stream.cast()),
+            // Windows has the builtin libc only.
+            #[cfg(windows)]
+            false => 0,
+            #[cfg(not(windows))]
             false => libc::fwrite(bytes.as_ptr().cast(), 1, bytes.len(), stream.cast()),
         }
     }
@@ -487,7 +495,7 @@ pub const REFUSED: &[&str] = &[
 ];
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "fopen" | "fopen$DARWIN_EXTSN" => fopen,
         "fdopen" | "fdopen$DARWIN_EXTSN" => fdopen,
         "freopen" => freopen,
@@ -522,6 +530,7 @@ exports::exports! {
         "getline" => getline,
         "getdelim" => getdelim,
         "fgetln" => fgetln,
+        "fparseln" => fparseln,
         "perror" => perror,
 
         "fflush" => fflush,
@@ -569,28 +578,28 @@ exports::exports! {
 
         "printf" => printf,
         "fprintf" => fprintf,
-        "vprintf" => vprintf,
-        "vfprintf" => vfprintf,
+        "vprintf" => format::darwin_vprintf,
+        "vfprintf" => format::darwin_vfprintf,
         "printf_l" => printf_l,
         "fprintf_l" => fprintf_l,
-        "vprintf_l" => vprintf_l,
-        "vfprintf_l" => vfprintf_l,
+        "vprintf_l" => format::darwin_vprintf_l,
+        "vfprintf_l" => format::darwin_vfprintf_l,
         "scanf" => scanf,
         "fscanf" => fscanf,
-        "vscanf" => vscanf,
-        "vfscanf" => vfscanf,
+        "vscanf" => scan::darwin_vscanf,
+        "vfscanf" => scan::darwin_vfscanf,
         "scanf_l" => scanf_l,
         "fscanf_l" => fscanf_l,
-        "vscanf_l" => vscanf_l,
-        "vfscanf_l" => vfscanf_l,
+        "vscanf_l" => scan::darwin_vscanf_l,
+        "vfscanf_l" => scan::darwin_vfscanf_l,
         "wprintf" => wprintf,
         "fwprintf" => fwprintf,
-        "vwprintf" => vwprintf,
-        "vfwprintf" => vfwprintf,
+        "vwprintf" => format::darwin_vwprintf,
+        "vfwprintf" => format::darwin_vfwprintf,
     }
     // The Mach-O underscore is added here; the C identifiers carry one of their
     // own, so the guest imports `___stdoutp`.
-    constants {
+    constants in crate::library::SYSTEM_C {
         "__sF" => SF.0.get() as u64,
         "__stdinp" => STDINP.0.get() as u64,
         "__stdoutp" => STDOUTP.0.get() as u64,

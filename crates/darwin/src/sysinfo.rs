@@ -93,13 +93,152 @@ unsafe extern "C" fn fpathconf(fd: i32, name: i32) -> i64 {
     }
 }
 
-unsafe extern "C" fn confstr(name: i32, out: *mut libc::c_char, len: usize) -> usize {
-    if name == 1 {
-        unsafe { libc::confstr(libc::_CS_PATH, out, len) }
-    } else {
-        crate::errno::set(libc::EINVAL);
-        0
+/// Darwin's `confstr` names: POSIX's `_CS_PATH`, and the per-user
+/// directories launchd makes for each user.
+const CS_PATH: i32 = 1;
+const CS_DARWIN_USER_DIR: i32 = 65536;
+const CS_DARWIN_USER_TEMP_DIR: i32 = 65537;
+const CS_DARWIN_USER_CACHE_DIR: i32 = 65538;
+
+/// The per-user directory's subdirectories under a prefix, as libc's
+/// `_dirhelper` names them.
+const USER_DIR_CHILD: &str = "0";
+const USER_CACHE_DIR_CHILD: &str = "C";
+const USER_TRANSLOCATION_DIR_CHILD: &str = "X";
+
+/// A per-user directory in a prefix, `/var/folders/<user>/<child>/`, made on
+/// first ask as `_dirhelper` makes the real one.
+///
+/// FIXME (ACCURACY): Darwin's temporary directory is a sibling of these, but a
+/// prefix's `TMPDIR` is `/tmp/`, so the two do not share a parent.
+fn prefix_user_dir(child: &str) -> Option<Vec<u8>> {
+    let guest = format!("/var/folders/{}/{child}/", prefix::layout::user_name());
+    std::fs::create_dir_all(prefix::ns::host_path(&guest)).ok()?;
+    Some(guest.into_bytes())
+}
+
+/// A per-user directory with no prefix: the host's own on a Mac, and none
+/// elsewhere, which has no such directory to name.
+fn host_user_dir(name: i32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: Darwin's own names, and a buffer of the length given.
+        let needed = unsafe { libc::confstr(name, out.as_mut_ptr().cast(), out.len()) };
+        if needed == 0 || needed > out.len() {
+            return None;
+        }
+        out.truncate(needed - 1);
+        Some(out)
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// The value of a per-user directory name, without its NUL.
+fn user_dir(name: i32) -> Option<Vec<u8>> {
+    match name {
+        // macOS sets `TMPDIR` from this very directory, so they agree.
+        CS_DARWIN_USER_TEMP_DIR => {
+            let mut value = crate::env::guest_value("TMPDIR")?.into_encoded_bytes();
+            if !value.ends_with(b"/") {
+                value.push(b'/');
+            }
+            Some(value)
+        }
+        _ if prefix::ns::current().is_none() => host_user_dir(name),
+        CS_DARWIN_USER_DIR => prefix_user_dir(USER_DIR_CHILD),
+        CS_DARWIN_USER_CACHE_DIR => prefix_user_dir(USER_CACHE_DIR_CHILD),
+        _ => None,
+    }
+}
+
+/// The user's cache directory as the guest knows it and the one that the host's
+/// frameworks use, both without symlinks; none where the host has none.
+pub(crate) fn cache_directories() -> Option<(String, std::path::PathBuf)> {
+    let text = |value: Vec<u8>| String::from_utf8(value).ok();
+    let host = text(host_user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;
+    let host = std::fs::canonicalize(host).ok()?;
+    let guest = match prefix::ns::current() {
+        Some(_) => {
+            let guest = text(user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;
+            format!("/private{}", guest.trim_end_matches('/'))
+        }
+        None => host.to_str()?.to_owned(),
+    };
+    Some((guest, host))
+}
+
+/// `size_t confstr(int name, char *buf, size_t len)`: the length the whole
+/// value needs, NUL included, with as much as fits copied into `buf`.
+unsafe extern "C" fn confstr(name: i32, out: *mut libc::c_char, len: usize) -> usize {
+    if name == CS_PATH {
+        return unsafe { libc::confstr(libc::_CS_PATH, out, len) };
+    }
+    let known = matches!(
+        name,
+        CS_DARWIN_USER_DIR | CS_DARWIN_USER_TEMP_DIR | CS_DARWIN_USER_CACHE_DIR
+    );
+    let Some(mut value) = known.then(|| user_dir(name)).flatten() else {
+        crate::errno::set(libc::EINVAL);
+        return 0;
+    };
+    value.push(0);
+    if len > 0 && !out.is_null() {
+        let n = value.len().min(len);
+        // SAFETY: the caller's buffer holds `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, n);
+            *out.add(n - 1) = 0;
+        }
+    }
+    value.len()
+}
+
+/// `dirhelper_which_t`: the per-user directories `_dirhelper` makes, the last of
+/// which `confstr` has no name for.
+mod dirhelper_which {
+    pub const USER_LOCAL: i32 = 0;
+    pub const USER_LOCAL_TEMP: i32 = 1;
+    pub const USER_LOCAL_CACHE: i32 = 2;
+    pub const USER_LOCAL_TRANSLOCATION: i32 = 3;
+}
+
+/// `char *_dirhelper(dirhelper_which_t, char *path, size_t pathlen)`: `path`,
+/// filled, or null.
+///
+/// # Safety
+///
+/// `out` is writable for `len` bytes.
+unsafe extern "C" fn dirhelper(
+    which: i32,
+    out: *mut libc::c_char,
+    len: usize,
+) -> *mut libc::c_char {
+    let value = match which {
+        dirhelper_which::USER_LOCAL => user_dir(CS_DARWIN_USER_DIR),
+        dirhelper_which::USER_LOCAL_TEMP => user_dir(CS_DARWIN_USER_TEMP_DIR),
+        dirhelper_which::USER_LOCAL_CACHE => user_dir(CS_DARWIN_USER_CACHE_DIR),
+        // FIXME (ACCURACY): without a prefix the host has the directory, but no
+        // public call that names it.
+        dirhelper_which::USER_LOCAL_TRANSLOCATION if prefix::ns::current().is_some() => {
+            prefix_user_dir(USER_TRANSLOCATION_DIR_CHILD)
+        }
+        _ => None,
+    };
+    let Some(value) = value.filter(|value| value.len() < len && !out.is_null()) else {
+        crate::errno::set(libc::EINVAL);
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the caller's buffer, which the value and its NUL fit in.
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, value.len());
+        *out.add(value.len()) = 0;
+    }
+    out
 }
 
 /// `_SYS_NAMELEN`, the width of every field in Darwin's `struct utsname`.
@@ -458,6 +597,87 @@ unsafe extern "C" fn gestalt(selector: u32, response: *mut i32) -> i16 {
     0
 }
 
+/// `void dyld_get_image_versions(const struct mach_header *mh,
+/// void (^)(dyld_platform_t platform, uint32_t sdk, uint32_t minos))`
+///
+/// The block hears each platform the image was built for, with its SDK and
+/// minimum OS: one `LC_BUILD_VERSION` each, or the one `LC_VERSION_MIN_*`
+/// an older image has. A null header has nothing to read and calls nothing.
+///
+/// # Safety
+///
+/// `mh` is null or a mapped Mach-O header; `block` is a live block whose
+/// invoke is callable from here (thunked first under emulation, by the
+/// runtime's block shim).
+pub unsafe extern "C" fn dyld_get_image_versions(mh: u64, block: u64) {
+    if mh == 0 || block == 0 {
+        return;
+    }
+    // SAFETY: the caller's.
+    let versions = unsafe { image_versions(mh) };
+    // SAFETY: `invoke` is at the Block ABI's offset, and this block is
+    // `void (^)(uint32_t, uint32_t, uint32_t)`.
+    let invoke = unsafe {
+        std::mem::transmute::<u64, unsafe extern "C" fn(u64, u32, u32, u32)>(
+            ((block + crate::dispatch::block::INVOKE_OFFSET) as *const u64).read(),
+        )
+    };
+    for (platform, sdk, minos) in versions {
+        // SAFETY: guest code, entered as Darwin code.
+        unsafe { crate::call_as_darwin!(invoke(block, platform, sdk, minos)) };
+    }
+}
+
+/// `(platform, sdk, minos)` for each platform the image at `mh` names, in its
+/// load commands' order.
+///
+/// # Safety
+///
+/// `mh` is a mapped 64-bit Mach-O header with its load commands after it.
+unsafe fn image_versions(mh: u64) -> Vec<(u32, u32, u32)> {
+    use machish::spec::constants::{
+        LC_BUILD_VERSION, LC_VERSION_MIN_IPHONEOS, LC_VERSION_MIN_MACOSX, LC_VERSION_MIN_TVOS,
+        LC_VERSION_MIN_WATCHOS, MH_MAGIC_64, PLATFORM_IOS, PLATFORM_MACOS, PLATFORM_TVOS,
+        PLATFORM_WATCHOS,
+    };
+    /// `mach_header_64`'s size, and the offsets of `ncmds` and `sizeofcmds`.
+    const HEADER_SIZE: u64 = 32;
+    const NCMDS: u64 = 16;
+    const SIZEOFCMDS: u64 = 20;
+    let read = |at: u64| unsafe { (at as *const u32).read_unaligned() };
+    let mut out = Vec::new();
+    if read(mh) != MH_MAGIC_64 {
+        return out;
+    }
+    let (count, size) = (read(mh + NCMDS), u64::from(read(mh + SIZEOFCMDS)));
+    let (mut at, end) = (mh + HEADER_SIZE, mh + HEADER_SIZE + size);
+    for _ in 0..count {
+        if at + 8 > end {
+            break;
+        }
+        let (cmd, cmdsize) = (read(at), u64::from(read(at + 4)));
+        if cmdsize < 8 || at + cmdsize > end {
+            break;
+        }
+        // `build_version_command`: cmd, cmdsize, platform, minos, sdk;
+        // `version_min_command`: cmd, cmdsize, version, sdk.
+        let min_platform = match cmd {
+            LC_VERSION_MIN_MACOSX => Some(PLATFORM_MACOS),
+            LC_VERSION_MIN_IPHONEOS => Some(PLATFORM_IOS),
+            LC_VERSION_MIN_TVOS => Some(PLATFORM_TVOS),
+            LC_VERSION_MIN_WATCHOS => Some(PLATFORM_WATCHOS),
+            _ => None,
+        };
+        if cmd == LC_BUILD_VERSION && cmdsize >= 24 {
+            out.push((read(at + 8), read(at + 16), read(at + 12)));
+        } else if let Some(platform) = min_platform.filter(|_| cmdsize >= 16) {
+            out.push((platform, read(at + 12), read(at + 8)));
+        }
+        at += cmdsize;
+    }
+    out
+}
+
 /// `dyld_build_version_t`
 #[repr(C)]
 struct BuildVersion {
@@ -487,8 +707,131 @@ unsafe extern "C" fn availability_version_check(count: u32, versions: *const Bui
         .all(|entry| entry.version <= running) as u8
 }
 
-// Not the same list on both hosts: `sysconf`'s names are Darwin's already on a
-// Mac.
+/// `dyld_build_version_t.platform` for a version set: a date standing for the
+/// releases every platform shipped then.
+const VERSION_SET: u32 = 0xffff_ffff;
+
+/// Version sets, `year << 16 | month << 8 | day`, and the macOS release in
+/// each, `xxxx.yy.zz` in nibbles. Sorted; both columns increase together.
+const MACOS_VERSION_SETS: &[(u32, u32)] = &[
+    (0x07df_0901, 0x000a_0b00), // fall 2015: 10.11
+    (0x07e0_0301, 0x000a_0b04), // spring 2016: 10.11.4
+    (0x07e0_0901, 0x000a_0c00), // fall 2016: 10.12
+    (0x07e1_0301, 0x000a_0c04), // spring 2017: 10.12.4
+    (0x07e1_0901, 0x000a_0d00), // fall 2017: 10.13
+    (0x07e2_0301, 0x000a_0d04), // spring 2018: 10.13.4
+    (0x07e2_0901, 0x000a_0e00), // fall 2018: 10.14
+    (0x07e3_0301, 0x000a_0e04), // spring 2019: 10.14.4
+    (0x07e3_0901, 0x000a_0f00), // fall 2019: 10.15
+    (0x07e4_0301, 0x000a_0f04), // spring 2020: 10.15.4
+    (0x07e4_0901, 0x000b_0000), // fall 2020: 11.0
+    (0x07e5_0301, 0x000b_0300), // spring 2021: 11.3
+    (0x07e5_0901, 0x000c_0000), // fall 2021: 12.0
+    (0x07e6_0301, 0x000c_0300), // spring 2022: 12.3
+    (0x07e6_0901, 0x000d_0000), // fall 2022: 13.0
+    (0x07e7_0301, 0x000d_0300), // spring 2023: 13.3
+    (0x07e7_0901, 0x000e_0000), // fall 2023: 14.0
+    (0x07e8_0301, 0x000e_0400), // spring 2024: 14.4
+    (0x07e8_0901, 0x000f_0000), // fall 2024: 15.0
+    (0x07e9_0301, 0x000f_0400), // spring 2025: 15.4
+    (0x07e9_0901, 0x001a_0000), // fall 2025: 26.0
+];
+
+/// `bool dyld_program_sdk_at_least(dyld_build_version_t)`: whether the main
+/// program was linked against at least `version`'s SDK, which is how a library
+/// keeps old behavior for programs built before it changed.
+///
+/// The two words of the struct arrive packed in one register, platform low.
+extern "C" fn program_sdk_at_least(version: u64) -> bool {
+    let (platform, version) = (version as u32, (version >> 32) as u32);
+    let Some(sdk) = crate::images::program_sdk() else {
+        return false;
+    };
+    match platform {
+        PLATFORM_MACOS => sdk >= version,
+        VERSION_SET => sdk_at_least_set(sdk, version),
+        // A macOS program was not linked against another platform's SDK.
+        _ => false,
+    }
+}
+
+/// Whether a macOS SDK is at least a version set's release. A set not in
+/// [`MACOS_VERSION_SETS`] still lies between two that are, which settles it
+/// unless `sdk` lies between their releases too.
+fn sdk_at_least_set(sdk: u32, set: u32) -> bool {
+    let below = MACOS_VERSION_SETS.iter().rev().find(|(s, _)| *s <= set);
+    let above = MACOS_VERSION_SETS.iter().find(|(s, _)| *s >= set);
+    match (below, above) {
+        (Some(&(s, macos)), _) if s == set => sdk >= macos,
+        (_, Some(&(_, macos))) if sdk >= macos => true,
+        // FIXME (ACCURACY): otherwise a set this table does not name, and an
+        // SDK between the releases on either side of it (or past the table's
+        // end). Answered as the older SDK would be.
+        _ => false,
+    }
+}
+
+/// compiler-rt's `ConstructVersion`: the packing `dyld_build_version_t` uses,
+/// each part masked to its field.
+fn packed_version(major: u32, minor: u32, subminor: u32) -> u32 {
+    ((major & 0xffff) << 16) | ((minor & 0xff) << 8) | (subminor & 0xff)
+}
+
+/// `int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major,
+/// uint32_t minor, uint32_t subminor)`: what `@available` compiles to since
+/// clang 15, from compiler-rt.
+extern "C" fn is_platform_version_at_least(
+    platform: u32,
+    major: u32,
+    minor: u32,
+    subminor: u32,
+) -> i32 {
+    let wanted = [BuildVersion {
+        platform,
+        version: packed_version(major, minor, subminor),
+    }];
+    // SAFETY: a local array of one entry.
+    i32::from(unsafe { availability_version_check(1, wanted.as_ptr()) })
+}
+
+/// `int32_t __isPlatformOrVariantPlatformVersionAtLeast(uint32_t platform,
+/// uint32_t major, uint32_t minor, uint32_t subminor, uint32_t platform2,
+/// uint32_t major2, uint32_t minor2, uint32_t subminor2)`: the zippered
+/// spelling, one requirement for macOS and one for Mac Catalyst.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn is_platform_or_variant_platform_version_at_least(
+    platform: u32,
+    major: u32,
+    minor: u32,
+    subminor: u32,
+    platform2: u32,
+    major2: u32,
+    minor2: u32,
+    subminor2: u32,
+) -> i32 {
+    let wanted = [
+        BuildVersion {
+            platform,
+            version: packed_version(major, minor, subminor),
+        },
+        BuildVersion {
+            platform: platform2,
+            version: packed_version(major2, minor2, subminor2),
+        },
+    ];
+    // SAFETY: a local array of two entries.
+    i32::from(unsafe { availability_version_check(2, wanted.as_ptr()) })
+}
+
+use machish::spec::constants::{
+    CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64,
+    CPU_TYPE_X86, CPU_TYPE_X86_64, subtype_of,
+};
+
+const CPU_SUBTYPE_MULTIPLE: i32 = -1;
+const CPU_SUBTYPE_I386_ALL: i32 = 3;
+const CPU_SUBTYPE_486: i32 = 4;
+
 /// Darwin's `NXArchInfo`.
 #[repr(C)]
 pub struct ArchInfo {
@@ -502,79 +845,121 @@ pub struct ArchInfo {
 // SAFETY: every pointer is to a `'static` string literal.
 unsafe impl Sync for ArchInfo {}
 
-/// The architecture the guest is running as: an x86-64 guest asks, and an
-/// x86-64 Mac answers `x86_64`, `CPU_TYPE_X86_64` and `CPU_SUBTYPE_X86_64_ALL`.
-static LOCAL_ARCH: ArchInfo = ArchInfo {
-    name: c"x86_64".as_ptr(),
-    cputype: 0x0100_0007,
-    cpusubtype: 3,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"Intel x86-64".as_ptr(),
-};
-
-static X86_64_ARCH: ArchInfo = ArchInfo {
-    name: c"x86_64".as_ptr(),
-    cputype: 0x0100_0007,
-    cpusubtype: 3,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"Intel x86-64".as_ptr(),
-};
-
-static ARM64_ARCH: ArchInfo = ArchInfo {
-    name: c"arm64".as_ptr(),
-    cputype: 0x0100_000c,
-    cpusubtype: 0,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"ARM64".as_ptr(),
-};
-
-/// `const NXArchInfo *NXGetLocalArchInfo(void)`
-pub extern "C" fn nx_get_local_arch_info() -> *const ArchInfo {
-    &LOCAL_ARCH
-}
-
-/// `const NXArchInfo *NXGetArchInfoFromCpuType(cpu_type_t, cpu_subtype_t)`.
-///
-/// The runtime supports the x86-64 and arm64 guest architectures. A subtype of
-/// `CPU_SUBTYPE_MULTIPLE` requests the most general entry for a CPU type; subtype
-/// capability bits do not change the underlying architecture.
-pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) -> *const ArchInfo {
-    let arch = match cputype {
-        0x0100_0007 => &X86_64_ARCH,
-        0x0100_000c => &ARM64_ARCH,
-        _ => return std::ptr::null(),
-    };
-    const CPU_SUBTYPE_MULTIPLE: i32 = -1;
-    const CPU_SUBTYPE_MASK: i32 = 0xff00_0000u32 as i32;
-    if cpusubtype == CPU_SUBTYPE_MULTIPLE || cpusubtype & !CPU_SUBTYPE_MASK == arch.cpusubtype {
-        arch
-    } else {
-        std::ptr::null()
+impl ArchInfo {
+    const fn new(
+        name: &'static std::ffi::CStr,
+        cputype: i32,
+        cpusubtype: i32,
+        description: &'static std::ffi::CStr,
+    ) -> Self {
+        const NX_LITTLE_ENDIAN: u32 = 1;
+        Self {
+            name: name.as_ptr(),
+            cputype,
+            cpusubtype,
+            byteorder: NX_LITTLE_ENDIAN,
+            description: description.as_ptr(),
+        }
     }
 }
 
+/// `const NXArchInfo *NXGetLocalArchInfo(void)`
+pub extern "C" fn nx_get_local_arch_info() -> *const ArchInfo {
+    use crate::sysctl::{GuestArch, guest_arch};
+
+    // libmacho reports the local CPU, even for a generic slice. Under
+    // Rosetta this is an i486, so a generic lookup by CPU type yields i386.
+    match guest_arch() {
+        GuestArch::Arm64 => nx_get_arch_info_from_cpu_type(CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
+        GuestArch::X86_64 => nx_get_arch_info_from_cpu_type(CPU_TYPE_X86, CPU_SUBTYPE_486),
+    }
+}
+
+/// `const NXArchInfo *NXGetArchInfoFromCpuType(cpu_type_t, cpu_subtype_t)`.
+pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) -> *const ArchInfo {
+    // CPU_SUBTYPE_MULTIPLE selects the first (most general) entry of each type.
+    static ARCHS: &[ArchInfo] = &[
+        ArchInfo::new(c"i386", CPU_TYPE_X86, CPU_SUBTYPE_I386_ALL, c"Intel 80x86"),
+        ArchInfo::new(c"i486", CPU_TYPE_X86, CPU_SUBTYPE_486, c"Intel 80486"),
+        ArchInfo::new(
+            c"x86_64",
+            CPU_TYPE_X86_64,
+            CPU_SUBTYPE_X86_64_ALL,
+            c"Intel x86-64",
+        ),
+        ArchInfo::new(c"arm64", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, c"ARM64"),
+        ArchInfo::new(c"arm64e", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E, c"ARM64E"),
+    ];
+    ARCHS
+        .iter()
+        .find(|arch| {
+            arch.cputype == cputype
+                && (cpusubtype == CPU_SUBTYPE_MULTIPLE || subtype_of(cpusubtype) == arch.cpusubtype)
+        })
+        .map_or(std::ptr::null(), std::ptr::from_ref)
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "uname" => uname,
+        "compat_mode" => compat_mode,
+        "sysconf" => sysconf,
+        "confstr" => confstr,
+    }
+    functions in crate::library::SYSTEM_CORESERVICES {
+        "_dirhelper" => dirhelper,
+    }
+    functions in crate::library::MACHO {
         "NXGetLocalArchInfo" => nx_get_local_arch_info,
         "NXGetArchInfoFromCpuType" => nx_get_arch_info_from_cpu_type,
-        "compat_mode" => compat_mode,
+    }
+    functions {
         "Gestalt" => gestalt,
+        "__isPlatformVersionAtLeast" => is_platform_version_at_least,
+        "__isPlatformOrVariantPlatformVersionAtLeast" => is_platform_or_variant_platform_version_at_least,
+    }
+    functions in crate::library::XPC {
         "_availability_version_check" => availability_version_check,
-        "sysconf" => sysconf,
+    }
+    functions in crate::library::DYLD {
+        "dyld_program_sdk_at_least" => program_sdk_at_least,
+        "dyld_get_image_versions" => dyld_get_image_versions,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "getrusage" => getrusage,
         "pathconf" => pathconf,
         "fpathconf" => fpathconf,
-        "confstr" => confstr,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libsystem_answers_dyld_get_image_versions() {
+        assert_eq!(
+            crate::symbol("_dyld_get_image_versions"),
+            Some(dyld_get_image_versions as *const () as u64)
+        );
+    }
+
+    /// A header with one `LC_BUILD_VERSION` and one `LC_VERSION_MIN_MACOSX`:
+    /// both are reported, each as (platform, sdk, minos).
+    #[test]
+    fn image_versions_reads_build_and_minimum_version_commands() {
+        let mut words: Vec<u32> = vec![0xfeed_facf, 0x0100_000c, 0, 2, 2, 24 + 16, 0, 0];
+        words.extend([0x32, 24, 1, 0x000f_0600, 0x001a_0600, 0]);
+        words.extend([0x24, 16, 0x000a_0f00, 0x000b_0000]);
+        // SAFETY: a header followed by exactly the load commands it declares.
+        let versions = unsafe { image_versions(words.as_ptr() as u64) };
+        assert_eq!(
+            versions,
+            [(1, 0x001a_0600, 0x000f_0600), (1, 0x000b_0000, 0x000a_0f00)]
+        );
+        // SAFETY: not a Mach-O header at all.
+        assert!(unsafe { image_versions([0u32; 8].as_ptr() as u64) }.is_empty());
+    }
     use crate::sysctl::{GuestArch, lock_guest_arch};
 
     fn field(u: &Utsname, index: usize) -> String {
@@ -619,6 +1004,59 @@ mod tests {
         assert_eq!(system_version_bcd(10, 10, 0), 0x1090);
         assert_eq!(system_version_bcd(10, 6, 8), 0x1068);
         assert!(system_version_bcd(26, 0, 0) >= 0x1050);
+    }
+
+    #[test]
+    fn platform_version_at_least_compares_against_the_running_macos() {
+        assert_eq!(is_platform_version_at_least(PLATFORM_MACOS, 10, 9, 0), 1);
+        assert_eq!(is_platform_version_at_least(PLATFORM_MACOS, 999, 0, 0), 0);
+        // `PLATFORM_IOS` says nothing about this system.
+        assert_eq!(is_platform_version_at_least(2, 999, 0, 0), 1);
+        // `PLATFORM_MACCATALYST`, the variant a zippered binary also names.
+        assert_eq!(
+            is_platform_or_variant_platform_version_at_least(
+                PLATFORM_MACOS,
+                10,
+                9,
+                0,
+                6,
+                999,
+                0,
+                0
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_version_set_is_compared_as_its_macos_release() {
+        // 13.4, between spring 2023 (13.3) and fall 2023 (14.0).
+        let sdk = 0x000d_0400;
+        assert!(sdk_at_least_set(sdk, 0x07e5_0301));
+        assert!(sdk_at_least_set(sdk, 0x07e7_0301));
+        assert!(!sdk_at_least_set(sdk, 0x07e7_0901));
+        // A set between two named ones, settled by an SDK newer than both.
+        assert!(sdk_at_least_set(0x001b_0200, 0x07e8_0000));
+        assert!(!sdk_at_least_set(0x000a_0e00, 0x07e8_0000));
+    }
+
+    #[test]
+    fn machine_and_arch_report_the_guest_cpu_and_family() {
+        for (guest, machine, family) in [
+            (GuestArch::Arm64, c"arm64e", c"arm64"),
+            (GuestArch::X86_64, c"i486", c"i386"),
+        ] {
+            let _held = lock_guest_arch(guest);
+            // SAFETY: libmacho returns static records with NUL-terminated names.
+            unsafe {
+                let local = nx_get_local_arch_info().as_ref().unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(local.name), machine);
+                let generic = nx_get_arch_info_from_cpu_type(local.cputype, CPU_SUBTYPE_MULTIPLE)
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(generic.name), family);
+            }
+        }
     }
 
     #[test]

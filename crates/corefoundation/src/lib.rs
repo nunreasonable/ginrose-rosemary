@@ -13,58 +13,67 @@ pub mod boxed;
 pub mod calendar;
 pub mod callbacks;
 pub mod collections;
+pub mod decl;
 mod diskarbitration;
 pub mod eightbit;
 /// Only on Darwin: nowhere else is there another CoreFoundation to meet.
 #[cfg(target_os = "macos")]
 pub mod foreign;
 mod fsevents;
-pub mod plist;
+mod literal;
+mod messageport;
+pub use darwin::plist;
 pub mod preferences;
 pub mod propertylist;
 pub mod runloop;
 mod send;
 mod socket;
+pub mod stream;
 pub mod string;
 pub mod sysconfig;
+mod systemversion;
 pub mod timezone;
 pub mod tzif;
 pub mod url;
 pub mod urlresource;
+pub mod uti;
 pub mod uuid;
 
 /// Install the classes this crate owns. Idempotent.
 pub fn bootstrap() {
-    objc::bootstrap();
-    string::class();
-    string::constant_class();
-    collections::array_class();
-    collections::set_class();
-    collections::dictionary_class();
-    collections::number_class();
-    collections::boolean_class();
-    collections::data_class();
-    url::class();
-    uuid::class();
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        objc::bootstrap();
+        string::class();
+        string::constant_class();
+        collections::array_class();
+        collections::set_class();
+        collections::dictionary_class();
+        collections::number_class();
+        collections::boolean_class();
+        collections::data_class();
+        url::class();
+        uuid::class();
+        stream::class();
+        // The class a Mac gives every CoreFoundation object that has no Foundation
+        // counterpart. A bridge looks it up by name to wrap such objects.
+        // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
+        // directly rather than from it.
+        base::abstract_class(c"__NSCFType", None);
+        literal::install();
+    });
 }
 
 exports::exports! {
     functions {
-        "CFRetain" => api::CFRetain,
-        "CFRelease" => api::CFRelease,
         "CFAutorelease" => api::CFAutorelease,
         "CFMakeCollectable" => api::CFMakeCollectable,
         "CFGetRetainCount" => api::CFGetRetainCount,
-        "CFGetTypeID" => api::CFGetTypeID,
         "CFCopyDescription" => api::CFCopyDescription,
         "CFShow" => api::CFShow,
-        "CFEqual" => api::CFEqual,
-        "CFHash" => api::CFHash,
         "CFAllocatorGetTypeID" => api::CFAllocatorGetTypeID,
         "CFAllocatorGetDefault" => api::CFAllocatorGetDefault,
         "CFAllocatorCreate" => api::CFAllocatorCreate,
-        "CFStringGetTypeID" => api::CFStringGetTypeID,
-        "CFStringCreateWithCString" => api::CFStringCreateWithCString,
         "CFStringCreateWithFileSystemRepresentation" => api::CFStringCreateWithFileSystemRepresentation,
         "CFStringCreateWithCStringNoCopy" => api::CFStringCreateWithCStringNoCopy,
         "CFStringCreateWithBytes" => api::CFStringCreateWithBytes,
@@ -72,11 +81,9 @@ exports::exports! {
         "CFStringCreateWithCharactersNoCopy" => api::CFStringCreateWithCharactersNoCopy,
         "CFStringCreateCopy" => api::CFStringCreateCopy,
         "CFStringCreateWithSubstring" => api::CFStringCreateWithSubstring,
-        "CFStringGetLength" => api::CFStringGetLength,
         "CFStringGetIntValue" => api::CFStringGetIntValue,
         "CFStringGetDoubleValue" => api::CFStringGetDoubleValue,
         "CFStringGetMaximumSizeForEncoding" => api::CFStringGetMaximumSizeForEncoding,
-        "CFStringGetCString" => api::CFStringGetCString,
         "CFStringGetCStringPtr" => api::CFStringGetCStringPtr,
         "CFStringGetBytes" => api::CFStringGetBytes,
         "CFStringCreateExternalRepresentation" => api::CFStringCreateExternalRepresentation,
@@ -88,6 +95,21 @@ exports::exports! {
         "CFCopyTypeIDDescription" => api::CFCopyTypeIDDescription,
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
+        "CFStringFind" => api::CFStringFind,
+        "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
+        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
+        "CFMachPortCreateRunLoopSource" => api::CFMachPortCreateRunLoopSource,
+        "CFMachPortInvalidate" => api::CFMachPortInvalidate,
+        "CFStringGetRangeOfCharacterClusterAtIndex"
+            => api::CFStringGetRangeOfCharacterClusterAtIndex,
+        "CFStringIsHyphenationAvailableForLocale" => api::CFStringIsHyphenationAvailableForLocale,
+        "CFStringGetHyphenationLocationBeforeIndex"
+            => api::CFStringGetHyphenationLocationBeforeIndex,
+        "CFStringGetRangeOfComposedCharactersAtIndex"
+            => api::CFStringGetRangeOfComposedCharactersAtIndex,
+        "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
+        "CFArrayGetValues" => api::CFArrayGetValues,
+        "CFDictionaryReplaceValue" => api::CFDictionaryReplaceValue,
         "CFStringCreateMutable" => api::CFStringCreateMutable,
         "CFStringCreateMutableCopy" => api::CFStringCreateMutableCopy,
         "CFStringUppercase" => api::CFStringUppercase,
@@ -109,51 +131,44 @@ exports::exports! {
         "CFStringGetFileSystemRepresentation" => api::CFStringGetFileSystemRepresentation,
         "CFStringGetMaximumSizeOfFileSystemRepresentation"
             => api::CFStringGetMaximumSizeOfFileSystemRepresentation,
-        "CFArrayGetTypeID" => api::CFArrayGetTypeID,
         "CFArrayCreate" => api::CFArrayCreate,
         "CFArrayApplyFunction" => api::CFArrayApplyFunction,
-        "CFArrayGetCount" => api::CFArrayGetCount,
-        "CFArrayGetValueAtIndex" => api::CFArrayGetValueAtIndex,
-        "CFArrayCreateMutable" => api::CFArrayCreateMutable,
-        "CFArrayAppendValue" => api::CFArrayAppendValue,
         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
         "CFArraySortValues" => api::CFArraySortValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
+        "CFArrayCreateMutableCopy" => api::CFArrayCreateMutableCopy,
+        "CFArraySetValueAtIndex" => api::CFArraySetValueAtIndex,
+        "CFArrayGetFirstIndexOfValue" => api::CFArrayGetFirstIndexOfValue,
         "CFArrayInsertValueAtIndex" => api::CFArrayInsertValueAtIndex,
         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
         "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,
         "CFSetGetTypeID" => api::CFSetGetTypeID,
         "CFSetApplyFunction" => api::CFSetApplyFunction,
         "CFSetGetCount" => api::CFSetGetCount,
+        "CFSetCreate" => api::CFSetCreate,
+        "CFSetCreateMutable" => api::CFSetCreateMutable,
+        "CFSetCreateCopy" => api::CFSetCreateCopy,
+        "CFSetCreateMutableCopy" => api::CFSetCreateMutableCopy,
+        "CFSetAddValue" => api::CFSetAddValue,
+        "CFSetRemoveValue" => api::CFSetRemoveValue,
+        "CFSetRemoveAllValues" => api::CFSetRemoveAllValues,
+        "CFSetContainsValue" => api::CFSetContainsValue,
+        "CFSetGetValue" => api::CFSetGetValue,
         "CFSetGetValues" => api::CFSetGetValues,
-        "CFDictionaryGetTypeID" => api::CFDictionaryGetTypeID,
         "CFDictionaryCreate" => api::CFDictionaryCreate,
-        "CFDictionaryGetCount" => api::CFDictionaryGetCount,
         "CFDictionaryGetCountOfKey" => api::CFDictionaryGetCountOfKey,
         "CFDictionaryCreateCopy" => api::CFDictionaryCreateCopy,
         "CFDictionaryCreateMutableCopy" => api::CFDictionaryCreateMutableCopy,
         "CFDictionaryApplyFunction" => api::CFDictionaryApplyFunction,
-        "CFDictionaryGetValue" => api::CFDictionaryGetValue,
         "CFDictionaryGetValueIfPresent" => api::CFDictionaryGetValueIfPresent,
         "CFDictionaryContainsKey" => api::CFDictionaryContainsKey,
         "CFDictionaryGetKeysAndValues" => api::CFDictionaryGetKeysAndValues,
-        "CFDictionaryCreateMutable" => api::CFDictionaryCreateMutable,
-        "CFDictionarySetValue" => api::CFDictionarySetValue,
         "CFDictionaryAddValue" => api::CFDictionaryAddValue,
-        "CFNumberGetTypeID" => api::CFNumberGetTypeID,
-        "CFBooleanGetTypeID" => api::CFBooleanGetTypeID,
-        "CFBooleanGetValue" => api::CFBooleanGetValue,
-        "CFNumberCreate" => api::CFNumberCreate,
-        "CFNumberGetValue" => api::CFNumberGetValue,
         "CFNumberGetType" => api::CFNumberGetType,
         "CFNumberIsFloatType" => api::CFNumberIsFloatType,
         "CFNumberGetByteSize" => api::CFNumberGetByteSize,
-        "CFDataGetTypeID" => api::CFDataGetTypeID,
-        "CFDataCreate" => api::CFDataCreate,
         "CFDataCreateWithBytesNoCopy" => api::CFDataCreateWithBytesNoCopy,
         "CFDataCreateCopy" => api::CFDataCreateCopy,
-        "CFDataGetLength" => api::CFDataGetLength,
-        "CFDataGetBytePtr" => api::CFDataGetBytePtr,
         "CFDataGetMutableBytePtr" => api::CFDataGetMutableBytePtr,
         "CFDataSetLength" => api::CFDataSetLength,
         "CFDataIncreaseLength" => api::CFDataIncreaseLength,
@@ -170,7 +185,10 @@ exports::exports! {
         "CFTimeZoneCopyDefault" => timezone::copy_default,
         "CFTimeZoneCopySystem" => timezone::copy_system,
         "CFTimeZoneCreateWithName" => timezone::create_with_name,
+        "CFTimeZoneCreateWithTimeIntervalFromGMT" => timezone::create_with_time_interval_from_gmt,
         "CFTimeZoneGetName" => timezone::get_name,
+        "CFTimeZoneGetSecondsFromGMT" => timezone::get_seconds_from_gmt,
+        "CFTimeZoneResetSystem" => timezone::reset_system,
         "CFURLCreateFromFSRef" => api::CFURLCreateFromFSRef,
         "CFURLGetFSRef" => api::CFURLGetFSRef,
         "CFURLCreateBookmarkData" => api::CFURLCreateBookmarkData,
@@ -210,6 +228,7 @@ exports::exports! {
         "CFRunLoopSourceIsValid" => api::CFRunLoopSourceIsValid,
         "CFRunLoopAddSource" => api::CFRunLoopAddSource,
         "CFRunLoopObserverCreate" => api::CFRunLoopObserverCreate,
+        "CFRunLoopObserverCreateWithHandler" => api::CFRunLoopObserverCreateWithHandler,
         "CFRunLoopObserverInvalidate" => api::CFRunLoopObserverInvalidate,
         "CFRunLoopObserverIsValid" => api::CFRunLoopObserverIsValid,
         "CFRunLoopObserverGetOrder" => api::CFRunLoopObserverGetOrder,
@@ -217,6 +236,14 @@ exports::exports! {
         "CFRunLoopRemoveObserver" => api::CFRunLoopRemoveObserver,
         "CFRunLoopContainsObserver" => api::CFRunLoopContainsObserver,
         "CFRunLoopAddCommonMode" => api::CFRunLoopAddCommonMode,
+        "CFMessagePortCreateLocal" => messageport::create_local,
+        "CFMessagePortCreateRemote" => messageport::create_remote,
+        "CFMessagePortCreateRunLoopSource" => messageport::create_run_loop_source,
+        "CFMessagePortInvalidate" => messageport::invalidate,
+        "CFMessagePortIsValid" => messageport::is_valid,
+        "CFMessagePortIsRemote" => messageport::is_remote,
+        "CFMessagePortGetName" => messageport::get_name,
+        "CFMessagePortSendRequest" => messageport::send_request,
         "CFSocketCreateWithNative" => socket::create_with_native,
         "CFSocketCreateRunLoopSource" => socket::create_run_loop_source,
         "CFSocketGetNative" => socket::get_native,
@@ -233,13 +260,17 @@ exports::exports! {
         "CFDataGetBytes" => api::CFDataGetBytes,
         "CFStringGetSystemEncoding" => api::CFStringGetSystemEncoding,
         "CFStringConvertWindowsCodepageToEncoding" => api::CFStringConvertWindowsCodepageToEncoding,
+        "CFStringConvertEncodingToNSStringEncoding" => api::CFStringConvertEncodingToNSStringEncoding,
+        "CFStringConvertNSStringEncodingToEncoding" => api::CFStringConvertNSStringEncodingToEncoding,
         "CFStringConvertIANACharSetNameToEncoding" => api::CFStringConvertIANACharSetNameToEncoding,
         "CFArrayContainsValue" => api::CFArrayContainsValue,
         "CFArrayAppendArray" => api::CFArrayAppendArray,
         "CFRunLoopRemoveSource" => api::CFRunLoopRemoveSource,
         "CFRunLoopContainsSource" => api::CFRunLoopContainsSource,
-        "CFAbsoluteTimeGetCurrent" => api::CFAbsoluteTimeGetCurrent,
         "CFRunLoopTimerCreate" => api::CFRunLoopTimerCreate,
+        "CFRunLoopTimerCreateWithHandler" => api::CFRunLoopTimerCreateWithHandler,
+        "CFRunLoopTimerGetTolerance" => api::CFRunLoopTimerGetTolerance,
+        "CFRunLoopTimerSetTolerance" => api::CFRunLoopTimerSetTolerance,
         "CFRunLoopTimerGetContext" => api::CFRunLoopTimerGetContext,
         "CFRunLoopAddTimer" => api::CFRunLoopAddTimer,
         "CFRunLoopRemoveTimer" => api::CFRunLoopRemoveTimer,
@@ -248,14 +279,38 @@ exports::exports! {
         "CFRunLoopGetNextTimerFireDate" => api::CFRunLoopGetNextTimerFireDate,
     }
     groups {
+        decl,
         calendar,
         preferences,
         propertylist,
         diskarbitration,
+        systemversion,
         fsevents,
         urlresource,
         sysconfig,
+        stream,
     }
+}
+
+/// `kCFAllocatorUseContext`.
+const ALLOCATOR_USE_CONTEXT: u64 = 0x03ab;
+
+/// The symbols this crate answers for that macOS exports from frameworks of
+/// their own: DiskArbitration, CoreServices' FSEvents and SystemConfiguration.
+pub fn foreign_symbols() -> Vec<String> {
+    let mut recording = exports::Recording::default();
+    diskarbitration::provide(&mut recording);
+    fsevents::provide(&mut recording);
+    sysconfig::provide(&mut recording);
+    let data = diskarbitration::data_symbols()
+        .into_iter()
+        .chain(sysconfig::data_symbols());
+    recording
+        .symbols()
+        .into_iter()
+        .map(String::from)
+        .chain(data.map(|(name, _)| name))
+        .collect()
 }
 
 /// The symbols that are **data**, as `(Mach-O name, address)`.
@@ -298,6 +353,15 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             base::global_cell("___NSDictionary0__", empty_dictionary as u64),
         ),
         (
+            // The empty literals themselves, where the two above point to them.
+            "___NSArray0__struct".to_string(),
+            empty_array as u64,
+        ),
+        (
+            "___NSDictionary0__struct".to_string(),
+            empty_dictionary as u64,
+        ),
+        (
             "___CFConstantStringClassReference".to_string(),
             objc::class::ptr(string::constant_class()) as usize as u64,
         ),
@@ -338,6 +402,12 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_kCFAllocatorDefault".to_string(),
         base::global_cell("_kCFAllocatorDefault", 0),
+    ));
+    // A marker `CFAllocatorCreate` reads as "allocate from the new context",
+    // not an allocator; its value is Apple's.
+    out.push((
+        "_kCFAllocatorUseContext".to_string(),
+        base::global_cell("_kCFAllocatorUseContext", ALLOCATOR_USE_CONTEXT),
     ));
     for (name, kind) in [
         (
@@ -444,6 +514,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     ));
     out.extend(preferences::data_symbols());
     out.extend(diskarbitration::data_symbols());
+    out.extend(systemversion::data_symbols());
     out.extend(urlresource::data_symbols());
     out.extend(sysconfig::data_symbols());
     out
@@ -480,6 +551,15 @@ static KEY_STRINGS: &[(&str, &str)] = &[
     (
         "_kCFBundleInfoDictionaryVersionKey",
         "CFBundleInfoDictionaryVersion",
+    ),
+    // Notification names observed at startup and posted by nothing here.
+    (
+        "_kCFLocaleCurrentLocaleDidChangeNotification",
+        "kCFLocaleCurrentLocaleDidChangeNotification",
+    ),
+    (
+        "_NSSystemTimeZoneDidChangeNotification",
+        "kCFTimeZoneSystemTimeZoneDidChangeNotification",
     ),
 ];
 
@@ -955,6 +1035,94 @@ mod tests {
         }
     }
 
+    /// Copies `units` into a CFString and runs `CFStringGetBytes` over all
+    /// of it into `room` bytes: the return, `usedBufLen`, and the bytes.
+    fn get_bytes(units: &[u16], encoding: u32, loss_byte: u8, room: usize) -> (i64, i64, Vec<u8>) {
+        bootstrap();
+        let mut buffer = vec![0u8; room];
+        let mut used = 0;
+        // SAFETY: a live buffer and out-parameter sized here.
+        unsafe {
+            let s = api::CFStringCreateWithCharacters(
+                std::ptr::null(),
+                units.as_ptr(),
+                units.len() as base::CFIndex,
+            );
+            let converted = api::CFStringGetBytes(
+                s,
+                0,
+                units.len() as base::CFIndex,
+                encoding,
+                loss_byte,
+                0,
+                buffer.as_mut_ptr(),
+                room as base::CFIndex,
+                &mut used,
+            );
+            api::CFRelease(s);
+            buffer.truncate(used as usize);
+            (converted as i64, used as i64, buffer)
+        }
+    }
+
+    #[test]
+    fn utf32_bytes_count_utf16_units() {
+        let units: Vec<u16> = "a\u{1F600}b".encode_utf16().collect();
+        let (converted, used, bytes) = get_bytes(&units, string::encoding::UTF32_LE, 0, 16);
+        assert_eq!(converted, 4, "a surrogate pair is two characters");
+        assert_eq!(used, 12);
+        let scalars: Vec<u8> = [0x61u32, 0x1F600, 0x62]
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        assert_eq!(bytes, scalars);
+    }
+
+    #[test]
+    fn utf32_bytes_truncate_after_a_whole_pair() {
+        let units: Vec<u16> = "a\u{1F600}b".encode_utf16().collect();
+        let (converted, used, _) = get_bytes(&units, string::encoding::UTF32_BE, 0, 11);
+        assert_eq!((converted, used), (3, 8));
+    }
+
+    #[test]
+    fn utf32_bytes_stop_at_an_unpaired_surrogate_without_a_loss_byte() {
+        let units = [u16::from(b'a'), 0xD83D, u16::from(b'b')];
+        let (converted, used, _) = get_bytes(&units, string::encoding::UTF32_LE, 0, 16);
+        assert_eq!((converted, used), (1, 4));
+    }
+
+    #[test]
+    fn utf32_bytes_write_the_loss_byte_for_an_unpaired_surrogate() {
+        let units = [u16::from(b'a'), 0xDE00, u16::from(b'b')];
+        let (converted, used, bytes) = get_bytes(&units, string::encoding::UTF32_LE, b'?', 16);
+        assert_eq!((converted, used), (3, 12));
+        assert_eq!(&bytes[4..8], &u32::from(b'?').to_le_bytes());
+    }
+
+    #[test]
+    fn a_c_string_with_a_non_bmp_character_fits_in_utf32() {
+        bootstrap();
+        let units: Vec<u16> = "a\u{1F600}b".encode_utf16().collect();
+        let mut buffer = [0 as std::ffi::c_char; 13];
+        // SAFETY: a live buffer sized here.
+        unsafe {
+            let s = api::CFStringCreateWithCharacters(
+                std::ptr::null(),
+                units.as_ptr(),
+                units.len() as base::CFIndex,
+            );
+            let ok = api::CFStringGetCString(
+                s,
+                buffer.as_mut_ptr(),
+                buffer.len() as base::CFIndex,
+                string::encoding::UTF32_LE,
+            );
+            api::CFRelease(s);
+            assert_eq!(ok, 1);
+        }
+    }
+
     /// `-UTF8String` has to answer for a wide string too, where
     /// `CFStringGetCStringPtr` correctly does not.
     #[test]
@@ -1048,7 +1216,7 @@ mod tests {
         let literal = Literal {
             isa: objc::class::ptr(string::constant_class()) as usize as u64,
             flags: 0x7c8,
-            str: bytes.as_ptr() as *const u8,
+            str: bytes.as_ptr().cast(),
             length: 14,
         };
         let object = &literal as *const Literal as CFTypeRef;
@@ -1059,8 +1227,8 @@ mod tests {
             assert_eq!(api::CFGetTypeID(object), api::CFStringGetTypeID());
             let ptr = api::CFStringGetCStringPtr(object, string::encoding::UTF8);
             assert_eq!(
-                ptr as *const u8,
-                bytes.as_ptr() as *const u8,
+                ptr.cast::<u8>(),
+                bytes.as_ptr().cast::<u8>(),
                 "not in place"
             );
 
@@ -1112,11 +1280,11 @@ mod tests {
 #[cfg(test)]
 mod collection_tests {
     use super::*;
-    use base::CFTypeRef;
+    use base::{CFIndex, CFTypeRef};
     use collections::number_type;
     use std::ffi::c_void;
 
-    fn number(kind: i32, value: i64) -> CFTypeRef {
+    fn number(kind: CFIndex, value: i64) -> CFTypeRef {
         // SAFETY: `value` outlives the call and is wider than any `kind` here.
         unsafe {
             api::CFNumberCreate(
@@ -1376,7 +1544,7 @@ mod collection_tests {
             let n = number(created, 0);
             // SAFETY: a number made above.
             unsafe {
-                assert_eq!(api::CFNumberGetType(n), reported as isize, "{created}");
+                assert_eq!(api::CFNumberGetType(n), reported, "{created}");
                 assert_eq!(api::CFNumberGetByteSize(n), size, "{created}");
                 api::CFRelease(n);
             }
@@ -1410,10 +1578,36 @@ mod collection_tests {
                     1
                 );
                 assert_eq!(read, expected);
-                assert_eq!(api::CFNumberGetType(object), number_type::CHAR as isize);
+                assert_eq!(api::CFNumberGetType(object), number_type::CHAR);
                 assert_eq!(api::CFNumberGetByteSize(object), 1);
                 assert_eq!(api::CFNumberIsFloatType(object), 0);
             }
+        }
+    }
+
+    /// A set with no callbacks compares its members by address, and keeps one
+    /// of each.
+    #[test]
+    fn a_mutable_set_keeps_one_of_each_member() {
+        bootstrap();
+        let (a, b) = (0x1000 as CFTypeRef, 0x2000 as CFTypeRef);
+        // SAFETY: a set this test owns, with no callbacks to call.
+        unsafe {
+            let set = api::CFSetCreateMutable(std::ptr::null(), 0, std::ptr::null());
+            api::CFSetAddValue(set, a);
+            api::CFSetAddValue(set, a);
+            api::CFSetAddValue(set, b);
+            assert_eq!(api::CFSetGetCount(set), 2);
+            assert_eq!(api::CFSetContainsValue(set, a), 1);
+            api::CFSetRemoveValue(set, a);
+            assert_eq!(api::CFSetContainsValue(set, a), 0);
+            assert_eq!(api::CFSetGetValue(set, b), b);
+            let copy = api::CFSetCreateCopy(std::ptr::null(), set);
+            api::CFSetRemoveAllValues(set);
+            assert_eq!(api::CFSetGetCount(set), 0);
+            assert_eq!(api::CFSetGetCount(copy), 1);
+            api::CFRelease(copy);
+            api::CFRelease(set);
         }
     }
 
@@ -1445,7 +1639,7 @@ mod collection_tests {
         // SAFETY: each is laid out as its class's instances are.
         unsafe {
             let int = &int as *const Integer as CFTypeRef;
-            assert_eq!(api::CFNumberGetType(int), number_type::SINT32 as isize);
+            assert_eq!(api::CFNumberGetType(int), number_type::SINT32);
             let mut read: i64 = 0;
             assert_eq!(
                 api::CFNumberGetValue(
@@ -1457,9 +1651,9 @@ mod collection_tests {
             );
             assert_eq!(read, -9);
             let unsigned = &unsigned as *const Integer as CFTypeRef;
-            assert_eq!(api::CFNumberGetType(unsigned), number_type::SINT64 as isize);
+            assert_eq!(api::CFNumberGetType(unsigned), number_type::SINT64);
             let real = &real as *const Double as CFTypeRef;
-            assert_eq!(api::CFNumberGetType(real), number_type::FLOAT64 as isize);
+            assert_eq!(api::CFNumberGetType(real), number_type::FLOAT64);
             assert_eq!(api::CFNumberIsFloatType(real), 1);
         }
     }

@@ -1,14 +1,14 @@
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::link::{BlockLinkConfig, BlockLinkEntry};
 use microlift::runtime::ThreadLinks;
 use static_init::dynamic;
 
+use crate::guest::{Guest, GuestContext, with_guest};
 use crate::stack::GuestStack;
 use crate::vm::VmError;
 
@@ -17,9 +17,11 @@ pub struct GuestThread {
     /// The host kernel's id, which builtin Mach ports identify on macOS.
     #[cfg(target_os = "macos")]
     tid: u64,
-    /// Address of the innermost live [`RegisterContext`] on this thread, or zero when
-    /// the thread is not inside guest code.
+    /// Address of the innermost live register context on this thread, of the type
+    /// [`crate::guest::arch`] says, or zero when the thread is not inside guest code.
     context: AtomicU64,
+    /// The host's handle, for [`forward_signal`].
+    pthread: libc::pthread_t,
     /// The guest stack, which is *not* the host stack this thread was created
     /// with - see [`crate::shims::machthread`] for why that matters to anything
     /// asking `pthread_get_stackaddr_np`.
@@ -28,13 +30,18 @@ pub struct GuestThread {
 
 impl GuestThread {
     /// The guest's registers, as far as this runtime can state them.
-    pub fn context(&self) -> Option<&RegisterContext> {
-        let at = self.context.load(Ordering::Acquire);
-        // SAFETY: non-zero means `call_with_stack` has published its own local
+    pub fn context(&self) -> Option<&dyn GuestContext> {
+        // SAFETY: non-null means `call_with_stack` has published its own local
         // and has not yet returned, so the context outlives this borrow. The
         // reader is either this thread or one that has suspended this one,
         // which is the only arrangement in which the value can be read at all.
-        (at != 0).then(|| unsafe { &*(at as *const RegisterContext) })
+        self.context_ptr().map(|ctx| unsafe { &*ctx })
+    }
+
+    /// Async-signal-safe.
+    fn context_ptr(&self) -> Option<*mut dyn GuestContext> {
+        let at = self.context.load(Ordering::Acquire);
+        (at != 0).then(|| with_guest!(C => at as usize as *mut C as *mut dyn GuestContext))
     }
 
     /// Where this thread's guest frames live.
@@ -143,6 +150,24 @@ pub fn by_tid(tid: i32) -> Option<&'static GuestThread> {
     None
 }
 
+/// The key is the kernel's id where threads have no Mach port.
+#[cfg(not(target_os = "macos"))]
+pub fn by_tid(tid: i32) -> Option<&'static GuestThread> {
+    by_key(tid as u32)
+}
+
+/// Pass Darwin's signal `signum` on to a guest thread, when the host gave it to a
+/// thread that is not one. Async-signal-safe.
+pub(crate) fn forward_signal(signum: i32) {
+    let guest = TABLE
+        .iter()
+        .find_map(|slot| by_key(slot.key.load(Ordering::Acquire)));
+    if let (Some(guest), Some(host)) = (guest, darwin::signal::signal_to_host(signum)) {
+        // SAFETY: a thread in the table has not ended.
+        unsafe { libc::pthread_kill(guest.pthread, host) };
+    }
+}
+
 /// Call `f` with the [`key`] of every registered guest thread.
 ///
 /// A thread that ends mid-walk is reported and then fails to suspend, which is the
@@ -170,17 +195,15 @@ pub(crate) fn break_links() {
     let Some(thread) = by_key(key()) else {
         return;
     };
-    let at = thread.context.load(Ordering::Acquire);
-    if at == 0 {
+    let Some(ctx) = thread.context_ptr() else {
         return;
-    }
-    // SAFETY: non-zero is the innermost live context on *this* thread, published by
-    // the entry below this frame, so it is valid and nothing else is writing it. A
-    // null table is the documented way to end a link chain - the next probe declines.
-    unsafe {
-        std::ptr::addr_of_mut!((*(at as *mut RegisterContext)).link_table)
-            .write_volatile(std::ptr::null_mut());
-    }
+    };
+    // SAFETY: the innermost live context on *this* thread, published by the entry below
+    // this frame, so it is valid and nothing else is writing it. A null table is the
+    // documented way to end a link chain - the next probe declines.
+    unsafe { (*ctx).set_link_table(std::ptr::null_mut()) };
+    // The reader is the translated code this may have interrupted.
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Everything about executing guest code that belongs to one host thread.
@@ -198,8 +221,9 @@ pub struct ThreadState {
     pub(crate) pending: RefCell<Option<VmError>>,
     /// Which entry into guest code is live on this thread.
     entry: Cell<u64>,
+    entries: crate::entry::Entries,
     /// Whether the call being serviced set `rip` itself instead of returning.
-    redirected: Cell<bool>,
+    redirected: Cell<Redirect>,
     /// Whether the import being serviced was reached by a **jump** rather than a call.
     entered_by_jump: Cell<bool>,
     /// The exception being unwound on this thread, if any.
@@ -212,6 +236,10 @@ pub struct ThreadState {
     /// Where this thread's indirect calls went last time. See
     /// [`crate::dispatch::IndirectCache`].
     indirect: crate::dispatch::IndirectCache,
+    signals: crate::siginfo::ThreadSignals,
+    /// Where a fault in the innermost entry into translated code returns to. See
+    /// [`crate::recover`].
+    pub(crate) landing: Cell<*mut crate::recover::Landing>,
 }
 
 impl ThreadState {
@@ -226,6 +254,8 @@ impl ThreadState {
                 tid
             },
             context: AtomicU64::new(0),
+            // SAFETY: names the calling thread.
+            pthread: unsafe { libc::pthread_self() },
             stack: stack.range(),
         });
         ThreadState {
@@ -235,26 +265,44 @@ impl ThreadState {
             depth: Cell::new(0),
             pending: RefCell::new(None),
             entry: Cell::new(0),
-            redirected: Cell::new(false),
+            entries: crate::entry::Entries::new(),
+            redirected: Cell::new(Redirect::None),
             entered_by_jump: Cell::new(false),
             unwinding: Cell::new(None),
             caught: RefCell::new(Vec::new()),
             code: CodeWindow::new(),
             indirect: crate::dispatch::IndirectCache::new(),
+            signals: crate::siginfo::ThreadSignals::new(),
+            landing: Cell::new(std::ptr::null_mut()),
         }
     }
 
     /// Publish `ctx` as this thread's live guest context, returning whatever
     /// was published before so a nested entry can restore it.
-    pub(crate) fn publish_context(&self, ctx: *mut RegisterContext) -> u64 {
+    pub(crate) fn publish_context<C: Guest>(&self, ctx: *mut C) -> u64 {
+        // Not a swap, which costs more: only this thread writes it, and a signal handler
+        // puts back what it found.
+        let previous = self.published.context.load(Ordering::Relaxed);
         self.published
             .context
-            .swap(ctx as usize as u64, Ordering::Release)
+            .store(ctx as usize as u64, Ordering::Release);
+        previous
     }
 
     /// Restore what [`ThreadState::publish_context`] displaced.
     pub(crate) fn restore_context(&self, previous: u64) {
         self.published.context.store(previous, Ordering::Release);
+    }
+
+    /// What [`publish_context`](Self::publish_context) last published, for a signal
+    /// handler that changes it.
+    pub(crate) fn context_ptr(&self) -> Option<*mut dyn GuestContext> {
+        self.published.context_ptr()
+    }
+
+    /// This thread's guest signals.
+    pub(crate) fn signals(&self) -> &crate::siginfo::ThreadSignals {
+        &self.signals
     }
 
     /// This thread's view of the code cache.
@@ -287,6 +335,11 @@ impl ThreadState {
         self.entry.set(previous);
     }
 
+    /// The entries live on this thread, for a jump out of the inner ones.
+    pub(crate) fn entries(&self) -> &crate::entry::Entries {
+        &self.entries
+    }
+
     /// The exception being unwound on this thread.
     pub(crate) fn in_flight(&self) -> Option<crate::unwind::InFlight> {
         self.unwinding.get()
@@ -313,15 +366,63 @@ impl ThreadState {
         self.caught.borrow_mut().pop()
     }
 
-    /// Record that the call being serviced transferred control rather than
-    /// returning: its `rip` is a destination, not a resume point.
-    pub(crate) fn redirect(&self) {
-        self.redirected.set(true);
+    /// Continue the guest at `target`, as if the import being serviced had been a jump
+    /// there.
+    #[inline]
+    pub(crate) fn transfer<C: GuestContext + ?Sized>(
+        &self,
+        ctx: &mut C,
+        target: u64,
+        mem: &mut dyn crate::abi::GuestMemory,
+    ) -> Result<(), machish::Error> {
+        if self.entered_by_jump() {
+            self.redirect();
+        } else {
+            let resume = ctx.pc();
+            self.push_call(ctx, resume, mem)?;
+            self.redirect_call();
+        }
+        ctx.set_pc(target);
+        // The stack pointer moved without an exit reporting it.
+        self.rsp.set(ctx.sp());
+        Ok(())
     }
 
-    /// Whether the last serviced call redirected, clearing the flag.
+    /// Make the guest code entered next return to `resume`, as the guest's own call
+    /// instruction would.
+    #[inline]
+    pub(crate) fn push_call<C: GuestContext + ?Sized>(
+        &self,
+        ctx: &mut C,
+        resume: u64,
+        mem: &mut dyn crate::abi::GuestMemory,
+    ) -> Result<(), machish::Error> {
+        match ctx.begin_call(resume) {
+            Some(slot) => self.store_return(slot, resume, mem),
+            None => Ok(()),
+        }
+    }
+
+    /// Record that the call being serviced transferred control rather than
+    /// returning: its PC is a destination, not a resume point.
+    pub(crate) fn redirect(&self) {
+        self.redirected.set(Redirect::Jump);
+    }
+
+    /// [`redirect`](Self::redirect) for one that pushed the resume point, so that the
+    /// destination returns to it.
+    pub(crate) fn redirect_call(&self) {
+        self.redirected.set(Redirect::Call);
+    }
+
+    /// How the last serviced call redirected, if it did, clearing the record.
+    pub(crate) fn take_redirect(&self) -> Redirect {
+        self.redirected.replace(Redirect::None)
+    }
+
+    /// Whether the last serviced call redirected, clearing the record.
     pub(crate) fn took_redirect(&self) -> bool {
-        self.redirected.replace(false)
+        self.take_redirect() != Redirect::None
     }
 
     /// Record how the import now being serviced was reached.
@@ -354,13 +455,30 @@ impl ThreadState {
         self.stack.range()
     }
 
+    /// Switched stacks need the regular guest memory check.
+    #[inline]
+    pub(crate) fn store_return(
+        &self,
+        rsp: u64,
+        resume: u64,
+        mem: &mut dyn crate::abi::GuestMemory,
+    ) -> Result<(), machish::Error> {
+        if self.stack.owns_word(rsp) {
+            // SAFETY: the entire word lies in this thread's identity-mapped stack.
+            unsafe { std::ptr::write_unaligned(rsp as *mut u64, resume.to_le()) };
+            Ok(())
+        } else {
+            mem.write(rsp, &resume.to_le_bytes())
+        }
+    }
+
     /// The guest stack pointer as of the last thing that moved it.
     ///
     /// For [`crate::fault`], which asks on a thread that is about to die and wants the
     /// answer without a borrow it could not take.
     pub fn live_rsp(&self) -> u64 {
         match self.published.context() {
-            Some(ctx) => ctx.rsp,
+            Some(ctx) => ctx.sp(),
             None => self.rsp.get(),
         }
     }
@@ -372,9 +490,19 @@ impl ThreadState {
     /// which is what
     /// [`ThreadLinks::resume_call_return`](microlift::runtime::ThreadLinks::resume_call_return)
     /// wants, and the only reader that needs it before the swap.
-    pub(crate) fn published_context(&self) -> Option<&RegisterContext> {
+    pub(crate) fn published_context(&self) -> Option<&dyn GuestContext> {
         self.published.context()
     }
+}
+
+/// How servicing a call moved the guest instead of returning to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Redirect {
+    /// It returned normally.
+    None,
+    Jump,
+    /// It pushed the resume point first, as a guest `CALL` does.
+    Call,
 }
 
 /// One thread's window onto the code cache, and the two tables lifted code reads.
@@ -464,7 +592,8 @@ fn rows() -> usize {
 /// computes and the slot [`CodeWindow::put`] writes are the same arithmetic
 /// rather than two copies of it.
 pub fn link_config() -> BlockLinkConfig {
-    #[dynamic]
+    // Not before `main`, which is what says what the guest is.
+    #[dynamic(lazy)]
     static CONFIG: BlockLinkConfig = {
         let config = BlockLinkConfig::new(rows() as u32).with_ways(ways());
         // Which of the two shapes of linking this process runs.
@@ -480,10 +609,13 @@ impl CodeWindow {
     fn new() -> Self {
         CodeWindow {
             slots: RefCell::new(vec![None; WINDOW].into_boxed_slice()),
-            links: UnsafeCell::new(ThreadLinks::new(
-                link_config(),
-                crate::jit::call_return_stack(),
-            )),
+            links: UnsafeCell::new({
+                let links = ThreadLinks::new(link_config(), crate::jit::call_return_stack());
+                match crate::jit::side_stack() {
+                    Some(config) => links.with_side_stack(config),
+                    None => links,
+                }
+            }),
             // Nothing retired before this thread existed can be in its tables.
             seen: Cell::new(crate::smc::logged()),
         }
@@ -509,9 +641,38 @@ impl CodeWindow {
     ///
     /// One call rather than a store per field, and microlift's own, so a field
     /// added to the pair is not a store this crate has to remember to add.
-    pub(crate) fn attach(&self, ctx: &mut RegisterContext) {
+    pub(crate) fn attach(&self, ctx: &mut dyn GuestContext) {
         // SAFETY: as `link_table`.
         unsafe { (*self.links.get()).attach(ctx) };
+    }
+
+    /// Start `ctx`'s side-stack pairs above `outer`'s.
+    pub(crate) fn resume_side_stack<'a>(
+        &self,
+        ctx: &mut (dyn GuestContext + 'a),
+        outer: Option<&(dyn GuestContext + 'a)>,
+    ) {
+        // SAFETY: as `link_table`.
+        unsafe { (*self.links.get()).resume_side_stack(ctx, outer) };
+    }
+
+    /// Record a call the runtime performed for the guest, which no region pushed a pair for.
+    pub(crate) fn note_call(&self, ctx: &mut dyn GuestContext) {
+        // SAFETY: as `put`; a region that called the host has published its top.
+        unsafe { (*self.links.get()).note_call(ctx) };
+    }
+
+    /// Record a return the runtime performed for the guest.
+    pub(crate) fn note_return(&self, ctx: &mut dyn GuestContext) {
+        // SAFETY: as `note_call`.
+        unsafe { (*self.links.get()).note_return(ctx) };
+    }
+
+    /// The address of this thread's link row for `pc`, or zero.
+    pub(crate) fn link_row(&self, pc: u64) -> u64 {
+        // SAFETY: as `put`; the row outlives the link, as the table is never reallocated.
+        let row = unsafe { (*self.links.get()).table().get(pc) };
+        row.map_or(0, |row| std::ptr::from_ref(row) as u64)
     }
 
     /// Drop every slot and row naming an address a write to guest code retired
@@ -522,6 +683,12 @@ impl CodeWindow {
             self.retract(&retired);
             self.seen.set(cursor);
         }
+    }
+
+    /// Whether [`catch_up`](Self::catch_up) has anything to do.
+    #[inline]
+    pub(crate) fn behind(&self) -> bool {
+        crate::smc::retracted_any(self.seen.get())
     }
 
     #[cold]
@@ -611,24 +778,39 @@ impl CodeWindow {
 /// JIT. A raw key has no such flag: the value stays readable until the thread ends.
 /// The destructor frees a *secondary* thread's stack, so a guest that spawns and joins
 /// in a loop does not accumulate an 8 MiB reservation per thread.
-#[dynamic]
-static KEY: libc::pthread_key_t = {
-    let mut key: libc::pthread_key_t = 0;
-    // SAFETY: `key` is a live local of the right type, and `release` matches
-    // the destructor signature libpthread calls it with.
-    let rc = unsafe { libc::pthread_key_create(&mut key, Some(release)) };
-    assert_eq!(
-        rc, 0,
-        "pthread_key_create failed; the runtime cannot run a guest thread"
-    );
-    key
-};
+///
+/// [`NO_KEY`] until one is made. Read around every call between host and guest, which a
+/// `#[dynamic]` checks at more cost.
+static KEY: AtomicU64 = AtomicU64::new(NO_KEY);
+
+/// Wider than any key, zero being a valid one on some hosts.
+const NO_KEY: u64 = u64::MAX;
+
+#[cold]
+fn make_key() -> libc::pthread_key_t {
+    static MADE: Once = Once::new();
+    MADE.call_once(|| {
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a live local of the right type, and `release` matches
+        // the destructor signature libpthread calls it with.
+        let rc = unsafe { libc::pthread_key_create(&mut key, Some(release)) };
+        assert_eq!(
+            rc, 0,
+            "pthread_key_create failed; the runtime cannot run a guest thread"
+        );
+        KEY.store(key as u64, Ordering::Release);
+    });
+    KEY.load(Ordering::Acquire) as libc::pthread_key_t
+}
 
 /// The pthread key `ThreadState` hangs off - not [`key`], which identifies the thread
 /// itself.
 #[inline(always)]
 fn tsd_key() -> libc::pthread_key_t {
-    *KEY
+    match KEY.load(Ordering::Acquire) {
+        NO_KEY => make_key(),
+        key => key as libc::pthread_key_t,
+    }
 }
 
 /// Free a finished thread's state. Never called on the main thread.
@@ -639,6 +821,8 @@ unsafe extern "C" fn release(value: *mut c_void) {
     // Unregistered first: after this the port may be reused by a thread created
     // later, and an entry naming a freed stack is worse than no entry.
     unregister(key());
+    #[cfg(not(target_os = "macos"))]
+    darwin::pthread::forget_stack();
     // SAFETY: the only thing ever stored under this key is a `Box::into_raw` of
     // a `ThreadState`, and libpthread calls this once, with the key cleared, so
     // the box is not reachable from anywhere else.
@@ -646,6 +830,7 @@ unsafe extern "C" fn release(value: *mut c_void) {
 }
 
 /// This thread's state, if it has entered guest code before.
+#[inline]
 pub fn current() -> Option<&'static ThreadState> {
     // SAFETY: reading a thread-specific value, which is null or the pointer
     // `install` stored. Dereferencing is sound because `release` is the only
@@ -656,6 +841,7 @@ pub fn current() -> Option<&'static ThreadState> {
 
 /// Give this thread `state`, replacing and freeing whatever it had.
 pub fn install(state: ThreadState) -> &'static ThreadState {
+    darwin::pthread::register_current();
     // Replacing rather than adding: a thread runs one guest at a time, and a
     // second `Vm` built on this thread is a new program, not a second stack for
     // the old one.
@@ -675,6 +861,10 @@ pub fn install(state: ThreadState) -> &'static ThreadState {
     // Registered under this thread's Mach port, which is how a collector on
     // another thread finds it.
     register(key(), Arc::clone(&state.published));
+    // Where there is no Mach port to ask by, the runtime's own libpthread answers.
+    #[cfg(not(target_os = "macos"))]
+    darwin::pthread::set_stack(state.published.stack());
+    crate::jit::enter_guest_memory_model();
     clear_errno();
     state
 }
@@ -760,16 +950,18 @@ pub struct GuestStart {
     pub arg: u64,
     /// Where the guest's frames go.
     pub stack: StackRequest,
+    qos: (u32, i32),
     /// Set by the new thread once its Darwin id is published. See [`spawn`].
     published: Arc<AtomicBool>,
 }
 
 impl GuestStart {
-    pub fn new(entry: u64, arg: u64, stack: StackRequest) -> Self {
+    pub fn new(entry: u64, arg: u64, stack: StackRequest, qos: (u32, i32)) -> Self {
         Self {
             entry,
             arg,
             stack,
+            qos,
             published: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -801,19 +993,33 @@ pub fn spawn(start: GuestStart, attr: &libc::pthread_attr_t) -> Result<libc::pth
     Ok(thread)
 }
 
+thread_local! {
+    /// Whether this thread's outermost frame is [`entry`], so that a guest
+    /// `pthread_exit` can end it by returning there.
+    static STARTED_HERE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether this runtime started this thread for the guest, rather than the
+/// host or the process's own start.
+pub fn started_here() -> bool {
+    STARTED_HERE.with(|started| started.get())
+}
+
 /// What libpthread calls on the new thread: install the guest state, then enter the
 /// guest.
 extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
+    STARTED_HERE.with(|started| started.set(true));
     // Unboxed before the guest runs, and the fields copied out, because the
-    // guest's start routine may call `pthread_exit` - which ends this thread
-    // from underneath these Rust frames without unwinding them. A `Box` still
-    // live at that moment is a leak once per thread that exits that way.
+    // guest's start routine may call `pthread_exit` - which, on a thread this
+    // runtime did not start, ends it from underneath these Rust frames. A `Box`
+    // still live at that moment is a leak once per thread that exits that way.
     // SAFETY: the pointer came from `Box::into_raw` in `spawn` and is handed to
     // exactly one thread, which is this one.
     let GuestStart {
         entry,
         arg,
         stack,
+        qos,
         published,
     } = *unsafe { Box::from_raw(raw as *mut GuestStart) };
 
@@ -821,7 +1027,9 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
     // handle the parent is about to be handed has to name a thread whose id the
     // registry already knows.
     darwin::pthread::publish_self();
+    darwin::pthread::apply_start_qos(qos.0, qos.1);
     published.store(true, Ordering::Release);
+    drop(published);
 
     // `sigaltstack` is per thread. Without one here, a fault whose cause has
     // already made this thread's stack unusable takes the report with it.
@@ -837,7 +1045,7 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
     }
 
     // SAFETY: `entry` is a thunk this runtime compiled - an arm64 function
-    // taking the guest's six integer argument registers and eight vector ones,
+    // taking the guest's integer argument registers and its eight vector ones,
     // of which a start routine reads the first. It stays mapped for the VM's
     // lifetime, which outlives every thread that can reach it. See
     // [`crate::thunk`].
@@ -846,6 +1054,7 @@ extern "C" fn entry(raw: *mut c_void) -> *mut c_void {
 }
 
 /// This thread's state, creating a default one if it has none.
+#[inline]
 pub fn ensure() -> Result<&'static ThreadState, VmError> {
     if let Some(existing) = current() {
         return Ok(existing);
@@ -856,6 +1065,25 @@ pub fn ensure() -> Result<&'static ThreadState, VmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_return_address_must_fit_entirely_on_the_owned_stack() {
+        let state = ThreadState::new(GuestStack::bare(THREAD_STACK).unwrap());
+        let stack = state.stack_range();
+        let mut empty = machish::memory::BufferSpace::new(0);
+        let resume = 0x1234_5678_9abc_def0;
+        state
+            .store_return(stack.end - 8, resume, &mut empty)
+            .unwrap();
+        // SAFETY: the last word is inside the mapping retained by state.
+        let word = unsafe { ((stack.end - 8) as *const u64).read_unaligned() };
+        assert_eq!(u64::from_le(word), resume);
+        for rsp in [stack.start - 1, stack.end - 7, u64::MAX] {
+            assert!(state.store_return(rsp, resume, &mut empty).is_err());
+        }
+        let supplied = GuestStack::supplied(stack.end, THREAD_STACK as u64);
+        assert!(!supplied.owns_word(stack.end - 8));
+    }
 
     /// The guard restores, rather than clearing.
     ///

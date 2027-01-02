@@ -1,6 +1,6 @@
 [package]
 name = "webkit"
-description = "Reimplementation of the WebKit framework over WebKitGTK"
+description = "Reimplementation of the WebKit framework over WebKitGTK, or the host's WebKit on macOS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,6 +16,9 @@ foundation.workspace = true
 libc.workspace = true
 sdl3.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+sha2.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
@@ -29,3 +32,6 @@ smithay = { version = "0.7", default-features = false, features = [
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
+
+[lints]
+workspace = true

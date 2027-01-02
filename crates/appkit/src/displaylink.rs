@@ -20,6 +20,8 @@ pub struct DisplayLink {
     range: FrameRateRange,
     paused: u8,
     invalidated: u8,
+    /// The media time the link's timer was last armed for.
+    due: f64,
 }
 
 /// `CAFrameRateRange`: three `float`s, which AAPCS64 passes and returns in
@@ -100,6 +102,19 @@ fn refresh_around(when: f64, interval: f64, last: f64) -> (f64, f64) {
     (shown, shown + interval)
 }
 
+/// When a link that began a call at `when` calls next: at the first refresh
+/// after that, on the same fixed grid as its stamps, as a vsync arriving while
+/// the main thread is busy leaves the link pending until the loop is free.
+/// Never before a refresh after `due`, the time it was armed for, so a call
+/// that the clock places a hair before its refresh is not called twice for it.
+fn next_call(when: f64, interval: f64, due: f64) -> f64 {
+    if !(interval.is_finite() && interval > 0.0) {
+        return when;
+    }
+    let first_after = ((when / interval).floor() + 1.0) * interval;
+    first_after.max(due + interval)
+}
+
 /// One turn of a link: stamp it and send the selector to the target.
 unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
     let object = info as Id;
@@ -117,14 +132,13 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
         let (shown, next) = refresh_around(when, interval, link.timestamp);
         link.timestamp = shown;
         link.target_timestamp = next;
-        // Due again at that refresh, not an interval after whenever the loop
-        // got round to this one: the lateness would otherwise add up, and the
-        // link would run slower than the display it stands for.
         if !link.timer.is_null() {
             // SAFETY: the `Arc` `schedule` leaked into the object, still held.
             let timer = unsafe { &*(link.timer as *const corefoundation::runloop::Timer) };
-            let wait = (next - when).max(0.0);
-            if wait.is_finite() {
+            let call = next_call(when, interval, link.due);
+            let wait = call - when;
+            if wait.is_finite() && wait >= 0.0 {
+                link.due = call;
                 timer.set_next(at + std::time::Duration::from_secs_f64(wait));
             }
         }
@@ -176,8 +190,24 @@ fn unschedule(object: Id) -> bool {
     true
 }
 
+/// Reschedule only if the interval between calls actually moved. Roblox sets
+/// the same frame rate range from every call of its link, hundreds of times a
+/// second, and a reschedule takes the timer off the loop and makes a new one.
+fn reschedule_if_changed(object: Id, before: f64) {
+    if interval_of(link_of(object)) != before {
+        reschedule(object);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESCHEDULES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A rate change takes effect on the next call, as it does for Apple's.
 fn reschedule(object: Id) {
+    #[cfg(test)]
+    RESCHEDULES.with(|n| n.set(n.get() + 1));
     // The run loop holds a reference to `object` while scheduled. Retain
     // across the removal so that a link whose only reference is the run
     // loop's is not deallocated before being re-scheduled.
@@ -235,7 +265,7 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn add_to_run_loop(receiver: Id, _sel: Sel, _run_loop: Id, _mode: Id) {
-    // One loop and one mode in this runtime: see `NSRunLoop`'s `addTimer:`.
+    // FIXME (ACCURACY): always the main loop's default mode, whichever is asked.
     schedule(receiver);
 }
 
@@ -288,8 +318,9 @@ unsafe extern "C" fn frame_interval(receiver: Id, _sel: Sel) -> isize {
 unsafe extern "C" fn set_frame_interval(receiver: Id, _sel: Sel, value: isize) {
     // Zero or less is not a rate; Apple's keeps the old one.
     if value >= 1 {
+        let before = interval_of(link_of(receiver));
         link_of(receiver).frame_interval = value;
-        reschedule(receiver);
+        reschedule_if_changed(receiver, before);
     }
 }
 
@@ -298,8 +329,9 @@ unsafe extern "C" fn preferred_frames_per_second(receiver: Id, _sel: Sel) -> isi
 }
 
 unsafe extern "C" fn set_preferred_frames_per_second(receiver: Id, _sel: Sel, value: isize) {
+    let before = interval_of(link_of(receiver));
     link_of(receiver).preferred_fps = value.max(0);
-    reschedule(receiver);
+    reschedule_if_changed(receiver, before);
 }
 
 unsafe extern "C" fn preferred_frame_rate_range(receiver: Id, _sel: Sel) -> FrameRateRange {
@@ -314,12 +346,13 @@ unsafe extern "C" fn set_preferred_frame_rate_range(
     range: FrameRateRange,
 ) {
     let link = link_of(receiver);
+    let before = interval_of(link);
     link.range = range;
     let rate = [range.preferred, range.maximum]
         .into_iter()
         .find(|r| r.is_finite() && *r > 0.0);
     link.preferred_fps = rate.map_or(0, |r| r.round() as isize);
-    reschedule(receiver);
+    reschedule_if_changed(receiver, before);
 }
 
 /// `+[UIScreen mainScreen]`.
@@ -428,6 +461,22 @@ mod tests {
     }
 
     #[test]
+    fn a_link_calls_at_the_first_refresh_after_its_call_began() {
+        let interval = 0.25;
+        // On time, and a frame that fits: the next refresh.
+        assert_eq!(next_call(10.0, interval, 10.0), 10.25);
+        assert_eq!(next_call(10.1, interval, 10.0), 10.25);
+        // Late by most of a refresh: still the next one, not the one after it.
+        assert_eq!(next_call(10.24, interval, 10.0), 10.25);
+        // Late past refreshes the busy loop missed: one call, at the next.
+        assert_eq!(next_call(10.6, interval, 10.0), 10.75);
+        // A clock reading a hair before the refresh it was armed for.
+        assert_eq!(next_call(9.999_999, interval, 10.0), 10.25);
+        // The first call, armed for nothing yet.
+        assert_eq!(next_call(10.1, interval, 0.0), 10.25);
+    }
+
+    #[test]
     fn a_degenerate_interval_does_not_panic() {
         for interval in [0.0, f64::NAN, f64::INFINITY, -1.0] {
             let (shown, next) = refresh_around(5.0, interval, 1.0);
@@ -531,5 +580,62 @@ mod tests {
 
         assert!(!link_of(link).timer.is_null());
         send(link, "invalidate");
+    }
+
+    /// Roblox sets the same rate from every call of its link. Only a rate
+    /// that moves the interval may rebuild the timer; the same one again
+    /// leaves it, so the loop is not rebuilt hundreds of times a second.
+    #[test]
+    fn setting_the_same_rate_again_keeps_the_timer() {
+        crate::bootstrap();
+        let target_class = corefoundation::base::register(
+            c"DisplayLinkSameRateTarget",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        let selector = objc::sel::get("tick:");
+        target_class.replace_method(selector, tick as *const c_void, c"v24@0:8@16");
+        let target = unsafe { corefoundation::base::allocate::<usize>(target_class) } as Id;
+        let screen = match crate::screen::screen_object(c"UIScreen", 0) {
+            s if !s.is_null() => s,
+            _ => return,
+        };
+        let make = objc::sel::get("displayLinkWithTarget:selector:");
+        let method = unsafe { objc::object::class_of(screen) }
+            .and_then(|c| c.method(make))
+            .unwrap();
+        let f: unsafe extern "C" fn(Id, Sel, Id, Sel) -> Id =
+            unsafe { std::mem::transmute(method.implementation()) };
+        let link = unsafe { f(screen, make, target, selector) };
+
+        let set_range = objc::sel::get("setPreferredFrameRateRange:");
+        let method = unsafe { objc::object::class_of(link) }
+            .and_then(|c| c.method(set_range))
+            .unwrap();
+        let set: unsafe extern "C" fn(Id, Sel, FrameRateRange) =
+            unsafe { std::mem::transmute(method.implementation()) };
+        // Below any display's refresh, so the interval follows the rate: a rate
+        // above the refresh is clamped to it and would change nothing.
+        let range = |preferred| FrameRateRange {
+            minimum: 10.0,
+            maximum: 30.0,
+            preferred,
+        };
+        let rebuilds = || RESCHEDULES.with(|n| n.get());
+
+        unsafe { set(link, set_range, range(30.0)) };
+        let after_first = rebuilds();
+        unsafe { set(link, set_range, range(30.0)) };
+        unsafe { set(link, set_range, range(30.0)) };
+        assert_eq!(rebuilds(), after_first, "the same rate rebuilt the timer");
+        unsafe { set(link, set_range, range(20.0)) };
+        assert_eq!(
+            rebuilds(),
+            after_first + 1,
+            "a new rate did not rebuild the timer"
+        );
+
+        objc::arc::release(link);
     }
 }

@@ -172,6 +172,16 @@ fn an_unsatisfied_import_names_itself_when_it_is_called() {
 }
 
 #[test]
+fn a_hot_send_still_reaches_what_the_runtime_would() {
+    let Some(path) = common::objc_hot_sends_fixture() else {
+        skip!("cannot build x86_64 Objective-C fixtures")
+    };
+    if agrees(&path, &[]).is_none() {
+        skip!("cannot run x86_64 binaries natively")
+    }
+}
+
+#[test]
 fn the_slow_import_policy_sends_the_same_messages() {
     let Some(path) = common::objc_messages_fixture("objc_messages_slow", &[]) else {
         skip!("cannot build x86_64 Objective-C fixtures")
@@ -214,6 +224,23 @@ fn a_guest_method_whose_encoding_is_undecidable_is_still_sent() {
     assert_eq!(out, expected, "stderr: {err}");
     assert_eq!(status, native_status, "stderr: {err}");
     assert!(out.contains("1.50 7 9 2.25\n"), "{out}");
+}
+
+#[test]
+fn a_host_imp_the_guest_was_handed_is_callable_directly() {
+    let Some(path) = common::objc_host_imp_fixture() else {
+        skip!("cannot build x86_64 Objective-C fixtures")
+    };
+    let Some((native_status, expected)) = common::run_native(&path) else {
+        skip!("cannot run x86_64 binaries natively")
+    };
+    let (status, out, err) = common::run_guest(&path, &[]);
+
+    assert_eq!(out, expected, "stderr: {err}");
+    assert_eq!(status, native_status, "stderr: {err}");
+    assert!(out.contains("abcdef 6\n"), "{out}");
+    assert!(out.contains("char e\n"), "{out}");
+    assert!(out.contains("rect 1.5 2.5 3.5 4.5\n"), "{out}");
 }
 
 #[test]
@@ -340,4 +367,38 @@ fn an_argument_after_a_memory_aggregate_reaches_the_method() {
     let (status, stdout, stderr) = common::run_guest(&path, &[]);
     assert_eq!(status, Some(0), "stderr: {stderr}");
     assert_eq!(stdout, "rect 1.5 2.5 30.5 40.5\noptions 1 owner 1\n");
+}
+
+/// A block can be a message's receiver, and the host runtime copying it runs the
+/// block's guest copy helper, so the send must still notice it is one.
+#[test]
+fn a_message_sent_to_a_block_copies_it_with_its_captures() {
+    const SRC: &str = r#"
+#import <Foundation/Foundation.h>
+#include <stdio.h>
+
+int main(void) {
+    __block int counter = 40;
+    NSObject *box = [NSObject new];
+    void (^stack)(void) = ^{ counter += 1; (void)box; };
+    void (^heap)(void) = [stack copy];
+    heap();
+    stack();
+    printf("counter %d\n", counter);
+    void (^again)(void) = [heap retain];
+    again();
+    printf("counter %d same %d\n", counter, again == heap);
+    [again release];
+    [heap release];
+    [box release];
+    return 0;
+}
+"#;
+    let Some(path) = common::build_objc("objc_block_receiver", SRC) else {
+        skip!("cannot build x86_64 Objective-C fixtures")
+    };
+    let Some(out) = agrees(&path, &[]) else {
+        skip!("cannot run x86_64 binaries natively")
+    };
+    assert_eq!(out, "counter 42\ncounter 43 same 1\n");
 }

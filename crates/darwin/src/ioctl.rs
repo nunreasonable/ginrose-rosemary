@@ -1,6 +1,6 @@
 /// Darwin's own request numbers, which the BSDs share: direction, size, group
 /// and number are encoded the same way and the tty group is the same group.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn request(request: u64) -> Option<libc::c_ulong> {
     Some(request as libc::c_ulong)
 }
@@ -10,7 +10,7 @@ pub unsafe extern "C" fn ioctl(fd: libc::c_int, request: u64, arg: usize) -> lib
     unsafe { libc::ioctl(fd, request as libc::c_ulong, arg) }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub fn request(request: u64) -> Option<libc::Ioctl> {
     // BSD encodes direction, size, group, and number while Linux's tty ioctls
     // use an unrelated numbering.  These payloads have identical layouts; a
@@ -59,13 +59,18 @@ pub unsafe extern "C" fn ioctl(fd: libc::c_int, guest_request: u64, arg: usize) 
 }
 
 #[cfg(not(target_os = "macos"))]
+crate::stack_args! {
+    darwin_ioctl = ioctl, 2, 1;
+}
+
+#[cfg(not(target_os = "macos"))]
 exports::exports! {
-    functions {
-        "ioctl" => ioctl,
+    functions in crate::library::SYSTEM_KERNEL {
+        "ioctl" => darwin_ioctl,
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
 

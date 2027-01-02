@@ -176,6 +176,37 @@ unsafe extern "C" fn count(receiver: Id, _sel: Sel) -> usize {
     get(receiver).iter().map(|(s, e)| e - s).sum()
 }
 
+unsafe extern "C" fn get_indexes(
+    receiver: Id,
+    _sel: Sel,
+    buffer: *mut usize,
+    max: usize,
+    range: *mut NSRange,
+) -> usize {
+    // SAFETY: the optional in/out range is writable for the call.
+    let range = unsafe { range.as_mut() };
+    let (start, end) = range.as_ref().map_or((0, NOT_FOUND), |r| {
+        (r.location, r.location.saturating_add(r.length))
+    });
+    let mut count = 0;
+    let mut next = start;
+    for index in get(receiver)
+        .into_iter()
+        .flat_map(|(a, b)| a.max(start)..b.min(end))
+        .take(max)
+    {
+        // SAFETY: the caller supplied room for max indexes.
+        unsafe { buffer.add(count).write(index) };
+        count += 1;
+        next = index + 1;
+    }
+    if let Some(r) = range {
+        r.location = next;
+        r.length = end - next;
+    }
+    count
+}
+
 unsafe extern "C" fn first_index(receiver: Id, _sel: Sel) -> usize {
     get(receiver).first().map_or(NOT_FOUND, |r| r.0)
 }
@@ -275,6 +306,12 @@ unsafe extern "C" fn is_equal(receiver: Id, sel: Sel, other: Id) -> u8 {
     }
 }
 
+/// `-hash`, equal for sets `-isEqual:` calls equal.
+unsafe extern "C" fn hash(receiver: Id, sel: Sel) -> usize {
+    // SAFETY: an index set.
+    unsafe { count(receiver, sel) }
+}
+
 unsafe extern "C" fn add_index(receiver: Id, _sel: Sel, index: usize) {
     change(receiver, |r| add_range(r, index, index.saturating_add(1)));
 }
@@ -362,6 +399,7 @@ pub(crate) fn install() {
         "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
         "mutableCopyWithZone:" => mutable_copy_with_zone, c"@24@0:8^v16";
         "count" => count, c"Q16@0:8";
+        "getIndexes:maxCount:inIndexRange:" => get_indexes, c"Q40@0:8^Q16Q24^{_NSRange=QQ}32";
         "firstIndex" => first_index, c"Q16@0:8";
         "lastIndex" => last_index, c"Q16@0:8";
         "indexGreaterThanIndex:" => index_greater_than, c"Q24@0:8Q16";
@@ -374,6 +412,7 @@ pub(crate) fn install() {
         "countOfIndexesInRange:" => count_in_range, c"Q32@0:8{_NSRange=QQ}16";
         "isEqualToIndexSet:" => is_equal_to_index_set, c"c24@0:8@16";
         "isEqual:" => is_equal, c"c24@0:8@16";
+        "hash" => hash, c"Q16@0:8";
     });
     methods!(mutable, {
         "addIndex:" => add_index, c"v24@0:8Q16";
@@ -385,6 +424,20 @@ pub(crate) fn install() {
         "removeAllIndexes" => remove_all_indexes, c"v16@0:8";
         "shiftIndexesStartingAtIndex:by:" => shift_indexes, c"v32@0:8Q16q24";
     });
+}
+
+/// The indexes `set` holds, in order, as half-open ranges.
+pub fn ranges_of(set: Id) -> Vec<(usize, usize)> {
+    get(set)
+}
+
+/// A new, autoreleased immutable set of `indexes`, which need not be sorted.
+pub fn from_indexes(indexes: &[usize]) -> Id {
+    let mut ranges = Ranges::new();
+    for &index in indexes {
+        add_range(&mut ranges, index, index.saturating_add(1));
+    }
+    make(c"NSIndexSet", ranges)
 }
 
 #[cfg(test)]
@@ -409,6 +462,32 @@ mod tests {
     }
 
     #[test]
+    fn bounded_index_reads_resume_after_the_last_copied_index() {
+        crate::bootstrap();
+        let set = from_indexes(&[1, 4, 5, 10, 12]);
+        let sel = objc::sel::get("getIndexes:maxCount:inIndexRange:");
+        let mut range = NSRange {
+            location: 2,
+            length: 10,
+        };
+        let mut out = [0; 2];
+        // SAFETY: each call supplies a writable two-index buffer and range.
+        unsafe {
+            assert_eq!(
+                get_indexes(set, sel, out.as_mut_ptr(), out.len(), &mut range),
+                2
+            );
+            assert_eq!(out, [4, 5]);
+            assert_eq!((range.location, range.length), (6, 6));
+            assert_eq!(
+                get_indexes(set, sel, out.as_mut_ptr(), out.len(), &mut range),
+                1
+            );
+            assert_eq!(out[0], 10);
+        }
+    }
+
+    #[test]
     fn neighbours_skip_gaps() {
         let r = vec![(1, 3), (7, 9)];
         assert_eq!(greater_or_equal(&r, 3), 7);
@@ -416,18 +495,4 @@ mod tests {
         assert_eq!(greater_or_equal(&r, 9), NOT_FOUND);
         assert_eq!(less_or_equal(&r, 0), NOT_FOUND);
     }
-}
-
-/// The indexes `set` holds, in order, as half-open ranges.
-pub(crate) fn ranges_of(set: Id) -> Vec<(usize, usize)> {
-    get(set)
-}
-
-/// A new, autoreleased immutable set of `indexes`, which need not be sorted.
-pub(crate) fn from_indexes(indexes: &[usize]) -> Id {
-    let mut ranges = Ranges::new();
-    for &index in indexes {
-        add_range(&mut ranges, index, index.saturating_add(1));
-    }
-    make(c"NSIndexSet", ranges)
 }

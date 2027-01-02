@@ -23,9 +23,16 @@ const CONFORMS: &[(&str, &[&str])] = &[
     ("public.data", &["public.item"]),
     ("public.directory", &["public.item"]),
     ("public.folder", &["public.directory"]),
+    ("public.volume", &["public.folder"]),
+    ("public.symlink", &["public.item"]),
     ("com.apple.package", &["public.directory"]),
     ("com.apple.bundle", &["public.directory"]),
+    ("com.apple.framework", &["com.apple.bundle"]),
     ("public.executable", &["public.item"]),
+    (
+        "public.unix-executable",
+        &["public.data", "public.executable"],
+    ),
     ("com.apple.application", &["public.executable"]),
     (
         "com.apple.application-bundle",
@@ -56,6 +63,19 @@ const CONFORMS: &[(&str, &[&str])] = &[
         "com.adobe.pdf",
         &["public.data", "public.composite-content"],
     ),
+    (
+        "public.audiovisual-content",
+        &["public.data", "public.content"],
+    ),
+    ("public.svg-image", &["public.image", "public.xml"]),
+    ("com.apple.internet-location", &["public.data"]),
+    ("com.microsoft.internet-shortcut", &["public.data"]),
+    ("public.audio", &["public.audiovisual-content"]),
+    ("public.mp3", &["public.audio"]),
+    ("public.movie", &["public.audiovisual-content"]),
+    ("public.mpeg-4", &["public.movie"]),
+    ("com.apple.m4v-video", &["public.movie"]),
+    ("com.apple.quicktime-movie", &["public.movie"]),
     ("public.archive", &["public.item"]),
     ("public.zip-archive", &["public.data", "public.archive"]),
 ];
@@ -88,6 +108,9 @@ const CONSTANTS: &[(&str, &str)] = &[
     ("_UTTypeBMP", "com.microsoft.bmp"),
     ("_UTTypePDF", "com.adobe.pdf"),
     ("_UTTypeZIP", "public.zip-archive"),
+    ("_UTTypeSVG", "public.svg-image"),
+    ("_UTTypeInternetLocation", "com.apple.internet-location"),
+    ("_UTTypeInternetShortcut", "com.microsoft.internet-shortcut"),
 ];
 
 #[repr(C)]
@@ -109,7 +132,9 @@ fn class() -> &'static Class {
 
 fn is_declared(identifier: &str) -> bool {
     CONFORMS.iter().any(|(id, _)| *id == identifier)
-        || crate::uti::TYPES.iter().any(|row| row.0 == identifier)
+        || corefoundation::uti::TYPES
+            .iter()
+            .any(|row| row.0 == identifier)
 }
 
 /// The one object for `identifier`, made on first use and never freed.
@@ -133,7 +158,7 @@ fn intern(identifier: &str) -> Id {
 /// The type for `identifier`, or nil for one that is neither declared nor
 /// dynamic.
 fn lookup(identifier: &str) -> Id {
-    match is_declared(identifier) || identifier.starts_with(crate::uti::DYNAMIC) {
+    match is_declared(identifier) || identifier.starts_with(corefoundation::uti::DYNAMIC) {
         true => intern(identifier),
         false => std::ptr::null_mut(),
     }
@@ -161,12 +186,33 @@ unsafe fn text(text: Id) -> Option<String> {
 }
 
 /// Whether `identifier` is `other` or reaches it through [`CONFORMS`].
-fn conforms(identifier: &str, other: &str) -> bool {
+pub(crate) fn conforms(identifier: &str, other: &str) -> bool {
     identifier == other
         || CONFORMS
             .iter()
             .find(|(id, _)| *id == identifier)
             .is_some_and(|(_, parents)| parents.iter().any(|parent| conforms(parent, other)))
+}
+
+/// The `UTType` for `identifier`, or nil for one that is neither declared nor
+/// dynamic, as `+typeWithIdentifier:` answers.
+pub fn with_identifier(identifier: &str) -> Id {
+    lookup(identifier)
+}
+
+/// The filename extensions of `identifier` and of the declared types that
+/// conform to it, or `None` for a type with no extension of its own, whose
+/// files cannot be told by name.
+pub fn filename_extensions(identifier: &str) -> Option<Vec<String>> {
+    let own = crate::uti::tag_for(identifier, crate::uti::FILENAME_EXTENSION)?;
+    let mut extensions = vec![own];
+    for row in corefoundation::uti::TYPES {
+        let extension = row.2.to_string();
+        if conforms(row.0, identifier) && !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    Some(extensions)
 }
 
 unsafe extern "C" fn type_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
@@ -244,7 +290,7 @@ unsafe extern "C" fn is_supertype_of_type(receiver: Id, sel: Sel, other: Id) -> 
 
 unsafe extern "C" fn is_dynamic(receiver: Id, _sel: Sel) -> u8 {
     // SAFETY: one of this module's types.
-    u8::from(unsafe { identifier_of(receiver) }.starts_with(crate::uti::DYNAMIC))
+    u8::from(unsafe { identifier_of(receiver) }.starts_with(corefoundation::uti::DYNAMIC))
 }
 
 unsafe extern "C" fn is_declared_type(receiver: Id, _sel: Sel) -> u8 {
@@ -357,5 +403,18 @@ mod tests {
         foundation::bootstrap();
         assert_eq!(lookup("public.vcard"), lookup("public.vcard"));
         assert!(lookup("org.example.undeclared").is_null());
+    }
+
+    #[test]
+    fn extensions_cover_a_type_and_its_subtypes() {
+        assert_eq!(
+            filename_extensions("public.plain-text"),
+            Some(vec!["txt".to_string()])
+        );
+        assert_eq!(
+            filename_extensions("dyn.rosemary.public.filename-extension.fbx"),
+            Some(vec!["fbx".to_string()])
+        );
+        assert_eq!(filename_extensions("public.image"), None);
     }
 }

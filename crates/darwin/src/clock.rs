@@ -1,7 +1,10 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use std::ffi::c_char;
+use std::ffi::c_int;
 use std::ffi::c_void;
+
+use crate::translation::DarwinTranslation;
 
 /// Darwin's 64-bit `struct timeval` from `<sys/_types/_timeval.h>`.
 ///
@@ -121,6 +124,104 @@ unsafe extern "C" fn lutimes(path: *const c_char, times: *const Timeval) -> i32 
     })
 }
 
+/// Darwin's `UTIME_NOW` and `UTIME_OMIT` from `<sys/stat.h>`; Linux spells
+/// them `(1 << 30) - 1` and `(1 << 30) - 2`.
+const DARWIN_UTIME_NOW: i64 = -1;
+const DARWIN_UTIME_OMIT: i64 = -2;
+
+/// Darwin's `AT_SYMLINK_NOFOLLOW`.
+const DARWIN_AT_SYMLINK_NOFOLLOW: c_int = 0x20;
+
+/// Convert the two guest timespecs into host-owned storage, translating the
+/// `UTIME_NOW` and `UTIME_OMIT` markers. Null keeps meaning "now" for both.
+unsafe fn timespecs(times: *const crate::stat::Timespec) -> Option<[libc::timespec; 2]> {
+    let host = |time: crate::stat::Timespec| {
+        let nsec = match time.nsec {
+            DARWIN_UTIME_NOW => libc::UTIME_NOW,
+            DARWIN_UTIME_OMIT => libc::UTIME_OMIT,
+            nsec => nsec,
+        };
+        libc::timespec {
+            tv_sec: time.sec,
+            tv_nsec: nsec,
+        }
+    };
+    (!times.is_null()).then(|| unsafe {
+        [
+            host(times.read_unaligned()),
+            host(times.add(1).read_unaligned()),
+        ]
+    })
+}
+
+/// `int utimensat(int fd, const char *path, const struct timespec[2], int flag)`
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string, `times` is null or two readable
+/// timespecs, and `dirfd` a directory descriptor or Darwin's `AT_FDCWD`.
+unsafe extern "C" fn utimensat(
+    dirfd: c_int,
+    path: *const c_char,
+    times: *const crate::stat::Timespec,
+    flag: c_int,
+) -> i32 {
+    if flag & !DARWIN_AT_SYMLINK_NOFOLLOW != 0 {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    let host_flag = if flag & DARWIN_AT_SYMLINK_NOFOLLOW != 0 {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
+    let dirfd = match dirfd {
+        crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
+        fd => fd,
+    };
+    let host = unsafe { timespecs(times) };
+    let times = host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr());
+    crate::stat::with_fallback_at(dirfd, path, |path| {
+        if !crate::stat::may_write_at(dirfd, path) {
+            return (-1, false);
+        }
+        let rc = unsafe { libc::utimensat(dirfd, path, times, host_flag) };
+        (rc, rc == 0)
+    })
+}
+
+/// Set the modification time of the guest's `path`, leaving its access time.
+pub fn set_modified(path: &std::ffi::CStr, time: crate::stat::Timespec) -> std::io::Result<()> {
+    let accessed = crate::stat::Timespec {
+        sec: 0,
+        nsec: DARWIN_UTIME_OMIT,
+    };
+    let times = [accessed, time];
+    // SAFETY: a NUL-terminated path and two readable timespecs.
+    let rc = unsafe {
+        utimensat(
+            crate::stat::DARWIN_AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            0,
+        )
+    };
+    match rc {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// `int futimens(int fd, const struct timespec[2])`
+///
+/// # Safety
+///
+/// `times` is null or two readable timespecs.
+unsafe extern "C" fn futimens(fd: c_int, times: *const crate::stat::Timespec) -> i32 {
+    let host = unsafe { timespecs(times) };
+    unsafe { libc::futimens(fd, host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr())) }
+}
+
 /// `int utime(const char *, const struct utimbuf *)`. Both `time_t` fields have
 /// the same layout on Darwin and this host; only the path needs translating.
 unsafe extern "C" fn utime(path: *const c_char, times: *const libc::utimbuf) -> i32 {
@@ -154,7 +255,7 @@ pub mod id {
 /// The host clocks the mapping picks from, named by the property being preserved
 /// rather than by the host's spelling - a host without `CLOCK_BOOTTIME` still has to
 /// answer, and answering with the nearest clock is what these names make explicit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod host {
     use libc::clockid_t;
 
@@ -165,14 +266,33 @@ mod host {
     pub const PROCESS_CPU: clockid_t = libc::CLOCK_PROCESS_CPUTIME_ID;
     pub const THREAD_CPU: clockid_t = libc::CLOCK_THREAD_CPUTIME_ID;
 
+    #[cfg(windows)]
+    pub use libc::clock;
+
+    #[cfg(not(windows))]
     unsafe extern "C" {
         pub fn clock() -> libc::clock_t;
     }
 }
 
-/// As above, for a host with no clock that counts a sleep and none that is coarse.
-/// Both fall back to plain monotonic, which differs only across a suspend.
-#[cfg(not(target_os = "linux"))]
+/// A Darwin host has the very clocks a guest names; Mach's two are these.
+#[cfg(target_os = "macos")]
+mod host {
+    use libc::clockid_t;
+
+    /// `mach_continuous_time`'s.
+    pub const WITH_SLEEP: clockid_t = libc::CLOCK_MONOTONIC_RAW;
+    /// `mach_absolute_time`'s.
+    pub const WITHOUT_SLEEP: clockid_t = libc::CLOCK_UPTIME_RAW;
+
+    unsafe extern "C" {
+        pub fn clock() -> libc::clock_t;
+    }
+}
+
+/// As for Linux, for a host with no clock that counts a sleep and none that is
+/// coarse. Both fall back to plain monotonic, which differs only across a suspend.
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod host {
     use libc::clockid_t;
 
@@ -188,10 +308,36 @@ mod host {
     }
 }
 
+/// The host clock `mach_absolute_time` reads, which stops across a sleep.
+pub const ABSOLUTE_TIME: libc::clockid_t = host::WITHOUT_SLEEP;
+/// The host clock `mach_continuous_time` reads, which counts a sleep.
+pub const CONTINUOUS_TIME: libc::clockid_t = host::WITH_SLEEP;
+
+/// The host clock a guest's `clockid_t` names, or `None` if it names none.
+///
+/// A Darwin host numbers the same clocks the same way, and each differs from the
+/// others there, so none is substituted. An unrecognised id is still refused.
+#[cfg(target_os = "macos")]
+fn translate(guest: id::clockid_t) -> Option<libc::clockid_t> {
+    matches!(
+        guest,
+        id::REALTIME
+            | id::MONOTONIC
+            | id::MONOTONIC_RAW
+            | id::MONOTONIC_RAW_APPROX
+            | id::UPTIME_RAW
+            | id::UPTIME_RAW_APPROX
+            | id::PROCESS_CPUTIME_ID
+            | id::THREAD_CPUTIME_ID
+    )
+    .then_some(guest as libc::clockid_t)
+}
+
 /// The host clock a guest's `clockid_t` names, or `None` if it names none.
 ///
 /// An unrecognised id is refused rather than passed through: the host's own numbering
 /// starts at zero too, so a wrong id is a *working* clock rather than an error.
+#[cfg(not(target_os = "macos"))]
 fn translate(guest: id::clockid_t) -> Option<libc::clockid_t> {
     Some(match guest {
         id::REALTIME => host::REALTIME,
@@ -304,8 +450,160 @@ unsafe extern "C" fn clock() -> u64 {
     unsafe { host::clock() as u64 }
 }
 
+/// Use this type to decorate a mutable pointer (ie from a header)
+/// that doesn't actually have safe mutability, but you want to convey
+/// what the source code specifies.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct Immutable<T> {
+    val: T,
+}
+
+impl<T> Immutable<T> {
+    pub const fn new(val: T) -> Self {
+        Self { val }
+    }
+
+    pub const fn get(&self) -> &T {
+        &self.val
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Tm {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: i64,
+    /// `char *` in the SDK, but it names a string the guest must not write.
+    zone: Immutable<*mut c_char>,
+}
+
+impl Tm {
+    const ZERO: Tm = Tm {
+        sec: 0,
+        min: 0,
+        hour: 0,
+        mday: 0,
+        mon: 0,
+        year: 0,
+        wday: 0,
+        yday: 0,
+        isdst: 0,
+        zone: Immutable::new(core::ptr::null_mut()),
+        gmtoff: 0,
+    };
+}
+
+impl DarwinTranslation<libc::tm> for Tm {
+    fn to_host(&self) -> libc::tm {
+        libc::tm {
+            tm_sec: self.sec,
+            tm_min: self.min,
+            tm_hour: self.hour,
+            tm_mday: self.mday,
+            tm_mon: self.mon,
+            tm_year: self.year,
+            tm_wday: self.wday,
+            tm_yday: self.yday,
+            tm_isdst: self.isdst,
+            tm_gmtoff: self.gmtoff as _,
+            tm_zone: *self.zone.get() as _,
+        }
+    }
+
+    fn from_host(host: &libc::tm) -> Self {
+        Self {
+            sec: host.tm_sec,
+            min: host.tm_min,
+            hour: host.tm_hour,
+            mday: host.tm_mday,
+            mon: host.tm_mon,
+            year: host.tm_year,
+            wday: host.tm_wday,
+            yday: host.tm_yday,
+            isdst: host.tm_isdst,
+            gmtoff: host.tm_gmtoff as i64,
+            zone: Immutable::new(host.tm_zone as *mut c_char),
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Tm>() == 56);
+    assert!(std::mem::offset_of!(Tm, gmtoff) == 40);
+    assert!(std::mem::offset_of!(Tm, zone) == 48);
+};
+
+/// The zone Darwin's `gmtime` names, where glibc's names "GMT".
+const UTC: &std::ffi::CStr = c"UTC";
+
+/// The broken-down UTC time of `*clock`, with Darwin's zone name.
+///
+/// # Safety
+///
+/// `clock` is readable.
+unsafe fn utc(clock: *const libc::time_t) -> Option<Tm> {
+    // SAFETY: an all-zero `struct tm` is a valid one to overwrite.
+    let mut host: libc::tm = unsafe { core::mem::zeroed() };
+    // SAFETY: the caller's obligation for `clock`; `host` is a live local.
+    if unsafe { libc::gmtime_r(clock, &mut host) }.is_null() {
+        return None;
+    }
+    Some(Tm {
+        zone: Immutable::new(UTC.as_ptr().cast_mut()),
+        ..Tm::from_host(&host)
+    })
+}
+
+/// `struct tm *gmtime_r(const time_t *, struct tm *)`
+///
+/// # Safety
+///
+/// `clock` is readable and `result` writable for one Darwin `struct tm`.
+unsafe extern "C" fn gmtime_r(clock: *const libc::time_t, result: *mut Tm) -> *mut Tm {
+    // SAFETY: the caller's obligation for `clock`.
+    let Some(tm) = (unsafe { utc(clock) }) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: the caller's obligation; guest memory need not be Rust-aligned.
+    unsafe { result.write_unaligned(tm) };
+    result
+}
+
+// Darwin keeps `gmtime`'s result per thread rather than in one static shared
+// with the host's own `gmtime` and `localtime`.
+thread_local! {
+    static GMTIME: core::cell::UnsafeCell<Tm> = const { core::cell::UnsafeCell::new(Tm::ZERO) };
+}
+
+/// `struct tm *gmtime(const time_t *)`
+///
+/// # Safety
+///
+/// `clock` is readable.
+unsafe extern "C" fn gmtime(clock: *const libc::time_t) -> *mut Tm {
+    // SAFETY: the caller's obligation for `clock`.
+    let Some(tm) = (unsafe { utc(clock) }) else {
+        return core::ptr::null_mut();
+    };
+    let slot = GMTIME.with(core::cell::UnsafeCell::get);
+    // SAFETY: this thread's own buffer, which lives as long as the thread.
+    unsafe { slot.write(tm) };
+    slot
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
+        "gmtime" => gmtime,
+        "gmtime_r" => gmtime_r,
         "clock_gettime" => gettime,
         "clock_getres" => getres,
         "clock_settime" => settime,
@@ -314,16 +612,135 @@ exports::exports! {
         "time" => time,
         "gettimeofday" => gettimeofday,
         "utime" => utime,
-        "utimes" => utimes,
-        "futimes" => futimes,
         "lutimes" => lutimes,
         "settimeofday" => settimeofday,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
+        "utimes" => utimes,
+        "futimes" => futimes,
+        "utimensat" => utimensat,
+        "futimens" => futimens,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(test: &str) -> std::path::PathBuf {
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-clock-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        dir
+    }
+
+    fn c_path(path: &std::path::Path) -> std::ffi::CString {
+        use libc::os::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes()).expect("no NUL")
+    }
+
+    fn mtime(path: &std::path::Path) -> i64 {
+        use libc::os::fs::MetadataExt;
+        libc::os::fs::symlink_metadata(path)
+            .expect("a file")
+            .mtime()
+    }
+
+    #[test]
+    fn utimensat_sets_a_symlinks_own_time_with_darwins_nofollow() {
+        let dir = scratch("utimensat-nofollow");
+        // The target does not exist, as `tar` restores a link before its file.
+        libc::os::fs::symlink("missing", dir.join("link")).expect("a symlink");
+        let link = c_path(&dir.join("link"));
+        let at = crate::stat::Timespec {
+            sec: 1_000_000,
+            nsec: 0,
+        };
+        let times = [at, at];
+        // SAFETY: a NUL-terminated path and two timespecs.
+        let rc = unsafe {
+            utimensat(
+                crate::stat::DARWIN_AT_FDCWD,
+                link.as_ptr(),
+                times.as_ptr(),
+                DARWIN_AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(rc, 0, "utimensat: {}", std::io::Error::last_os_error());
+        assert_eq!(mtime(&dir.join("link")), 1_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn futimens_leaves_an_omitted_time_alone() {
+        let dir = scratch("futimens-omit");
+        let path = dir.join("file");
+        std::fs::write(&path, b"x").expect("a file");
+        let file = std::fs::File::open(&path).expect("an open file");
+        let set = crate::stat::Timespec {
+            sec: 2_000_000,
+            nsec: 0,
+        };
+        let omit = crate::stat::Timespec {
+            sec: 0,
+            nsec: DARWIN_UTIME_OMIT,
+        };
+        use libc::os::fd::AsRawFd;
+        // SAFETY: a live descriptor and two timespecs.
+        unsafe {
+            assert_eq!(futimens(file.as_raw_fd(), [set, set].as_ptr()), 0);
+            assert_eq!(futimens(file.as_raw_fd(), [set, omit].as_ptr()), 0);
+        }
+        assert_eq!(mtime(&path), 2_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gmtime_names_its_zone_utc() {
+        let epoch: libc::time_t = 0;
+        let mut tm = Tm::ZERO;
+        let mut text = [0 as c_char; 16];
+        // SAFETY: a readable time, a writable `struct tm` and a sized buffer.
+        unsafe {
+            assert!(!gmtime_r(&epoch, &mut tm).is_null());
+            let host = tm.to_host();
+            let n = libc::strftime(text.as_mut_ptr(), text.len(), c"%Z %Y".as_ptr(), &host);
+            assert_eq!(
+                &std::ffi::CStr::from_ptr(text.as_ptr()).to_bytes()[..n],
+                b"UTC 1970"
+            );
+            let zone = *(*gmtime(&epoch)).zone.get();
+            assert_eq!(std::ffi::CStr::from_ptr(zone), UTC);
+        }
+    }
+
+    #[test]
+    fn gmtime_leaves_the_host_static_alone() {
+        let epoch: libc::time_t = 0;
+        // SAFETY: a readable time; the host's static is only read here.
+        unsafe {
+            let host = libc::gmtime(&epoch);
+            let zone = (*host).tm_zone;
+            let guest = gmtime(&epoch);
+            assert_ne!(guest as usize, host as usize);
+            assert_eq!((*host).tm_zone, zone);
+        }
+    }
+
+    #[test]
+    fn gmtime_keeps_a_buffer_per_thread() {
+        let epoch: libc::time_t = 0;
+        // SAFETY: a readable time.
+        let here = unsafe { gmtime(&epoch) } as usize;
+        // SAFETY: a readable time.
+        let there = std::thread::spawn(move || unsafe { (*gmtime(&86_400)).yday })
+            .join()
+            .expect("the thread");
+        assert_eq!(there, 1);
+        // SAFETY: this thread's buffer is still live.
+        assert_eq!(unsafe { (*(here as *const Tm)).yday }, 0);
+    }
 
     #[test]
     fn time_answers_and_stores_the_same_second() {
@@ -337,7 +754,7 @@ mod tests {
 
     #[test]
     fn utime_sets_both_times() {
-        let path = std::env::temp_dir().join(format!("rosemary-utime-{}", std::process::id()));
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-utime-{}", std::process::id()));
         std::fs::write(&path, b"x").expect("a file");
         let name = std::ffi::CString::new(path.to_str().expect("utf-8")).expect("no NUL");
         let times = libc::utimbuf {
@@ -346,7 +763,7 @@ mod tests {
         };
         // SAFETY: a NUL-terminated path and a live `utimbuf`.
         assert_eq!(unsafe { utime(name.as_ptr(), &times) }, 0);
-        let modified = std::fs::metadata(&path)
+        let modified = libc::os::fs::metadata(&path)
             .expect("metadata")
             .modified()
             .expect("mtime");
@@ -368,7 +785,7 @@ mod tests {
     /// The collision this module exists for: Darwin's monotonic id is the host's
     /// coarse monotonic, so the mapping must not be the identity.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn darwin_monotonic_is_not_the_host_s_number() {
         assert_eq!(id::MONOTONIC, libc::CLOCK_MONOTONIC_COARSE as id::clockid_t);
         assert_eq!(translate(id::MONOTONIC), Some(libc::CLOCK_BOOTTIME));
@@ -392,6 +809,24 @@ mod tests {
         assert_eq!(unsafe { settime(id::MONOTONIC, core::ptr::null()) }, -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
         crate::errno::set(0);
+    }
+
+    /// Its own clocks differ from one another, so none may stand in for another.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_darwin_host_answers_each_clock_itself() {
+        for clock in [
+            id::REALTIME,
+            id::MONOTONIC,
+            id::MONOTONIC_RAW,
+            id::MONOTONIC_RAW_APPROX,
+            id::UPTIME_RAW,
+            id::UPTIME_RAW_APPROX,
+            id::PROCESS_CPUTIME_ID,
+            id::THREAD_CPUTIME_ID,
+        ] {
+            assert_eq!(translate(clock), Some(clock as libc::clockid_t));
+        }
     }
 
     #[test]

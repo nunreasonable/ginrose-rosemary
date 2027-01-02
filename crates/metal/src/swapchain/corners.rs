@@ -5,7 +5,8 @@
 //! row below the chrome is given full alpha, and the bottom corners are then
 //! scaled by how much of each pixel lies inside the rounding - the same
 //! coverage `chrome::corners` gives the store on the CPU. The top corners come
-//! already cut, in the chrome's own pixels.
+//! already cut, in the chrome's own pixels. A window the program made
+//! non-opaque keeps all of its alpha instead.
 //!
 //! This is a compute pass because nothing a transfer can do touches one
 //! channel or blends. It reads the composite and writes a second image rather
@@ -41,8 +42,17 @@ pub(super) struct Shape {
 
 impl Shape {
     /// `window`'s shape at `width` by `height`, from its chrome as last
-    /// painted. A window with none yet is sealed whole and square.
+    /// painted. A window with none yet is sealed whole and square; one the
+    /// guest made non-opaque keeps all of its alpha.
     pub(super) fn of(window: sdl3::Window, width: u32, height: u32) -> Self {
+        if appkit::window::shows_guest_alpha(window) {
+            return Self {
+                width,
+                height,
+                top: height,
+                radius: 0.0,
+            };
+        }
         let chrome = appkit::decor::pixels(window);
         Self {
             width,
@@ -115,7 +125,7 @@ impl Corners {
             .layout(*pipeline_layout);
         // SAFETY: every borrowed structure lives across the call.
         let pipeline =
-            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
+            unsafe { device.create_compute_pipelines(gpu.pipeline_cache(), &[info], None) };
         // SAFETY: a pipeline keeps nothing of the module it was made from.
         unsafe { device.destroy_shader_module(module, None) };
         let pipeline = pipeline

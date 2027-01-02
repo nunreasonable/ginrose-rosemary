@@ -1,7 +1,7 @@
-use std::ffi::OsString;
+use libc::os::fd::AsRawFd;
+use libc::os::net::{UnixListener, UnixStream};
+use std::ffi::{CStr, OsString};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,8 @@ const OUTSIDER_GRACE: Duration = Duration::from_secs(3);
 const LAUNCHD_GRACE: Duration = Duration::from_secs(30);
 /// How long what is left once launchd is gone has before SIGKILL.
 const DRAIN_GRACE: Duration = Duration::from_secs(3);
+/// How long a new server waits for whoever holds the lock to listen or let go.
+const HANDOVER: Duration = Duration::from_secs(5);
 
 /// The prefix's launchd, which the server starts before any guest runs.
 pub struct Init {
@@ -64,11 +66,17 @@ pub fn run(options: &Options) -> io::Result<Outcome> {
         .truncate(false)
         .write(true)
         .open(location::lock_in(&options.directory))?;
-    // SAFETY: a valid descriptor this function owns for as long as it serves.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Ok(Outcome::AlreadyRunning);
-    }
     let socket = location::socket_in(&options.directory);
+    let deadline = Instant::now() + HANDOVER;
+    // SAFETY: a valid descriptor this function owns for as long as it serves.
+    while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        // A holder that does not listen may be on its way out, and leaving the
+        // prefix to it would leave the prefix without a server.
+        if UnixStream::connect(&socket).is_ok() || Instant::now() >= deadline {
+            return Ok(Outcome::AlreadyRunning);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The lock is held, so a socket file still here is a dead server's.
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
@@ -85,8 +93,8 @@ struct Shared {
     /// Work queued for guests. When both locks are held, this one is taken
     /// first: a mailbox asks the registry whether its guest still lives.
     mailboxes: Mailboxes,
-    /// Open connections that are not launchd's or its descendants'. A
-    /// connection counts until it checks in as one of those.
+    /// Open connections that are not launchd's or its services'. A connection
+    /// counts until it checks in as one of those.
     users: Mutex<usize>,
     /// When the last user connection closed, while none is open.
     idle_since: Mutex<Option<Instant>>,
@@ -417,7 +425,7 @@ fn wait_readable(listener: &UnixListener, timeout: Duration) {
 #[derive(Default)]
 struct Connection {
     checked_in: Option<i32>,
-    /// The peer is launchd or one of its descendants.
+    /// The peer is launchd or one of its services.
     system: bool,
     /// The host pid whose work this connection fetches, once it said `Serve`.
     serving: Option<i32>,
@@ -481,6 +489,9 @@ fn answer(
             Some(pid) => Reply::Credentials(shared.registry().change(pid, &change)),
             None => Reply::Refused("ids are changed by their own process".into()),
         },
+        Request::Shutdown if starnix::sandbox::confined(peer_pid) => {
+            Reply::Refused("the server is not stopped from inside a sandbox".into())
+        }
         Request::Shutdown => {
             shared.shutdown.store(true, Ordering::Relaxed);
             Reply::Done
@@ -494,6 +505,9 @@ fn answer(
                     "pid {} launched from pid {peer_pid}",
                     application.pid
                 ));
+            }
+            if !starnix::sandbox::allows(peer_pid, LAUNCH_OPERATION, None) {
+                return Reply::Refused("the sandbox allows no launch of an application".into());
             }
             match starnix::process::identity(application.pid) {
                 Some(identity) => {
@@ -509,12 +523,15 @@ fn answer(
             if !is_guest(peer_pid, state, shared) {
                 return Reply::Refused("tasks are asked about by guests".into());
             }
+            if !reaches(peer_pid, shared.registry().host_pid(pid)) {
+                return Reply::Refused("the sandbox keeps this task out of reach".into());
+            }
             settle_system(peer_pid, state, shared);
             Reply::Task(perform(shared, pid, image, op))
         }
         Request::Regions { pid, image } => {
             let host = shared.registry().host_pid(pid);
-            if !shared.alive(host, image) {
+            if !shared.alive(host, image) || !reaches(peer_pid, host) {
                 return Reply::Regions(None);
             }
             Reply::Regions(starnix::process::regions_of(host).ok())
@@ -547,6 +564,19 @@ fn answer(
             None => Reply::Refused("work is completed on a service connection".into()),
         },
     }
+}
+
+/// The sandbox operation of starting an application through Launch Services.
+const LAUNCH_OPERATION: &CStr = c"lsopen";
+/// That of getting a right to another process's task.
+const TASK_OPERATION: &CStr = c"mach-priv-task-port";
+
+/// Whether the peer's sandbox lets it work on the task `target`.
+///
+/// FIXME (ACCURACY): on a Mac a right to a task that another process sent it
+/// is enough; this does not know how the peer came by the right, and refuses.
+fn reaches(peer: i32, target: i32) -> bool {
+    peer == target || starnix::sandbox::allows(peer, TASK_OPERATION, None)
 }
 
 /// Whether the peer is a guest: one that checked in on this connection, or a
@@ -630,7 +660,10 @@ fn check_in(
     shared.mailboxes.open(pid, image, serviceable);
     if !system && shared.stopping.load(Ordering::Relaxed) {
         shared.registry().forget(pid);
-        return Reply::Refused("the prefix is shutting down".into());
+        return match shared.shutdown.load(Ordering::Relaxed) {
+            true => Reply::Refused("the prefix is shutting down".into()),
+            false => Reply::Leaving,
+        };
     }
     state.checked_in = Some(pid);
     if system && !state.system {

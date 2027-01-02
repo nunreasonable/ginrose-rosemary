@@ -1,10 +1,14 @@
 use std::ffi::c_void;
 
+use corefoundation::{plist::Value, preferences};
 use foundation::geometry::{CGFloat, NSPoint, NSRect, NSSize};
 use objc::object::Id;
 use objc::sel::Sel;
 
-use crate::define::{class_methods, methods};
+use crate::{
+    define::{class_methods, methods},
+    status::send_rect_stret,
+};
 
 #[repr(C)]
 pub struct Window {
@@ -24,6 +28,8 @@ pub struct Window {
     /// `NSWindowCollectionBehavior`, which a program reads back to decide
     /// whether it may go full screen.
     collection_behavior: usize,
+    /// `NSWindowAnimationBehavior`, how the window is ordered in and out.
+    animation_behavior: isize,
     /// Weak: a responder freed while it has focus must not leave this dangling.
     first_responder: Id,
     /// `-initialFirstResponder`, a nib outlet and so weak, not retained: made
@@ -56,14 +62,16 @@ pub struct Window {
     /// Guest confinement is measured in AppKit coordinates, not SDL coordinates.
     mouse_confinement: NSRect,
     miniaturized: usize,
-    /// `-representedFilename`, an owned `NSString` or null for the empty
-    /// string AppKit answers before one is set.
-    represented_filename: Id,
+    /// `-representedURL`, an owned `NSURL` or null. `-representedFilename` is
+    /// its path, as AppKit keeps the two as one property.
+    represented_url: Id,
     /// `NSPanel`'s `-becomesKeyOnlyIfNeeded`. A panel's field, kept in the
     /// window body because `NSPanel` adds no storage of its own here - every
     /// panel *is* one of these - and one word costs less than a side table
     /// keyed by address.
     becomes_key_only_if_needed: usize,
+    /// `NSPanel`'s `-worksWhenModal`, kept here for the same reason.
+    works_when_modal: usize,
     /// `-setAlphaValue:`, with [`Window::alpha_set`] saying whether it was ever
     /// given one - a fresh window is fully opaque, and zero is a legal alpha, so
     /// the field cannot carry its own default.
@@ -83,12 +91,21 @@ pub struct Window {
     /// request, so what a guest asked for is not readable back from the window
     /// system - and it is what a window remade as a popup has to be placed at.
     requested: NSRect,
-    /// Nonzero from a `-setFrame:` until SDL reports the window's new size.
+    /// When a `-setFrame:` asked for a size SDL has yet to report, as
+    /// `media_time`, or zero.
     /// SDL answers the old size in between, and AppKit's frame and content
     /// view already have the new one: a program reads them back at once.
-    size_pending: usize,
+    size_pending: f64,
     /// `-setTitlebarAppearsTransparent:`.
     titlebar_transparent: usize,
+    /// `-setOpaque:`, stored inverted so that zero is AppKit's `YES`.
+    transparent: usize,
+    /// Nonzero when the window answered no to `-isOpaque`, which a subclass
+    /// may override rather than call `-setOpaque:`.
+    translucent: usize,
+    /// What a subclass's own `-backgroundColor` answered, retained, or null
+    /// when it does not override the method.
+    answered_background: Id,
     /// `-setTitleVisibility:`, `NSWindowTitleHidden` being 1.
     title_visibility: isize,
     /// `-windowController`, not retained: the controller owns the window.
@@ -100,12 +117,20 @@ pub struct Window {
     /// When this window was last ordered front, from [`ORDERED`]: the stacking
     /// order, which creation order is not.
     ordered: u64,
-    /// The view the content view and the titlebar accessories share, retained,
-    /// made when the first accessory is added; null until then. It is what
-    /// AppKit's `NSThemeFrame` is to the content view: its superview.
+    /// The content view's superview, retained, as AppKit's `NSThemeFrame`
+    /// is; the titlebar accessories are its subviews too.
     frame_view: Id,
+    /// `-standardWindowButton:`'s close, minimize and zoom buttons, retained,
+    /// or null until asked for.
+    buttons: [Id; 3],
+    /// `-_closeButtonOrigin` and the frame's height when the titlebar was
+    /// last tiled, or `None` until it is.
+    close_button: Option<(NSPoint, CGFloat)>,
     /// `-titlebarAccessoryViewControllers`, an owned mutable array or null.
     accessories: Id,
+    /// `-frameAutosaveName`, an owned copy, or null for none.
+    autosave_name: Id,
+    restoring_frame: bool,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Window>();
@@ -143,13 +168,18 @@ pub const DID_END_LIVE_RESIZE: &str = "NSWindowDidEndLiveResizeNotification";
 
 /// `NSWindowStyleMask`.
 mod style {
+    pub const BORDERLESS: usize = 0;
     pub const TITLED: usize = 1;
     pub const CLOSABLE: usize = 1 << 1;
     pub const MINIATURIZABLE: usize = 1 << 2;
     pub const RESIZABLE: usize = 1 << 3;
+    pub const UTILITY_WINDOW: usize = 1 << 4;
     /// `NSWindowStyleMaskFullScreen`, which AppKit sets and clears itself;
     /// see `style_mask`.
     pub const FULL_SCREEN: usize = 1 << 14;
+    /// `NSWindowStyleMaskFullSizeContentView`: the content view runs up
+    /// under the titlebar and fills the frame.
+    pub const FULL_SIZE_CONTENT: usize = 1 << 15;
 }
 
 /// The `NSWindowLevel`s that say what a window is *for*.
@@ -160,6 +190,8 @@ mod style {
 /// A Wayland compositor does not - a menu has to be a popup surface, positioned
 /// against its parent - so the level is what this tree classifies by.
 mod window_level {
+    /// `NSNormalWindowLevel`: an ordinary document window.
+    pub const NORMAL: isize = 0;
     /// `NSFloatingWindowLevel`: a tool palette, above its document.
     pub const FLOATING: isize = 3;
     /// `NSPopUpMenuWindowLevel`: a menu, a combo box's list, a popover.
@@ -222,18 +254,174 @@ fn presentation(window: &Window) -> Presentation {
     match window.level {
         level if level >= window_level::SCREEN_SAVER => Presentation::Tooltip,
         level if level >= window_level::POPUP_MENU => Presentation::Menu,
+        // A transient floating window, such as a drag indicator, is placed by
+        // the program; the host tiles and focuses a toplevel as it likes.
+        level if level > window_level::NORMAL && window.hides_on_deactivate != 0 => {
+            Presentation::Menu
+        }
         _ => Presentation::Toplevel,
     }
 }
 
-/// The window a popup is positioned against: the key window, else the largest
-/// window on the screen.
+/// Whether a request to make this window key is honoured. AppKit asks the
+/// window, whatever its level.
+fn takes_key(receiver: Id, want: Presentation) -> bool {
+    // FIXME (ACCURACY): AppKit has no such exception; the host cannot give a
+    // tooltip the keyboard.
+    want != Presentation::Tooltip && crate::event::answers(receiver, "canBecomeKeyWindow")
+}
+
+/// The window AppKit makes key when the key window goes: the main window,
+/// else the frontmost one that can become key.
+fn key_after(leaving: &[Id]) -> Id {
+    let eligible = |window: Id| {
+        !window.is_null()
+            && !leaving.contains(&window)
+            && is_shown(window)
+            && takes_key(window, presentation(window_of(window)))
+    };
+    let main = crate::event::main_window();
+    if eligible(main) {
+        return main;
+    }
+    all()
+        .into_iter()
+        .filter(|window| eligible(*window))
+        .max_by_key(|window| window_of(*window).ordered)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Make the window after `leaving` key, once a key popup among them is gone.
+// FIXME (ACCURACY): AppKit does this for every key window. When a toplevel
+// goes, the host picks the window it focuses next.
+fn hand_key_on(leaving: &[Id]) {
+    let next = key_after(leaving);
+    if next.is_null() {
+        return;
+    }
+    let _held = objc::arc::Held::new(next);
+    // An inactive program's key window is announced once it is active again,
+    // and raising one then would take the focus from another program.
+    if !has_host_focus() {
+        store_key(next);
+        return;
+    }
+    become_key(next);
+    // The host's keyboard has to follow, or keys keep arriving at the
+    // toplevel under the popup that went.
+    let host = toplevel_under(window_of(next).sdl);
+    if sdl3::video::window_flags(host) & sdl3::video::flags::INPUT_FOCUS == 0 {
+        sdl3::video::raise_window(host);
+    }
+}
+
+/// `receiver` becomes the key window, and is announced as it.
+fn become_key(receiver: Id) {
+    store_key(receiver);
+    crate::event::announce_key(receiver);
+}
+
+/// Record `receiver` as the key window. The host input method of a toplevel
+/// under a popup that gains or loses key follows the window its keys go to.
+fn store_key(receiver: Id) {
+    let previous = KEY.swap(receiver as usize, std::sync::atomic::Ordering::AcqRel) as Id;
+    follow_keys_with_text_input(previous);
+    follow_keys_with_text_input(receiver);
+}
+
+/// Give the host input method of the toplevel under `popup` to whichever
+/// window that toplevel's keys now go to.
+fn follow_keys_with_text_input(popup: Id) {
+    // SAFETY: null or a window this crate made.
+    let sdl = unsafe { sdl_window(popup) };
+    if sdl.is_null() || presentation_of_sdl(sdl) == Presentation::Toplevel {
+        return;
+    }
+    let target = key_target(window_for(toplevel_under(sdl)));
+    if !target.is_null() {
+        update_text_input(target);
+    }
+}
+
+/// The SDL window whose host input method `receiver`'s keys go through, if
+/// its keys are the ones arriving there: a key popup's arrive at the toplevel
+/// under it.
+fn text_input_host(receiver: Id) -> Option<sdl3::Window> {
+    let host = toplevel_under(window_of(receiver).sdl);
+    (!host.is_null() && key_target(window_for(host)) == receiver).then_some(host)
+}
+
+/// Whether the host has the keyboard on any window of this program, which is
+/// what AppKit calls the application being active.
+pub fn has_host_focus() -> bool {
+    all().into_iter().any(|window| {
+        // SAFETY: a window this crate made.
+        let sdl = unsafe { sdl_window(window) };
+        !sdl.is_null() && sdl3::video::window_flags(sdl) & sdl3::video::flags::INPUT_FOCUS != 0
+    })
+}
+
+/// A mouse-down in `view` makes its window key, unless the window is a panel
+/// that becomes key only for a view that needs it. The host does this for a
+/// toplevel by focusing it; a popup it never focuses, and a toplevel already
+/// focused under a key popup it does not focus again.
+pub fn mouse_down(receiver: Id, view: Id) {
+    let window = window_of(receiver);
+    if window.sdl.is_null()
+        || key_window() == receiver
+        || (presentation_of_sdl(window.sdl) == Presentation::Toplevel
+            && key_target(receiver) == receiver)
+        || !takes_key(receiver, presentation(window))
+    {
+        return;
+    }
+    let needed = !view.is_null() && crate::event::answers(view, "needsPanelToBecomeKey");
+    if window.becomes_key_only_if_needed != 0 && !needed {
+        return;
+    }
+    become_key(receiver);
+}
+
+/// The toplevel a popup hangs off, through any popups between.
+fn toplevel_under(mut sdl: sdl3::Window) -> sdl3::Window {
+    while !sdl.is_null() && presentation_of_sdl(sdl) != Presentation::Toplevel {
+        sdl = sdl3::video::window_parent(sdl);
+    }
+    sdl
+}
+
+/// The window a keystroke goes to when the host has `focused` focused. AppKit
+/// sends keys to the key window; the host never focuses a popup, so a key
+/// popup's keys arrive at the toplevel under it.
+pub fn key_target(focused: Id) -> Id {
+    let key = key_window();
+    if focused.is_null() || key.is_null() || !is_shown(key) {
+        return focused;
+    }
+    // SAFETY: windows of this crate's.
+    let (key_sdl, focused_sdl) = unsafe { (sdl_window(key), sdl_window(focused)) };
+    match toplevel_under(key_sdl) == focused_sdl {
+        true => key,
+        false => focused,
+    }
+}
+
+/// The window a popup is positioned against: the window it is a child of,
+/// else the key window, else the largest window on the screen.
 ///
 /// AppKit needs no such thing - a menu is placed in screen coordinates - and
-/// this Qt does not call `-addChildWindow:ordered:`, so there is nothing to
-/// read the answer off. The largest shown window is the program's own interface,
-/// which is what a menu of that program belongs to.
+/// Qt does not call `-addChildWindow:ordered:`, so there is not always a parent
+/// to read the answer off. The largest shown window is the program's own
+/// interface, which is what a menu of that program belongs to.
 fn popup_parent(receiver: Id) -> sdl3::Window {
+    let parent = parent_of(receiver);
+    if !parent.is_null() && is_shown(parent) {
+        // SAFETY: a window this crate made.
+        let sdl = unsafe { sdl_window(parent) };
+        if !sdl.is_null() {
+            return sdl;
+        }
+    }
     let candidates = || {
         all()
             .into_iter()
@@ -422,14 +610,8 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
         let shown = window_of(object).shown != 0;
         let (x, y) = sdl3::video::window_position(child).unwrap_or((0, 0));
         let (width, height) = sdl3::video::window_size(child).unwrap_or((1, 1));
-        let api = if draws_with_opengl(child) {
-            Api::OpenGl
-        } else {
-            Api::Undecided
-        };
-        let flags = (creation_flags(window_of(object).style_mask, api)
-            & !sdl3::video::flags::BORDERLESS)
-            | popup;
+        let api = api_of(child);
+        let flags = (flags_for(window_of(object), api) & !sdl3::video::flags::BORDERLESS) | popup;
         let Some(new) =
             sdl3::video::create_popup_window(new_parent, x, y, width.max(1), height.max(1), flags)
         else {
@@ -443,13 +625,9 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
         // SDL's GL flag is not enough: AppKit separately tracks which window
         // surface belongs to a guest context. Transfer that ownership before
         // the original popup's teardown hook removes the old registration.
-        if api == Api::OpenGl {
-            OPENGL_WINDOWS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(new as usize);
-        }
+        note_api(new, api);
         window_of(object).sdl = new;
+        sdl3::video::set_animation_behavior(new, window_of(object).animation_behavior);
         // Rebind before SDL recursively destroys the old popup. Never try
         // to move a context that belongs to another rendering thread.
         crate::opengl::popup_rehomed(child, new);
@@ -467,6 +645,16 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
     }
 }
 
+/// Whether a live `NSWindow` is a popup below this SDL window.
+fn parents_live_window(sdl: sdl3::Window) -> bool {
+    sdl3::video::window_family(sdl)
+        .into_iter()
+        .skip(1)
+        .any(|member| {
+            sdl3::video::live_window_id(member).is_some() && !window_for(member).is_null()
+        })
+}
+
 /// Destroy an SDL window, telling everything keyed on it first.
 fn destroy_sdl_window(sdl: sdl3::Window) {
     // SDL_DestroyWindow recursively frees popups. Reconcile every descendant
@@ -476,12 +664,18 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // Key is not handed to a window going in the same destruction.
+    let leaving: Vec<Id> = family
+        .iter()
+        .map(|member| window_for(*member))
+        .filter(|object| !object.is_null())
+        .collect();
     for member in family.into_iter().rev() {
         // Remove fullscreen native overlays before retiring each member,
         // including SDL popups which SDL otherwise destroys recursively.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         sdl3::x11_mask::forget(member);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         sdl3::wayland_mask::forget(member);
         // A separately retired child has already received its own cleanup.
         if sdl3::video::live_window_id(member).is_none() {
@@ -499,9 +693,9 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
                 let child = window_of(object);
                 child.sdl = std::ptr::null_mut();
                 child.shown = 0;
-                if KEY.load(std::sync::atomic::Ordering::Acquire) == object as usize {
-                    KEY.store(0, std::sync::atomic::Ordering::Release);
+                if crate::event::forget(&KEY, object) {
                     crate::event::announce_resign(object);
+                    hand_key_on(&leaving);
                 }
                 crate::event::forget_announced(object);
             }
@@ -509,7 +703,8 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         OPENGL_WINDOWS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|window| *window != member as usize);
+            .retain(|(window, _)| *window != member as usize);
+        crate::opengl::compositor::forget(member);
         crate::backing::forget_window(member);
         crate::view::forget_metal_scene(member);
         crate::screen::forget_relative_pointer(member);
@@ -563,6 +758,22 @@ pub(crate) fn front_to_back() -> Vec<Id> {
     windows
 }
 
+/// `-orderedIndex`: from one, the shown windows front to back and then the
+/// rest. A panel has no place among them.
+unsafe extern "C" fn ordered_index(receiver: Id, _sel: Sel) -> isize {
+    let panel = objc::class::lookup(c"NSPanel");
+    let hidden = all().into_iter().filter(|w| !is_shown(*w));
+    front_to_back()
+        .into_iter()
+        .chain(hidden)
+        .filter(|w| {
+            // SAFETY: a live window of this crate's.
+            !panel.is_some_and(|p| unsafe { corefoundation::base::is_kind_of(w.cast(), p) })
+        })
+        .position(|w| w == receiver)
+        .map_or(isize::MAX, |at| at as isize + 1)
+}
+
 /// Every window this crate has made, most recent last.
 pub fn all() -> Vec<Id> {
     WINDOWS
@@ -613,8 +824,7 @@ pub fn content_view_of(object: Id) -> Id {
 fn send_view(receiver: Id, sel: &str, argument: Id) {
     // SAFETY: `void (id, SEL, id)`, which every selector this is used with is.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel), argument);
+        objc::msg_send!(receiver, objc::sel::get(sel), argument => Id; ());
     }
 }
 
@@ -638,9 +848,149 @@ fn accessories_of(object: Id) -> Vec<Id> {
 /// The controller's view, loading it if need be.
 fn accessory_view(controller: Id) -> Id {
     // SAFETY: an `NSViewController`, sent `-view`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(controller, objc::sel::get("view"))
+    unsafe { objc::msg_send!(controller, objc::sel::get("view"); Id) }
+}
+
+/// Give the window its frame view, of the class `+frameViewClassForStyleMask:`
+/// names: a toolkit overrides that to swizzle the class's titlebar methods,
+/// as Gecko does to move the window buttons.
+fn install_frame_view(receiver: Id) {
+    let window = window_of(receiver);
+    if !window.frame_view.is_null() {
+        return;
+    }
+    // SAFETY: an object this runtime allocated.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return;
+    };
+    // SAFETY: `+frameViewClassForStyleMask:` is `Class (Class, SEL, NSUInteger)`
+    // and `-initWithFrame:` is `id (id, SEL, NSRect)`.
+    let frame_view = unsafe {
+        let class_for: unsafe extern "C" fn(Id, Sel, usize) -> *const objc::class::Class =
+            std::mem::transmute(objc::msg::entry());
+        let view_class = class_for(
+            class as *const objc::class::Class as Id,
+            objc::sel::get("frameViewClassForStyleMask:"),
+            window.style_mask,
+        );
+        let Some(view_class) = view_class.as_ref() else {
+            return;
+        };
+        let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        init(
+            objc::object::create_instance(view_class, 0),
+            objc::sel::get("initWithFrame:"),
+            NSRect::default(),
+        )
+    };
+    if frame_view.is_null() {
+        return;
+    }
+    window.frame_view = frame_view;
+    if !window.content_view.is_null() {
+        send_view(frame_view, "addSubview:", window.content_view);
+    }
+    // SAFETY: a view of this crate's, now this window's root.
+    unsafe { crate::view::set_window(frame_view, receiver) };
+}
+
+/// `+[NSWindow frameViewClassForStyleMask:]`.
+unsafe extern "C" fn frame_view_class(_receiver: Id, _sel: Sel, style_mask: usize) -> Id {
+    let name = match style_mask & style::TITLED != 0 {
+        true => c"NSThemeFrame",
+        false => c"NSNextStepFrame",
+    };
+    objc::class::lookup(name).map_or(std::ptr::null_mut(), |class| {
+        class as *const objc::class::Class as Id
+    })
+}
+
+/// Where the frame view puts the close button's top left, in points from
+/// the frame's top left, for a button `height` points tall.
+///
+/// As AppKit's titlebar, it stays where it was last tiled, from the top,
+/// until `-_tileTitlebarAndRedisplay:`: Gecko's origin is measured from the
+/// bottom and is stale between a resize and its next layout.
+pub(crate) fn close_button_position(object: Id, height: CGFloat) -> Option<NSPoint> {
+    let window = window_of(object);
+    if window.frame_view.is_null() {
+        return None;
+    }
+    let (origin, frame_height) = match window.close_button {
+        Some(tiled) => tiled,
+        None => tile_close_button(object)?,
+    };
+    // AppKit's origin is the button's bottom left, from the frame's bottom.
+    Some(NSPoint {
+        x: origin.x,
+        y: frame_height - origin.y - height,
+    })
+}
+
+/// Ask the frame view where the close button goes, and keep the answer.
+fn tile_close_button(object: Id) -> Option<(NSPoint, CGFloat)> {
+    let window = window_of(object);
+    if window.frame_view.is_null() {
+        return None;
+    }
+    // SAFETY: `-_closeButtonOrigin` is `NSPoint (id, SEL)`, and `-frame` is
+    // this file's.
+    let tiled = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint =
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
+        (
+            f(window.frame_view, objc::sel::get("_closeButtonOrigin")),
+            frame(object, objc::sel::get("frame")).size.height,
+        )
+    };
+    window_of(object).close_button = Some(tiled);
+    Some(tiled)
+}
+
+/// `-[NSThemeFrame _closeButtonOrigin]`: where the close button stands
+/// unmoved, or above the frame, out of sight, for a window without one.
+unsafe extern "C" fn close_button_origin(receiver: Id, _sel: Sel) -> NSPoint {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    if window.is_null() {
+        return NSPoint::default();
+    }
+    // SAFETY: `-frame` is this file's.
+    let height = unsafe { frame(window, objc::sel::get("frame")) }
+        .size
+        .height;
+    match crate::decor::standard_close_button(window) {
+        Some(close) => NSPoint {
+            x: CGFloat::from(close.x),
+            y: height - CGFloat::from(close.y + close.height),
+        },
+        None => NSPoint { x: 0.0, y: height },
+    }
+}
+
+/// `-[NSThemeFrame _titlebarHeight]`.
+unsafe extern "C" fn theme_frame_titlebar_height(receiver: Id, _sel: Sel) -> CGFloat {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    if window.is_null() {
+        return 0.0;
+    }
+    let window = window_of(window);
+    crate::decor::overlaid_titlebar_height(
+        crate::decor::config(),
+        window.style_mask & style::TITLED != 0,
+        is_fullscreen(window.sdl),
+    )
+}
+
+/// `-[NSThemeFrame _tileTitlebarAndRedisplay:]`. The chrome is redrawn
+/// from the new place on its next pump.
+unsafe extern "C" fn tile_titlebar(receiver: Id, _sel: Sel, _redisplay: u8) {
+    // SAFETY: a view of this crate's.
+    let window = unsafe { crate::view::window_of(receiver) };
+    if !window.is_null() {
+        tile_close_button(window);
     }
 }
 
@@ -723,26 +1073,7 @@ unsafe extern "C" fn insert_titlebar_accessory(
             true,
         ) as Id;
     }
-    if window.frame_view.is_null() {
-        let class = objc::class::lookup(c"NSView").expect("NSView");
-        let frame_view = objc::object::create_instance(class, 0);
-        // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
-        let frame_view = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(
-                frame_view,
-                objc::sel::get("initWithFrame:"),
-                NSRect::default(),
-            )
-        };
-        window.frame_view = frame_view;
-        if !window.content_view.is_null() {
-            send_view(frame_view, "addSubview:", window.content_view);
-        }
-        // SAFETY: a view of this crate's, now this window's root.
-        unsafe { crate::view::set_window(frame_view, receiver) };
-    }
+    install_frame_view(receiver);
     // SAFETY: the array made above, and an object to put in it.
     if let Some(array) = unsafe {
         corefoundation::collections::array(window.accessories as corefoundation::base::CFTypeRef)
@@ -808,12 +1139,20 @@ unsafe extern "C" fn titlebar_accessories(receiver: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(array as Id)
 }
 
-/// Whether `object` is an `NSPanel`, which gets a titlebar and no menu bar.
+/// Whether `object` is an `NSPanel`.
 fn is_panel(object: Id) -> bool {
     // SAFETY: an object this runtime allocated, or a class.
     unsafe { objc::object::class_of(object) }.is_some_and(|c| {
         objc::class::lookup(c"NSPanel").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
     })
+}
+
+/// Whether a window goes without a menu bar: a panel, or a dialog that is all
+/// content, with none of the buttons a document window has.
+fn is_menuless(object: Id, style_mask: usize) -> bool {
+    const BUTTONS: usize = style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE;
+    is_panel(object)
+        || style_mask & (style::FULL_SIZE_CONTENT | BUTTONS) == style::FULL_SIZE_CONTENT
 }
 
 /// The height of the chrome this runtime draws above a window's content, in
@@ -838,9 +1177,33 @@ fn inset_of(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
     crate::decor::inset_for(
         crate::decor::config(),
         style_mask & style::TITLED != 0,
-        is_panel(object),
+        is_menuless(object, style_mask),
         fullscreen,
+        style_mask & style::FULL_SIZE_CONTENT != 0,
     )
+}
+
+/// The chrome above the content view that is inside the frame. A full-size
+/// content window's content fills its frame, so its chrome (a menu strip)
+/// is rows of the SDL window above the frame, as a host's titlebar is.
+fn inset_in_frame(object: Id, style_mask: usize, fullscreen: bool) -> CGFloat {
+    match style_mask & style::FULL_SIZE_CONTENT != 0 {
+        true => 0.0,
+        false => inset_of(object, style_mask, fullscreen),
+    }
+}
+
+/// The rows of the SDL window above the frame; see [`inset_in_frame`].
+fn inset_above_frame(object: Id) -> CGFloat {
+    match window_of(object).style_mask & style::FULL_SIZE_CONTENT != 0 {
+        true => content_inset(object),
+        false => 0.0,
+    }
+}
+
+/// The SDL window's rectangle, in AppKit's coordinates, for a frame.
+fn host_for_frame(object: Id, rect: NSRect) -> NSRect {
+    frame_for_content(rect, inset_above_frame(object))
 }
 
 fn is_fullscreen(sdl: sdl3::Window) -> bool {
@@ -911,6 +1274,16 @@ pub(crate) fn surface_frame(object: Id) -> Option<NSRect> {
         },
         size: logical.size,
     })
+}
+
+/// Whether `sdl` shows the alpha its content leaves - a window the guest made
+/// non-opaque - rather than only its chrome's, which is everything a window
+/// made with room for rounded corners shows. Any thread.
+pub fn shows_guest_alpha(sdl: sdl3::Window) -> bool {
+    let transparent = sdl3::video::presentation_window(sdl)
+        .is_some_and(|snapshot| snapshot.flags & sdl3::video::flags::TRANSPARENT != 0);
+    let window = window_for(sdl);
+    transparent && !window.is_null() && window_of(window).translucent != 0
 }
 
 /// Pixel bounds of the guest's logical NSWindow inside its SDL host surface.
@@ -1116,11 +1489,13 @@ fn constrain_fullscreen_frame(mut rect: NSRect, host: NSRect) -> NSRect {
 /// here. On X11 an input-transparent shaped black child above the host window
 /// obscures out-of-bounds pixels immediately, including old front buffers.
 pub(crate) fn refresh_idle_opengl_clip(sdl: sdl3::Window) {
-    if sdl.is_null() || !draws_with_opengl(sdl) {
-        return;
-    }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = sdl;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
+        if sdl.is_null() || !draws_with_opengl(sdl) {
+            return;
+        }
         if !sdl3::video::is_x11() && !sdl3::video::is_wayland() {
             return;
         }
@@ -1162,6 +1537,7 @@ pub(crate) fn refresh_idle_opengl_clip(sdl: sdl3::Window) {
 }
 
 fn set_fullscreen_frame(object: Id, rect: NSRect) {
+    let _held = objc::arc::Held::new(object);
     let Some(host) = host_frame(object) else {
         return;
     };
@@ -1176,7 +1552,7 @@ fn set_fullscreen_frame(object: Id, rect: NSRect) {
     let window = window_of(object);
     window.fullscreen_frame = rect;
     window.requested = rect;
-    window.size_pending = 0;
+    window.size_pending = 0.0;
     trace!("{object:p} fullscreen logical frame {rect:?}; host {host:?}");
     // Refresh the backing even when SDL's physical fullscreen extent stays
     // unchanged; background and view clips may have changed in place.
@@ -1227,14 +1603,16 @@ pub(crate) fn facts(object: Id) -> Option<crate::decor::Facts> {
         closable: mask & style::CLOSABLE != 0,
         miniaturizable: mask & style::MINIATURIZABLE != 0,
         resizable: mask & style::RESIZABLE != 0,
-        panel: is_panel(object),
+        menuless: is_menuless(object, mask),
         fullscreen: is_fullscreen(sdl),
+        revealed: false,
         shown: window.shown != 0 && window.miniaturized == 0,
         key: key_window() == object,
         title: sdl3::video::window_title(sdl)
             .to_string_lossy()
             .into_owned(),
         title_hidden: window.title_visibility == 1,
+        full_size: mask & style::FULL_SIZE_CONTENT != 0,
         // A transparent titlebar shows the window behind it.
         titlebar_color: (window.titlebar_transparent != 0).then(|| {
             let (r, g, b, a) = background_rgba(object);
@@ -1266,7 +1644,34 @@ pub(crate) fn fit_content_view(object: Id) {
 /// SDL has reported the window's size, so it is the one to answer with again.
 pub(crate) fn size_settled(object: Id) {
     if !object.is_null() {
-        window_of(object).size_pending = 0;
+        window_of(object).size_pending = 0.0;
+    }
+}
+
+/// How long a host may take to report a size it was asked for, in seconds. A
+/// later report still applies.
+const SIZE_REPORT_LIMIT: f64 = 0.1;
+
+/// Report the size a window really has where the host did not take the one
+/// asked for. A tiling compositor refuses without an event, and the content
+/// view would keep the refused size until the user resized the window.
+pub(crate) fn settle_refused_size() {
+    let now = darwin::mach::media_time();
+    // One a turn: the notification may close any window.
+    let Some(object) = all().into_iter().find(|object| {
+        let asked = window_of(*object).size_pending;
+        asked != 0.0 && now - asked >= SIZE_REPORT_LIMIT
+    }) else {
+        return;
+    };
+    size_settled(object);
+    let sdl = window_of(object).sdl;
+    if let Some((width, height)) = sdl3::video::window_size(sdl) {
+        crate::event::deliver(sdl3::video::Event::WindowResized {
+            window: sdl3::video::window_id(sdl),
+            width,
+            height,
+        });
     }
 }
 
@@ -1338,6 +1743,8 @@ unsafe extern "C" fn init_with_content_rect(
     _backing: usize,
     _defer: u8,
 ) -> Id {
+    // Whether the desktop shows the menus decides how tall the chrome is.
+    crate::globalmenu::prepare();
     let window = window_of(receiver);
     window.style_mask = style_mask;
     // The content rectangle grows upwards by the chrome, as a Mac's frame
@@ -1348,7 +1755,7 @@ unsafe extern "C" fn init_with_content_rect(
     let rect = frame_for_content(rect, inset);
     window.requested = rect;
 
-    let flags = creation_flags(style_mask, Api::Undecided);
+    let flags = creation_flags(style_mask, false, Api::Undecided);
     let (x, y, width, height) = crate::geometry::rect_to_sdl(rect);
     let (width, height) = match forced_size() {
         // A guest which sizes its first window to a fraction of the screen is
@@ -1385,6 +1792,7 @@ unsafe extern "C" fn init_with_content_rect(
         .push((sdl as usize, receiver as usize));
     // AppKit gives every window a plain content view, and a toolkit adds its
     // own view to it rather than replacing it - Gecko does.
+    install_frame_view(receiver);
     if window.content_view.is_null() {
         install_default_content_view(receiver, content_size);
     }
@@ -1480,9 +1888,9 @@ pub unsafe fn init_with_content_rect_for_tests(window: Id, rect: NSRect) -> bool
 /// will not convert - `SDL_GL_CreateContext` refuses a non-OpenGL window
 /// outright - so a guest which asks for an `NSOpenGLContext` has its window
 /// rebuilt as an OpenGL one; see [`rebuild_for_opengl`].
-fn creation_flags(style_mask: usize, api: Api) -> u64 {
+fn creation_flags(style_mask: usize, transparent: bool, api: Api) -> u64 {
     let mut flags = sdl3::video::flags::HIDDEN | sdl3::video::flags::HIGH_PIXEL_DENSITY;
-    if matches!(api, Api::OpenGl) {
+    if matches!(api, Api::OpenGl | Api::Composited) {
         flags |= sdl3::video::flags::OPENGL;
     }
     // Cocoa defaults a window with no graphics flag to OpenGL. Opt into Metal
@@ -1500,10 +1908,28 @@ fn creation_flags(style_mask: usize, api: Api) -> u64 {
     // Room for the chrome's rounded corners. Only on Wayland: an X11 window
     // with alpha needs a compositing manager to be anything but black there,
     // and its GL and Vulkan visuals would pass the guest's alpha through.
-    if style_mask & style::TITLED != 0 && draws_own_titlebar() && sdl3::video::is_wayland() {
+    // The virtual desktop composites with alpha itself, whatever shows it.
+    let alpha = sdl3::video::is_wayland() || sdl3::desktop::active();
+    if style_mask & style::TITLED != 0 && draws_own_titlebar() && alpha {
+        flags |= sdl3::video::flags::TRANSPARENT;
+    }
+    // A window that is not opaque shows what is behind it wherever it draws
+    // nothing, as a menu with rounded corners does. The guest asked for its
+    // alpha to show, so X11 is no exception: without a compositing manager
+    // those pixels are black, as they are when flattened.
+    //
+    // GL content's alpha never shows, and on X11 the flag changes the visual,
+    // which a context has to share with every window it is made current on.
+    let one_visual = matches!(api, Api::OpenGl) && sdl3::video::is_x11();
+    if transparent && !one_visual {
         flags |= sdl3::video::flags::TRANSPARENT;
     }
     flags
+}
+
+/// The SDL flags a window's current state asks for.
+fn flags_for(window: &Window, api: Api) -> u64 {
+    creation_flags(window.style_mask, window.translucent != 0, api)
 }
 
 /// Whether a titled window's titlebar is this runtime's rather than the
@@ -1519,6 +1945,8 @@ enum Api {
     /// it draws with, and the one a Vulkan surface can be made for.
     Undecided,
     OpenGl,
+    /// OpenGL, drawn by this crate: see [`composited_with_opengl`].
+    Composited,
 }
 
 /// Whether `sdl` is a window the guest draws into with OpenGL.
@@ -1534,15 +1962,43 @@ enum Api {
 /// SDL sets that flag itself when the window surface it builds is drawn by a
 /// GL renderer (Wayland's is), and the store must still be presented there.
 pub fn draws_with_opengl(sdl: sdl3::Window) -> bool {
-    !sdl.is_null()
-        && OPENGL_WINDOWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(sdl as usize))
+    api_of(sdl) == Api::OpenGl
 }
 
-/// SDL windows made for [`Api::OpenGl`], by address.
-static OPENGL_WINDOWS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Whether `sdl` is a window [`crate::opengl::compositor`] shows, and nothing
+/// else may.
+pub(crate) fn composited_with_opengl(sdl: sdl3::Window) -> bool {
+    api_of(sdl) == Api::Composited
+}
+
+/// Leave `sdl` to SDL's own window surface from now on.
+pub(crate) fn stop_compositing_with_opengl(sdl: sdl3::Window) {
+    OPENGL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|entry| *entry != (sdl as usize, Api::Composited));
+}
+
+/// SDL windows made for an OpenGL [`Api`], by address.
+static OPENGL_WINDOWS: std::sync::Mutex<Vec<(usize, Api)>> = std::sync::Mutex::new(Vec::new());
+
+fn api_of(sdl: sdl3::Window) -> Api {
+    OPENGL_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(window, _)| *window == sdl as usize)
+        .map_or(Api::Undecided, |(_, api)| *api)
+}
+
+fn note_api(sdl: sdl3::Window, api: Api) {
+    if api != Api::Undecided {
+        OPENGL_WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((sdl as usize, api));
+    }
+}
 
 /// Rebuild `receiver`'s SDL window as an OpenGL one, keeping the `NSWindow`.
 ///
@@ -1563,6 +2019,16 @@ pub fn rebuild_for_opengl(receiver: Id) -> bool {
     }
     let want = presentation(window);
     remake(receiver, Api::OpenGl, want)
+}
+
+/// A direct GL window has no backing store for compositing partial views.
+pub(crate) fn rebuild_for_compositing(receiver: Id) -> bool {
+    let window = window_of(receiver);
+    let api = match crate::opengl::compositor::suits(receiver) {
+        true => Api::Composited,
+        false => Api::Undecided,
+    };
+    api_of(window.sdl) == api || remake(receiver, api, presentation(window))
 }
 
 /// Replace `receiver`'s SDL window with one made for `api` and `want`, keeping
@@ -1592,7 +2058,11 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     let shown = window.shown != 0;
     let (x, y, _, _) = crate::geometry::rect_to_sdl(window.requested);
 
-    let flags = creation_flags(window.style_mask, api);
+    let flags = flags_for(window, api);
+    if api == Api::Composited {
+        // Whatever a guest's format asked for, only its own surface needs.
+        sdl3::video::gl_reset_attributes();
+    }
     let new = match want.popup_flags() {
         Some(popup) => {
             let parent = popup_parent(receiver);
@@ -1626,12 +2096,8 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
         crate::icon::apply(new);
     }
     window.sdl = new;
-    if api == Api::OpenGl {
-        OPENGL_WINDOWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(new as usize);
-    }
+    sdl3::video::set_animation_behavior(new, window.animation_behavior);
+    note_api(new, api);
     {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
         for entry in windows.iter_mut() {
@@ -1652,7 +2118,7 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     rehome_popup_descendants(old, new);
     destroy_sdl_window(old);
     update_text_input(receiver);
-    trace!("{receiver:p} remade as {want:?} ({api:?})");
+    trace!("{receiver:p} remade as {want:?} ({api:?}), flags {flags:#x}");
     if shown {
         sdl3::video::show_window(new);
         if want == Presentation::Toplevel {
@@ -1675,18 +2141,18 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
     if window.sdl.is_null() {
         return NSRect::default();
     }
-    let (w, h) = match window.size_pending != 0 {
+    let (w, h) = match window.size_pending != 0.0 {
         true => {
             let (_, _, w, h) = crate::geometry::rect_to_sdl(window.requested);
             (w, h)
         }
         false => sdl3::video::window_size(window.sdl).unwrap_or((0, 0)),
     };
-    let (x, y) = match global_position(window.sdl) {
-        Some(position) => position,
-        None => return window.requested,
+    let host = match global_position(window.sdl) {
+        Some((x, y)) => crate::geometry::rect_from_sdl(x, y, w, h),
+        None => window.requested,
     };
-    crate::geometry::rect_from_sdl(x, y, w, h)
+    content_for_frame(host, inset_above_frame(receiver))
 }
 
 /// `+windowNumberAtPoint:belowWindowWithWindowNumber:`, over this runtime's own
@@ -1803,6 +2269,64 @@ unsafe extern "C" fn convert_screen_to_base(receiver: Id, sel: Sel, point: NSPoi
     }
 }
 
+pub(crate) fn point_to_screen(window: Id, point: NSPoint) -> NSPoint {
+    // SAFETY: a window of this crate's.
+    unsafe { convert_base_to_screen(window, objc::sel::get("frame"), point) }
+}
+
+pub(crate) fn point_from_screen(window: Id, point: NSPoint) -> NSPoint {
+    // SAFETY: a window of this crate's.
+    unsafe { convert_screen_to_base(window, objc::sel::get("frame"), point) }
+}
+
+/// The window of this program's a drag at `point` on the screen is over, or
+/// null. The pointer looks through tooltips.
+pub(crate) fn frontmost_at(point: NSPoint) -> Id {
+    all()
+        .into_iter()
+        .filter(|window| {
+            is_shown(*window) && presentation(window_of(*window)) != Presentation::Tooltip
+        })
+        .filter(|window| {
+            // SAFETY: a window of this crate's.
+            let frame = unsafe { frame(*window, objc::sel::get("frame")) };
+            crate::geometry::contains(frame, point)
+        })
+        .max_by_key(|window| (window_of(*window).level, window_of(*window).ordered))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// A see-through window above everything that the pointer looks through. The
+/// caller owns it.
+pub(crate) fn make_overlay(frame: NSRect) -> Id {
+    let class = objc::class::lookup(c"NSWindow").expect("declared before its methods");
+    let window = objc::object::create_instance(class, 0);
+    // SAFETY: this module's own methods, on a window made here.
+    unsafe {
+        init_with_content_rect(
+            window,
+            objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+            frame,
+            style::BORDERLESS,
+            BACKING_STORE_BUFFERED,
+            0,
+        );
+        set_level(
+            window,
+            objc::sel::get("setLevel:"),
+            window_level::SCREEN_SAVER,
+        );
+        set_opaque(window, objc::sel::get("setOpaque:"), 0);
+        let clear = objc::msg_send!(
+            objc::class::lookup(c"NSColor").expect("declared in `classes`")
+                as *const objc::class::Class as Id,
+            objc::sel::get("clearColor"); Id
+        );
+        set_background_color(window, objc::sel::get("setBackgroundColor:"), clear);
+    }
+    window
+}
+
 /// The rectangle forms of the two above: only the origin moves, because the two
 /// coordinate systems differ by a translation and nothing else.
 unsafe extern "C" fn convert_rect_from_screen(receiver: Id, sel: Sel, rect: NSRect) -> NSRect {
@@ -1845,15 +2369,16 @@ fn content_for_frame(rect: NSRect, inset: CGFloat) -> NSRect {
 /// above the content. With the host's decorations that is nothing, since the
 /// host's title bar is outside SDL's window.
 unsafe extern "C" fn content_rect_for_frame(receiver: Id, _sel: Sel, rect: NSRect) -> NSRect {
-    content_for_frame(rect, content_inset(receiver))
+    content_for_frame(rect, content_inset(receiver) - inset_above_frame(receiver))
 }
 
 unsafe extern "C" fn frame_rect_for_content(receiver: Id, _sel: Sel, rect: NSRect) -> NSRect {
-    frame_for_content(rect, content_inset(receiver))
+    frame_for_content(rect, content_inset(receiver) - inset_above_frame(receiver))
 }
 
 /// `-contentLayoutRect`: in window coordinates, the part of the frame the chrome
-/// this runtime draws does not cover.
+/// this runtime draws does not cover. A full-size content window's titlebar
+/// covers the top of its content.
 unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
     // SAFETY: the receiver is a window of this crate's.
     let size = unsafe { frame(receiver, objc::sel::get("frame")) }.size;
@@ -1861,7 +2386,16 @@ unsafe extern "C" fn content_layout_rect(receiver: Id, _sel: Sel) -> NSRect {
         origin: NSPoint { x: 0.0, y: 0.0 },
         size,
     };
-    content_for_frame(whole, content_inset(receiver))
+    let mask = window_of(receiver).style_mask;
+    let covered = match mask & style::FULL_SIZE_CONTENT != 0 {
+        true => crate::decor::overlaid_titlebar_height(
+            crate::decor::config(),
+            mask & style::TITLED != 0,
+            is_fullscreen(window_of(receiver).sdl),
+        ),
+        false => content_inset(receiver),
+    };
+    content_for_frame(whole, covered)
 }
 
 /// `-setMouseConfinementRect:` (10.13): keep the pointer inside `rect`, in window
@@ -1912,7 +2446,7 @@ unsafe extern "C" fn content_rect_for_frame_style(
     rect: NSRect,
     style_mask: usize,
 ) -> NSRect {
-    content_for_frame(rect, inset_of(receiver, style_mask, false))
+    content_for_frame(rect, inset_in_frame(receiver, style_mask, false))
 }
 
 unsafe extern "C" fn frame_rect_for_content_style(
@@ -1921,7 +2455,11 @@ unsafe extern "C" fn frame_rect_for_content_style(
     rect: NSRect,
     style_mask: usize,
 ) -> NSRect {
-    frame_for_content(rect, inset_of(receiver, style_mask, false))
+    frame_for_content(rect, inset_in_frame(receiver, style_mask, false))
+}
+
+fn is_maximized(sdl: sdl3::Window) -> bool {
+    !sdl.is_null() && sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0
 }
 
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
@@ -1929,9 +2467,28 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
         set_fullscreen_frame(receiver, rect);
         return;
     }
+    set_host_frame(receiver, host_for_frame(receiver, rect));
+}
+
+fn set_host_frame(receiver: Id, rect: NSRect) {
+    let sdl = window_of(receiver).sdl;
+    if is_maximized(sdl) {
+        size_settled(receiver);
+        // A visible frame can include panels outside the drawable. Only a
+        // smaller request leaves zoom, and SDL ignores sizes until restored.
+        if let Some((width, height)) = sdl3::video::window_size(sdl)
+            && (rect.size.width < f64::from(width) || rect.size.height < f64::from(height))
+            && sdl3::video::restore_window(sdl)
+        {
+            sdl3::video::sync_window(sdl);
+        }
+        if is_maximized(sdl) {
+            fit_content_view(receiver);
+            return;
+        }
+    }
     let window = window_of(receiver);
     window.requested = rect;
-    let sdl = window.sdl;
     if sdl.is_null() {
         return;
     }
@@ -1947,7 +2504,7 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
     // A hidden window takes the size at once and reports no resize, and a
     // shown one reports it later: the content view follows now either way.
     if sdl3::video::window_size(sdl) != Some((width.max(1), height.max(1))) {
-        window.size_pending = 1;
+        window.size_pending = darwin::mach::media_time();
     }
     fit_content_view_to(
         receiver,
@@ -1956,6 +2513,7 @@ unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, rect: NSRect) {
             height: f64::from(height.max(1)),
         },
     );
+    autosave_frame(receiver);
 }
 
 unsafe extern "C" fn set_frame_display(receiver: Id, sel: Sel, rect: NSRect, _display: u8) {
@@ -2011,36 +2569,40 @@ unsafe extern "C" fn set_frame_origin(
         origin.x, origin.y
     );
     sdl3::video::set_window_position(sdl, local_x, local_y);
+    autosave_frame(receiver);
 }
 
 unsafe extern "C" fn set_content_size(receiver: Id, _sel: Sel, size: NSSize) {
-    let inset = content_inset(receiver);
-    if is_fullscreen(window_of(receiver).sdl) {
-        // Native content-size changes keep the top edge, unlike assigning
-        // just the size of a bottom-left-origin frame.
-        let mut rect = unsafe { frame(receiver, objc::sel::get("frame")) };
-        rect.origin.y += rect.size.height - (size.height + inset);
-        rect.size = NSSize {
-            width: size.width,
-            height: size.height + inset,
+    let sdl = window_of(receiver).sdl;
+    let size = NSSize {
+        width: size.width,
+        height: size.height + content_inset(receiver),
+    };
+    let fullscreen = is_fullscreen(sdl);
+    if fullscreen || is_maximized(sdl) {
+        // Content-size changes keep the top edge, even across an unzoom.
+        let Some(mut rect) = fullscreen_frame(receiver).or_else(|| host_frame(receiver)) else {
+            return;
         };
-        set_fullscreen_frame(receiver, rect);
+        rect.origin.y += rect.size.height - size.height;
+        rect.size = size;
+        if fullscreen {
+            set_fullscreen_frame(receiver, rect);
+        } else {
+            set_host_frame(receiver, rect);
+        }
         return;
     }
     let window = window_of(receiver);
-    let size = NSSize {
-        width: size.width,
-        height: size.height + inset,
-    };
     window.requested.size = size;
-    let sdl = window.sdl;
     if !sdl.is_null() {
         let (width, height) = ((size.width as i32).max(1), (size.height as i32).max(1));
         sdl3::video::set_window_size(sdl, width, height);
         if sdl3::video::window_size(sdl) != Some((width, height)) {
-            window.size_pending = 1;
+            window.size_pending = darwin::mach::media_time();
         }
         fit_content_view_to(receiver, size);
+        autosave_frame(receiver);
     }
 }
 
@@ -2056,6 +2618,17 @@ unsafe extern "C" fn content_view(receiver: Id, _sel: Sel) -> Id {
 /// draws into a fraction of the window and reports a backing store that does not
 /// match it.
 unsafe extern "C" fn set_content_view(receiver: Id, _sel: Sel, view: Id) {
+    if tracing() {
+        // SAFETY: null or an object this runtime allocated.
+        let class = unsafe { objc::object::class_of(view) }.map_or(c"nil".into(), |class| {
+            // SAFETY: a class's name is a NUL-terminated string it keeps.
+            unsafe { std::ffi::CStr::from_ptr(class.name()) }.to_owned()
+        });
+        trace!(
+            "{receiver:p} content view {view:p} ({})",
+            class.to_string_lossy()
+        );
+    }
     let previous = window_of(receiver).content_view;
     if previous != view {
         crate::view::will_move_to_window(previous, receiver, std::ptr::null_mut());
@@ -2160,27 +2733,95 @@ unsafe extern "C" fn title(receiver: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(foundation::string::from_cstr(&title))
 }
 
-/// `-setRepresentedFilename:`. AppKit shows the file's proxy icon in the title
-/// bar; SDL has no such thing, so the path is only kept to be read back.
-unsafe extern "C" fn set_represented_filename(receiver: Id, _sel: Sel, filename: Id) {
+/// `-setRepresentedURL:`. AppKit shows the file's proxy icon in the title bar;
+/// SDL has no such thing, so the URL is only kept to be read back.
+unsafe extern "C" fn set_represented_url(receiver: Id, _sel: Sel, url: Id) {
     let window = window_of(receiver);
-    let copy = match filename.is_null() {
-        true => std::ptr::null_mut(),
-        false => {
-            // SAFETY: an `NSString`; copied, as the property is declared `copy`.
-            let bytes = unsafe { foundation::string::bytes(filename) };
-            foundation::string::from_str(&String::from_utf8_lossy(&bytes))
+    let old = std::mem::replace(&mut window.represented_url, objc::arc::retain(url));
+    objc::arc::release(old);
+}
+
+/// Claim the name before restoring, since applying the frame can call into
+/// guest code that tries to register another window under the same name.
+unsafe extern "C" fn set_frame_autosave_name(receiver: Id, _sel: Sel, name: Id) -> u8 {
+    // SAFETY: an NSString or nil. The registered names below are owned copies.
+    let bytes = unsafe { foundation::string::bytes(name) };
+    let name = String::from_utf8_lossy(&bytes);
+    let old = window_of(receiver).autosave_name;
+    if unsafe { foundation::string::bytes(old) } == name.as_bytes() {
+        return 1;
+    }
+    let copy = if name.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        let windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        if windows.iter().any(|&(_, object)| {
+            let other = window_of(object as Id).autosave_name;
+            !other.is_null() && unsafe { foundation::string::bytes(other) } == name.as_bytes()
+        }) {
+            return 0;
         }
+        foundation::string::from_str(&name)
     };
-    objc::arc::release(window.represented_filename);
-    window.represented_filename = copy;
+    window_of(receiver).autosave_name = copy;
+    objc::arc::release(old);
+    if !copy.is_null() {
+        restore_frame(receiver, &format!("NSWindow Frame {name}"), false);
+    }
+    1
+}
+
+/// `-frameAutosaveName`: the empty string for a window that has none.
+unsafe extern "C" fn frame_autosave_name(receiver: Id, _sel: Sel) -> Id {
+    match window_of(receiver).autosave_name {
+        name if name.is_null() => objc::arc::autorelease(foundation::string::from_str("")),
+        name => name,
+    }
+}
+
+pub(crate) fn autosave_frame(receiver: Id) {
+    if receiver.is_null() {
+        return;
+    }
+    let window = window_of(receiver);
+    let name = window.autosave_name;
+    if name.is_null() || window.sdl.is_null() || window.fullscreen != 0 || window.restoring_frame {
+        return;
+    }
+    // These modes report temporary host geometry. Zoom changes the saved frame.
+    let temporary = sdl3::video::flags::FULLSCREEN | sdl3::video::flags::MINIMIZED;
+    if sdl3::video::window_flags(window.sdl) & temporary == 0 {
+        // SAFETY: an NSWindow and its owned autosave name.
+        unsafe { save_frame_using_name(receiver, objc::sel::get("saveFrameUsingName:"), name) };
+    }
+}
+
+unsafe extern "C" fn represented_url(receiver: Id, _sel: Sel) -> Id {
+    window_of(receiver).represented_url
+}
+
+/// `-setRepresentedFilename:`: a file URL for the path, or none for the empty
+/// string.
+unsafe extern "C" fn set_represented_filename(receiver: Id, sel: Sel, filename: Id) {
+    // SAFETY: an `NSString`, or nil.
+    let bytes = unsafe { foundation::string::bytes(filename) };
+    let path = String::from_utf8_lossy(&bytes);
+    let url = match path.is_empty() {
+        true => std::ptr::null_mut(),
+        false => corefoundation::url::new_file_url(&path, path.ends_with('/')) as Id,
+    };
+    // SAFETY: this window, and a URL this function owns.
+    unsafe { set_represented_url(receiver, sel, url) };
+    objc::arc::release(url);
 }
 
 unsafe extern "C" fn represented_filename(receiver: Id, _sel: Sel) -> Id {
-    match window_of(receiver).represented_filename {
-        filename if filename.is_null() => objc::arc::autorelease(foundation::string::from_str("")),
-        filename => filename,
-    }
+    let url = window_of(receiver).represented_url;
+    // SAFETY: null or an `NSURL` this runtime allocated.
+    let path = unsafe { corefoundation::url::as_url(url as corefoundation::base::CFTypeRef) }
+        .and_then(|url| url.file_path())
+        .unwrap_or_default();
+    objc::arc::autorelease(foundation::string::from_str(&path))
 }
 
 /// `-setTitleWithRepresentedFilename:`: the represented filename, and the
@@ -2231,23 +2872,83 @@ fn set_up_first_responder(receiver: Id) {
 }
 
 fn default_first_responder(receiver: Id) -> Id {
-    let content = content_view_of(receiver);
+    // Not the frame view above it, which never takes keys.
+    let content = window_of(receiver).content_view;
     if content.is_null() || crate::event::accepts_first_responder(content) {
         return content;
     }
     // SAFETY: `-nextValidKeyView` is `NSView *(id, SEL)`.
-    let next = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(content, objc::sel::get("nextValidKeyView"))
-    };
+    let next = unsafe { objc::msg_send!(content, objc::sel::get("nextValidKeyView"); Id) };
     match crate::event::accepts_first_responder(next) {
         true => next,
         false => std::ptr::null_mut(),
     }
 }
 
+thread_local! {
+    /// The window whose ordering in progress also makes it key: the message
+    /// which orders it has no argument to say so.
+    static KEY_WHEN_ORDERED: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Send `-orderWindow:relativeTo:`, which is how AppKit's other ordering
+/// methods order a window and so the one a subclass overrides to learn of it.
+fn send_order(receiver: Id, mode: isize, other: isize, make_key: bool) {
+    let _held = objc::arc::Held::new(receiver);
+    let key = if make_key {
+        receiver
+    } else {
+        std::ptr::null_mut()
+    };
+    let outer = KEY_WHEN_ORDERED.replace(key);
+    // SAFETY: `-orderWindow:relativeTo:` is `void (id, SEL, NSInteger, NSInteger)`.
+    unsafe {
+        objc::msg_send!(
+            receiver,
+            objc::sel::get("orderWindow:relativeTo:"),
+            mode => isize,
+            other => isize; ()
+        );
+    }
+    KEY_WHEN_ORDERED.set(outer);
+}
+
 unsafe extern "C" fn make_key_and_order_front(receiver: Id, _sel: Sel, _sender: Id) {
-    order_front(receiver, true);
+    send_order(receiver, ordering::ABOVE, 0, true);
+}
+
+/// `-orderBack:`.
+unsafe extern "C" fn order_back(receiver: Id, _sel: Sel, _sender: Id) {
+    send_order(receiver, ordering::BELOW, 0, false);
+}
+
+/// `-orderFront:`: AppKit does not change the key window for this.
+unsafe extern "C" fn order_front_selector(receiver: Id, _sel: Sel, _sender: Id) {
+    let window = window_of(receiver);
+    // FIXME (ACCURACY): a toplevel's first ordering takes key, because the
+    // compositor focuses a toplevel it has just mapped.
+    let first_toplevel_ordering =
+        window.shown == 0 && presentation(window) == Presentation::Toplevel;
+    send_order(receiver, ordering::ABOVE, 0, first_toplevel_ordering);
+}
+
+/// `-makeKeyWindow`: `-orderFront:` no longer does this for a window already on
+/// screen, so a toolkit that activates one with the pair needs it done here.
+unsafe extern "C" fn make_key_window(receiver: Id, _sel: Sel) {
+    let window = window_of(receiver);
+    if window.sdl.is_null()
+        || window.shown == 0
+        || key_window() == receiver
+        || !takes_key(receiver, presentation(window))
+    {
+        return;
+    }
+    let _held = objc::arc::Held::new(receiver);
+    become_key(receiver);
+    // A popup is already above its parent, and SDL refuses to raise one.
+    if presentation(window) == Presentation::Toplevel {
+        sdl3::video::raise_window(window.sdl);
+    }
 }
 
 unsafe extern "C" fn order_front_regardless(receiver: Id, _sel: Sel) {
@@ -2257,11 +2958,14 @@ unsafe extern "C" fn order_front_regardless(receiver: Id, _sel: Sel) {
 fn order_front(receiver: Id, make_key: bool) {
     // Its views are owed their first `-updateConstraints` before it draws.
     crate::layout::note_tree_changed();
+    ask_appearance(receiver);
     let window = window_of(receiver);
     if window.sdl.is_null() {
         return;
     }
     let want = presentation(window);
+    let coming_on_screen = window.shown == 0;
+    let before = window.sdl;
     trace!(
         "{receiver:p} ordered front as {want:?}: style {:#x} level {}",
         window.style_mask, window.level,
@@ -2270,18 +2974,27 @@ fn order_front(receiver: Id, make_key: bool) {
     // window its style mask and its level after making it, and reuses one
     // window as a dialog, then as a tooltip. A popup's parent has to be on the
     // screen, so a popup with nothing to hang off stays a toplevel.
-    if want != presentation_of_sdl(window.sdl)
+    let api = api_of(window.sdl);
+    let transparency_changed = (flags_for(window, api) ^ sdl3::video::window_flags(window.sdl))
+        & sdl3::video::flags::TRANSPARENT
+        != 0;
+    if (want != presentation_of_sdl(window.sdl) || transparency_changed)
         && !(want != Presentation::Toplevel && popup_parent(receiver).is_null())
     {
-        let api = match draws_with_opengl(window.sdl) {
-            true => Api::OpenGl,
-            false => Api::Undecided,
-        };
         remake(receiver, api, want);
     }
     let window = window_of(receiver);
     let sdl = window.sdl;
     apply_style(receiver);
+    // Before it is shown, because a compositor decides whether to float a
+    // toplevel when it maps it. Not for a window already on screen, which
+    // `-orderFront:` only restacks - unless it was remade above, as a new
+    // toplevel the compositor has never mapped.
+    if want == Presentation::Toplevel && (coming_on_screen || sdl != before) {
+        sdl3::video::set_window_transient_for(sdl, dialog_owner(receiver));
+    }
+    // Told again here: a window remade above has a new SDL window.
+    tell_desktop_level(window);
     // The frame again, now that the window is the kind it is going to be: a
     // popup made a moment ago was placed against whatever its parent's position
     // was then, and a toplevel remade as a popup was never placed at all.
@@ -2291,23 +3004,36 @@ fn order_front(receiver: Id, make_key: bool) {
         sdl3::video::set_window_size(sdl, width.max(1), height.max(1));
         sdl3::video::set_window_position(sdl, local_x, local_y);
     }
-    sdl3::video::show_window(sdl);
+    match make_key {
+        true => sdl3::video::show_window(sdl),
+        false => sdl3::video::show_window_keeping_focus(sdl),
+    };
     if want == Presentation::Toplevel {
         // A popup cannot be raised - it is already above its parent, and SDL
         // refuses - and asking would only log a failure.
-        sdl3::video::raise_window(sdl);
+        if make_key {
+            sdl3::video::raise_window(sdl);
+        } else {
+            sdl3::video::raise_window_keeping_focus(sdl);
+        }
     }
     window_of(receiver).shown = 1;
     window_of(receiver).ordered = ORDERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // The host may give it the focus later, which the focus event says.
+    coreservices::process::set_in_front(has_host_focus());
+    if coming_on_screen {
+        // The pump drops what a hidden window's views ask to redraw.
+        crate::backing::needs_display_in_tree(content_view_of(receiver), 0);
+    }
     trace!(
         "{receiver:p} shown at sdl {:?} size {:?}",
         sdl3::video::window_position(sdl),
         sdl3::video::window_size(sdl),
     );
+    let _held = objc::arc::Held::new(receiver);
     set_up_first_responder(receiver);
-    if make_key && want != Presentation::Tooltip {
-        KEY.store(receiver as usize, std::sync::atomic::Ordering::Release);
-        crate::event::announce_key(receiver);
+    if make_key && takes_key(receiver, want) {
+        become_key(receiver);
     }
     // Where the window actually ended up. On a Mac a window is placed exactly
     // where it was asked to be, so a toolkit has no reason to look again; here
@@ -2317,14 +3043,105 @@ fn order_front(receiver: Id, make_key: bool) {
     // the screen for real, and Qt does not treat its window as exposed - or act
     // on any of the input it is sent - until they arrive.
     crate::event::window_geometry_changed(receiver);
+    if want == Presentation::Toplevel {
+        relink_dialogs(receiver);
+    }
+}
+
+/// Link again the dialogs on screen whose owner `owner` is, which lost their
+/// link when its SDL window was hidden or remade. A dialog still linked to
+/// another window keeps that link.
+fn relink_dialogs(owner: Id) {
+    let owner_sdl = window_of(owner).sdl;
+    let others: Vec<(sdl3::Window, Id)> = WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, object)| *object != owner as usize)
+        .map(|(sdl, object)| (*sdl as sdl3::Window, *object as Id))
+        .collect();
+    for (sdl, dialog) in others {
+        if window_of(dialog).shown != 0
+            && presentation_of_sdl(sdl) == Presentation::Toplevel
+            && sdl3::video::transient_for(sdl).is_none()
+            && dialog_owner(dialog) == owner_sdl
+        {
+            sdl3::video::set_window_transient_for(sdl, owner_sdl);
+        }
+    }
+}
+
+/// `NSWindowOrderingMode`.
+mod ordering {
+    pub const BELOW: isize = -1;
+    pub const OUT: isize = 0;
+    pub const ABOVE: isize = 1;
+}
+
+/// `-orderWindow:relativeTo:`, which makes the window key only on behalf of
+/// `-makeKeyAndOrderFront:`.
+///
+/// FIXME (ACCURACY): the host offers no stacking against a particular window,
+/// so above any window is the top, and below one leaves a window that is
+/// already on the screen where it is.
+unsafe extern "C" fn order_window_relative_to(receiver: Id, _sel: Sel, mode: isize, _other: isize) {
+    let make_key = KEY_WHEN_ORDERED.replace(std::ptr::null_mut()) == receiver;
+    match mode {
+        ordering::OUT => {
+            let _held = objc::arc::Held::new(receiver);
+            take_off_screen(receiver);
+            crate::sheet::ordered_out(receiver);
+        }
+        ordering::ABOVE => order_front(receiver, make_key),
+        ordering::BELOW if window_of(receiver).shown == 0 => order_front(receiver, false),
+        _ => {}
+    }
+}
+
+/// The SDL window of the window `receiver` is a dialog of, or null.
+///
+/// A Mac does not link a dialog to the window it was opened over, but a tiling
+/// compositor needs that link to float the dialog instead of tiling it at the
+/// size of a document window.
+///
+/// A dialog is a titled `NSPanel` that is not a utility window, which is a
+/// palette.
+///
+/// FIXME (ACCURACY): AppKit has no such link. The main window is taken for the
+/// one the panel was opened over - a panel is never main, so a dialog is never
+/// the owner of another - and where the host has the link, a window so linked
+/// stays above its owner and may be minimized with it, which on a Mac it need
+/// not be.
+fn dialog_owner(receiver: Id) -> sdl3::Window {
+    let mask = window_of(receiver).style_mask;
+    if !is_panel(receiver) || mask & style::TITLED == 0 || mask & style::UTILITY_WINDOW != 0 {
+        return std::ptr::null_mut();
+    }
+    let main = crate::event::main_window();
+    // Only a window in the table is known to be alive.
+    let Some(sdl) = WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(_, object)| *object == main as usize)
+        .map(|(sdl, _)| *sdl as sdl3::Window)
+    else {
+        return std::ptr::null_mut();
+    };
+    let owner = window_of(main);
+    if owner.shown == 0 || presentation(owner) != Presentation::Toplevel {
+        return std::ptr::null_mut();
+    }
+    trace!("{receiver:p} is a dialog of {main:p}");
+    sdl
 }
 
 /// `-setIsVisible:`, which is `-orderFront:` or `-orderOut:` by its argument.
 unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     match visible {
-        0 => unsafe { order_out(receiver, objc::sel::get("orderOut:"), std::ptr::null_mut()) },
+        0 => send_order_out(receiver),
         _ => unsafe {
-            make_key_and_order_front(
+            order_front_selector(
                 receiver,
                 objc::sel::get("orderFront:"),
                 std::ptr::null_mut(),
@@ -2333,31 +3150,52 @@ unsafe extern "C" fn set_is_visible(receiver: Id, _sel: Sel, visible: u8) {
     }
 }
 
+fn send_order_out(receiver: Id) {
+    // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
+    unsafe {
+        objc::msg_send!(
+            receiver,
+            objc::sel::get("orderOut:"),
+            std::ptr::null_mut() => Id; ()
+        );
+    }
+}
+
 unsafe extern "C" fn order_out(receiver: Id, _sel: Sel, _sender: Id) {
+    send_order(receiver, ordering::OUT, 0, false);
+}
+
+fn take_off_screen(receiver: Id) {
     trace!("{receiver:p} ordered out");
+    let _held = objc::arc::Held::new(receiver);
     let sdl = window_of(receiver).sdl;
+    let is_popup = !sdl.is_null() && presentation_of_sdl(sdl) != Presentation::Toplevel;
     if !sdl.is_null() {
+        // SDL hides a window's dialogs with it; AppKit leaves them up.
+        sdl3::video::release_transients(sdl);
         sdl3::video::hide_window(sdl);
     }
     window_of(receiver).shown = 0;
-    let _ = KEY.compare_exchange(
-        receiver as usize,
-        0,
-        std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Acquire,
-    );
+    let was_key = crate::event::forget(&KEY, receiver);
     crate::event::announce_resign(receiver);
+    if was_key && is_popup {
+        hand_key_on(&[receiver]);
+        follow_keys_with_text_input(receiver);
+    }
 }
 
 /// `-dealloc`. The content view is told it has no window before it is released,
 /// since whoever else holds it would otherwise follow `-window` into freed memory,
 /// and the window leaves every table that answers with it.
 ///
-/// The SDL window is hidden rather than destroyed: a Metal swapchain may still
-/// be keyed by it, and that table is not this crate's to clear.
-pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
+/// The SDL window is destroyed with it, and the destroy hooks retire what is
+/// keyed by it, such as a Metal swapchain with its threads and device files.
+/// A window that a live window still hangs from is only hidden, because that
+/// child could not be shown again without it.
+pub(crate) unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     crate::event::forget_announced(receiver);
     crate::sheet::forget(receiver);
+    crate::drag::forget(receiver);
     children()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2379,9 +3217,20 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         std::ptr::null_mut(),
     ));
     objc::arc::release(std::mem::replace(
-        &mut window.represented_filename,
+        &mut window.answered_background,
         std::ptr::null_mut(),
     ));
+    objc::arc::release(std::mem::replace(
+        &mut window.represented_url,
+        std::ptr::null_mut(),
+    ));
+    objc::arc::release(std::mem::replace(
+        &mut window.autosave_name,
+        std::ptr::null_mut(),
+    ));
+    for button in std::mem::take(&mut window.buttons) {
+        objc::arc::release(button);
+    }
     let frame_view = std::mem::replace(&mut window.frame_view, std::ptr::null_mut());
     // SAFETY: null or an object this runtime allocated.
     unsafe { crate::view::detach_window(frame_view, receiver) };
@@ -2390,8 +3239,15 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
         &mut window.accessories,
         std::ptr::null_mut(),
     ));
-    // SAFETY: `-orderOut:` is `void (id, SEL, id)`; it also gives up key status.
-    unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    // Not sent: a subclass must not hear of a window being freed. It also gives
+    // up key status.
+    take_off_screen(receiver);
+    let sdl = window.sdl;
+    if !sdl.is_null() && !parents_live_window(sdl) {
+        crate::opengl::protect_remade_family(sdl);
+        destroy_sdl_window(sdl);
+        window.sdl = std::ptr::null_mut();
+    }
     objc::arc::destroy_weak(&mut window.first_responder);
     objc::arc::destroy_weak(&mut window.initial_first_responder);
     WINDOWS
@@ -2403,10 +3259,10 @@ pub(crate) unsafe extern "C" fn dealloc(receiver: Id, sel: Sel) {
 
 /// `-close`: the delegate hears `-windowWillClose:` while the window is still
 /// on screen, and the application then decides whether that was its last one.
-unsafe extern "C" fn close(receiver: Id, sel: Sel) {
+unsafe extern "C" fn close(receiver: Id, _sel: Sel) {
+    let _held = objc::arc::Held::new(receiver);
     crate::event::post_for(receiver, WILL_CLOSE);
-    // SAFETY: `-orderOut:` is `void (id, SEL, id)`.
-    unsafe { order_out(receiver, sel, std::ptr::null_mut()) };
+    send_order_out(receiver);
     crate::application::window_closed();
 }
 
@@ -2415,6 +3271,7 @@ unsafe extern "C" fn perform_close(receiver: Id, _sel: Sel, _sender: Id) {
     if window_of(receiver).style_mask & style::CLOSABLE == 0 {
         return;
     }
+    let _held = objc::arc::Held::new(receiver);
     let should_close = objc::sel::get("windowShouldClose:");
     let target = [delegate_of(receiver), receiver]
         .into_iter()
@@ -2508,6 +3365,97 @@ unsafe extern "C" fn is_movable(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).immovable == 0) as u8
 }
 
+/// What `-_resizeDirectionForMouseLocation:` answers.
+mod resize_direction {
+    pub const NONE: i64 = -1;
+    pub const RIGHT: i64 = 0;
+    pub const TOP_RIGHT: i64 = 1;
+    pub const TOP: i64 = 2;
+    pub const TOP_LEFT: i64 = 3;
+    pub const LEFT: i64 = 4;
+    pub const BOTTOM_LEFT: i64 = 5;
+    pub const BOTTOM: i64 = 6;
+    pub const BOTTOM_RIGHT: i64 = 7;
+}
+
+/// The edge or corner of a resizable window of `size` that a press at `point`
+/// of it, from its bottom left, drags. The distances are AppKit's, in points.
+fn resize_direction(point: NSPoint, size: NSSize, titled: bool) -> i64 {
+    use resize_direction::*;
+    /// How far in from an edge a press takes hold of it.
+    const EDGE: f64 = 3.0;
+    /// How far out of a titled window, whose shadow a press can land on.
+    const OUTSIDE: f64 = 4.0;
+    /// A titled window's corners follow its rounded outline: what is between
+    /// these distances of the center its arc is drawn around.
+    const ROUNDED_CORNER: f64 = 16.0;
+    const ARC: std::ops::RangeInclusive<f64> = 8.2..=24.1;
+    const SQUARE_CORNER: f64 = 12.0;
+
+    let (outside, corner) = match titled {
+        true => (OUTSIDE, ROUNDED_CORNER),
+        false => (0.0, SQUARE_CORNER),
+    };
+    let from_left = point.x < size.width / 2.0;
+    let from_bottom = point.y < size.height / 2.0;
+    // How far inside the nearer edge of each axis the point is.
+    let x = point.x.min(size.width - point.x);
+    let y = point.y.min(size.height - point.y);
+    if x < -outside || y < -outside {
+        return NONE;
+    }
+    if x < corner && y < corner {
+        return match (from_bottom, from_left) {
+            _ if titled && !ARC.contains(&(corner - x).hypot(corner - y)) => NONE,
+            (true, true) => BOTTOM_LEFT,
+            (true, false) => BOTTOM_RIGHT,
+            (false, true) => TOP_LEFT,
+            (false, false) => TOP_RIGHT,
+        };
+    }
+    match (x < EDGE, y < EDGE) {
+        (true, _) if from_left => LEFT,
+        (true, _) => RIGHT,
+        (_, true) if from_bottom => BOTTOM,
+        (_, true) => TOP,
+        _ => NONE,
+    }
+}
+
+/// `-_resizeDirectionForMouseLocation:`, which Chromium asks before it takes a
+/// press in its own title bar for a drag of the window.
+unsafe extern "C" fn resize_direction_for_mouse_location(
+    receiver: Id,
+    sel: Sel,
+    point: NSPoint,
+) -> i64 {
+    use resize_direction::*;
+    let window = window_of(receiver);
+    if window.style_mask & style::RESIZABLE == 0 || is_fullscreen(window.sdl) {
+        return NONE;
+    }
+    // SAFETY: the receiver is a window.
+    let size = unsafe { frame(receiver, sel) }.size;
+    let titled = window.style_mask & style::TITLED != 0;
+    let direction = resize_direction(point, size, titled);
+    direction_within(direction, window.minimum, window.maximum)
+}
+
+/// `direction`, unless a window of these size limits cannot resize that way:
+/// an axis whose limits are equal does not.
+fn direction_within(direction: i64, minimum: NSSize, maximum: NSSize) -> i64 {
+    use resize_direction::*;
+    let fixed = |least: f64, most: f64| most > 0.0 && least == most;
+    let width = fixed(minimum.width, maximum.width);
+    let height = fixed(minimum.height, maximum.height);
+    match direction {
+        _ if width && height => NONE,
+        LEFT | RIGHT if width => NONE,
+        TOP | BOTTOM if height => NONE,
+        direction => direction,
+    }
+}
+
 /// `-performWindowDragWithEvent:`: drag the window with the pointer until the
 /// button comes up.
 ///
@@ -2598,17 +3546,24 @@ pub(crate) fn end_drag() {
 ///
 /// A palette that says yes wants clicks to reach its controls without taking key
 /// away from the document window - a tool palette whose buttons work while the
-/// text caret stays where it is. This runtime does not choose which window is
-/// key: SDL does, from the window the host's compositor focuses, and
-/// [`set_key_window`] follows it. So the flag is stored and answered rather than
-/// acted on, which keeps a guest's own `-becomesKeyOnlyIfNeeded` read - it sets
-/// it while building a palette and asks later - agreeing with what it set.
+/// text caret stays where it is. [`mouse_down`] honours it for a popup.
+///
+/// FIXME (ACCURACY): a toplevel panel takes key on any click, because the
+/// host's compositor focuses it and [`set_key_window`] follows.
 unsafe extern "C" fn becomes_key_only_if_needed(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).becomes_key_only_if_needed != 0) as u8
 }
 
 unsafe extern "C" fn set_becomes_key_only_if_needed(receiver: Id, _sel: Sel, value: u8) {
     window_of(receiver).becomes_key_only_if_needed = value as usize;
+}
+
+unsafe extern "C" fn works_when_modal(receiver: Id, _sel: Sel) -> u8 {
+    (window_of(receiver).works_when_modal != 0) as u8
+}
+
+unsafe extern "C" fn set_works_when_modal(receiver: Id, _sel: Sel, value: u8) {
+    window_of(receiver).works_when_modal = value as usize;
 }
 
 unsafe extern "C" fn hides_on_deactivate(receiver: Id, _sel: Sel) -> u8 {
@@ -2625,14 +3580,30 @@ unsafe extern "C" fn is_excluded_from_windows_menu(receiver: Id, _sel: Sel) -> u
 
 unsafe extern "C" fn set_excluded_from_windows_menu(receiver: Id, _sel: Sel, value: u8) {
     window_of(receiver).excluded_from_windows_menu = value as usize;
+    if value != 0 {
+        let app = crate::application::shared();
+        // SAFETY: `void (id, SEL, NSWindow *)`.
+        unsafe {
+            objc::msg_send!(app, objc::sel::get("removeWindowsItem:"), receiver => Id; ());
+        }
+    }
 }
 
 unsafe extern "C" fn is_key_window(receiver: Id, _sel: Sel) -> u8 {
     (key_window() == receiver) as u8
 }
 
+unsafe extern "C" fn is_main_window(receiver: Id, _sel: Sel) -> u8 {
+    (crate::event::main_window() == receiver) as u8
+}
+
+unsafe extern "C" fn make_main_window(receiver: Id, _sel: Sel) {
+    crate::event::announce_main(receiver);
+}
+
 /// AppKit's rule: a window with a title bar or a resize bar can be key (and
-/// main); a borderless one cannot unless a subclass says so.
+/// main, unless it is a panel); a borderless one cannot unless a subclass
+/// says so.
 unsafe extern "C" fn can_become_key(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).style_mask & (style::TITLED | style::RESIZABLE) != 0) as u8
 }
@@ -2683,11 +3654,19 @@ unsafe extern "C" fn screen(receiver: Id, _sel: Sel) -> Id {
     }
     let class = objc::class::ptr(objc::class::lookup(c"NSScreen").expect("NSScreen")) as Id;
     // SAFETY: `+mainScreen` is `id (Class, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(class, objc::sel::get("mainScreen"))
-    }
+    unsafe { objc::msg_send!(class, objc::sel::get("mainScreen"); Id) }
 }
+
+/// `NSBackingStoreBuffered`.
+const BACKING_STORE_BUFFERED: usize = 2;
+
+/// `-backingType`. AppKit treats the deprecated retained and nonretained
+/// stores as buffered, which is the one kind every window here has.
+unsafe extern "C" fn backing_type(_receiver: Id, _sel: Sel) -> usize {
+    BACKING_STORE_BUFFERED
+}
+
+unsafe extern "C" fn set_backing_type(_receiver: Id, _sel: Sel, _backing: usize) {}
 
 /// `-userSpaceScaleFactor`: the backing factor, as `NSScreen`'s answers, so a
 /// window and its screen agree.
@@ -2738,13 +3717,18 @@ unsafe extern "C" fn set_background_color(receiver: Id, _sel: Sel, color: Id) {
     let window = window_of(receiver);
     objc::arc::release(window.background);
     window.background = objc::arc::retain(color);
+    ask_appearance(receiver);
     crate::backing::window_background_changed(receiver);
 }
 
 /// The window's `backgroundColor` as straight RGBA: `windowBackgroundColor`
 /// in the current appearance when the program never set one.
 fn background_rgba(window: Id) -> (f64, f64, f64, f64) {
-    let color = window_of(window).background;
+    let window = window_of(window);
+    let color = match window.answered_background.is_null() {
+        true => window.background,
+        false => window.answered_background,
+    };
     match color.is_null() {
         true => crate::color::named_components(WINDOW_BACKGROUND)
             .expect("windowBackgroundColor is a named colour"),
@@ -2790,7 +3774,19 @@ unsafe extern "C" fn set_level(receiver: Id, _sel: Sel, level: isize) {
         "{receiver:p} level {} -> {level}",
         window_of(receiver).level
     );
-    window_of(receiver).level = level;
+    let window = window_of(receiver);
+    window.level = level;
+    tell_desktop_level(window);
+}
+
+/// Stacking by level is the window server's, which on the virtual desktop is
+/// this runtime's own and is told as a Mac's is.
+fn tell_desktop_level(window: &Window) {
+    if !window.sdl.is_null() {
+        // A `CGWindowLevel` is an `int32_t`.
+        let level = window.level.clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+        sdl3::desktop::set_window_level(window.sdl, level);
+    }
 }
 
 unsafe extern "C" fn level(receiver: Id, _sel: Sel) -> isize {
@@ -2873,6 +3869,11 @@ pub(crate) fn refit_inset(receiver: Id) {
         return;
     }
     window.inset = inset;
+    if is_maximized(sdl) {
+        size_settled(receiver);
+        fit_content_view(receiver);
+        return;
+    }
     // A full-screen window's size is the screen's: nothing to keep.
     if !is_fullscreen(sdl)
         && let Some((width, height)) = sdl3::video::window_size(sdl)
@@ -2890,6 +3891,20 @@ unsafe extern "C" fn collection_behavior(receiver: Id, _sel: Sel) -> usize {
 
 unsafe extern "C" fn set_collection_behavior(receiver: Id, _sel: Sel, behavior: usize) {
     window_of(receiver).collection_behavior = behavior;
+}
+
+unsafe extern "C" fn animation_behavior(receiver: Id, _sel: Sel) -> isize {
+    window_of(receiver).animation_behavior
+}
+
+/// Any value is kept, known or not, as AppKit does.
+///
+/// FIXME (ACCURACY): only a macOS host animates by it. Elsewhere the
+/// compositor chooses how a window appears and leaves.
+unsafe extern "C" fn set_animation_behavior(receiver: Id, _sel: Sel, behavior: isize) {
+    let window = window_of(receiver);
+    window.animation_behavior = behavior;
+    sdl3::video::set_animation_behavior(window.sdl, behavior);
 }
 
 unsafe extern "C" fn first_responder(receiver: Id, _sel: Sel) -> Id {
@@ -2923,6 +3938,52 @@ unsafe extern "C" fn set_initial_first_responder(receiver: Id, _sel: Sel, respon
 
 unsafe extern "C" fn initial_first_responder(receiver: Id, _sel: Sel) -> Id {
     window_of(receiver).initial_first_responder
+}
+
+/// `-recalculateKeyViewLoop`: every visible view under the content view that
+/// accepts first responder, linked into a loop in reading order - top to
+/// bottom, then left to right, in the window's coordinates.
+unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
+    fn collect(view: Id, out: &mut Vec<Id>) {
+        for child in crate::view::subviews_of(view) {
+            if crate::view::is_hidden_itself(child) {
+                continue;
+            }
+            out.push(child);
+            collect(child, out);
+        }
+    }
+    let mut views = Vec::new();
+    collect(content_view_of(receiver), &mut views);
+    // SAFETY: `-acceptsFirstResponder` is `BOOL (id, SEL)`, and
+    // `-setNextKeyView:` is `void (id, SEL, id)`, on any view.
+    let (accepts, set_next): (
+        unsafe extern "C" fn(Id, Sel) -> u8,
+        unsafe extern "C" fn(Id, Sel, Id),
+    ) = unsafe {
+        (
+            std::mem::transmute(objc::msg::entry()),
+            std::mem::transmute(objc::msg::entry()),
+        )
+    };
+    let accepts_sel = objc::sel::get("acceptsFirstResponder");
+    // SAFETY: live views of this window.
+    views.retain(|view| unsafe { accepts(*view, accepts_sel) } != 0);
+    let top_then_left = |view: &Id| {
+        let rect = crate::view::rect_in_window(*view);
+        (-(rect.origin.y + rect.size.height), rect.origin.x)
+    };
+    views.sort_by(|a, b| {
+        top_then_left(a)
+            .partial_cmp(&top_then_left(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let set_next_sel = objc::sel::get("setNextKeyView:");
+    for (i, view) in views.iter().enumerate() {
+        let next = views[(i + 1) % views.len()];
+        // SAFETY: as above.
+        unsafe { set_next(*view, set_next_sel, next) };
+    }
 }
 
 unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id) -> u8 {
@@ -2967,17 +4028,17 @@ unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id
 /// which made text appear to work at the engine layer while every committed
 /// character and IME composition was silently absent from the text client.
 fn update_text_input(receiver: Id) {
-    let window = window_of(receiver);
-    if window.sdl.is_null() {
+    let Some(host) = text_input_host(receiver) else {
         return;
-    }
+    };
+    let window = window_of(receiver);
     match crate::text::is_input_client(window.first_responder) {
         true => {
-            set_text_input_area(window);
-            sdl3::video::start_text_input(window.sdl);
+            set_text_input_area(window, host);
+            sdl3::video::start_text_input(host);
         }
         false => {
-            sdl3::video::stop_text_input(window.sdl);
+            sdl3::video::stop_text_input(host);
         }
     }
 }
@@ -2991,37 +4052,49 @@ fn update_text_input(receiver: Id) {
 /// left on would keep composing and offering accents for those keys.
 pub(crate) fn follow_key_interpretation(receiver: Id) {
     let window = window_of(receiver);
-    if window.sdl.is_null() || !crate::text::is_input_client(window.first_responder) {
+    let Some(host) = text_input_host(receiver) else {
+        return;
+    };
+    if !crate::text::is_input_client(window.first_responder) {
         return;
     }
     let interpreting = crate::text::accepts_host_text(window.first_responder);
-    if interpreting == sdl3::video::text_input_active(window.sdl) {
+    if interpreting == sdl3::video::text_input_active(host) {
         return;
     }
     match interpreting {
         true => {
-            set_text_input_area(window);
-            sdl3::video::start_text_input(window.sdl);
+            set_text_input_area(window, host);
+            sdl3::video::start_text_input(host);
         }
         false => {
-            sdl3::video::stop_text_input(window.sdl);
+            sdl3::video::stop_text_input(host);
         }
     }
 }
 
 /// Whether the host input method is resolving this window's keys into text.
 pub(crate) fn host_text_input_active(receiver: Id) -> bool {
-    let window = window_of(receiver);
-    !window.sdl.is_null() && sdl3::video::text_input_active(window.sdl)
+    text_input_host(receiver).is_some_and(sdl3::video::text_input_active)
 }
 
-fn set_text_input_area(window: &Window) {
+fn set_text_input_area(window: &Window, host: sdl3::Window) {
     let area = crate::text::input_area(window.first_responder);
     // SAFETY: an input client or the text field whose editor it is; both are
     // live views from this runtime.
-    if let Some((_, area)) = unsafe { crate::view::input_frame(area) } {
-        sdl3::video::set_text_input_area(window.sdl, area, 0);
+    let Some((sdl, mut area)) = (unsafe { crate::view::input_frame(area) }) else {
+        return;
+    };
+    // A key popup's editor is placed on the toplevel its keys arrive at.
+    if sdl != host {
+        let (Some((x, y)), Some((host_x, host_y))) = (global_position(sdl), global_position(host))
+        else {
+            return;
+        };
+        area.x += x - host_x;
+        area.y += y - host_y;
     }
+    sdl3::video::set_text_input_area(host, area, 0);
 }
 
 /// Refresh SDL's IME rectangle after the visible editor changes geometry.
@@ -3035,11 +4108,13 @@ pub(crate) unsafe fn refresh_text_input_area_for(view: Id) {
         return;
     }
     let window = window_of(receiver);
-    if !window.sdl.is_null()
-        && crate::text::is_input_client(window.first_responder)
+    let Some(host) = text_input_host(receiver) else {
+        return;
+    };
+    if crate::text::is_input_client(window.first_responder)
         && crate::text::input_area(window.first_responder) == view
     {
-        set_text_input_area(window);
+        set_text_input_area(window, host);
     }
 }
 
@@ -3221,8 +4296,7 @@ unsafe extern "C" fn validate_menu_item(receiver: Id, _sel: Sel, item: Id) -> u8
     });
     // SAFETY: `-setTitle:` is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(item, objc::sel::get("setTitle:"), title);
+        objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ());
     }
     objc::arc::release(title);
     (window.fullscreen != 0 || can_go_full_screen(window)) as u8
@@ -3230,6 +4304,18 @@ unsafe extern "C" fn validate_menu_item(receiver: Id, _sel: Sel, item: Id) -> u8
 
 unsafe extern "C" fn is_full_screen(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).fullscreen != 0) as u8
+}
+
+/// `-setIsMiniaturized:`, `-miniaturize:` and `-deminiaturize:` by a flag.
+unsafe extern "C" fn set_is_miniaturized(receiver: Id, _sel: Sel, value: u8) {
+    let name = match value != 0 {
+        true => "miniaturize:",
+        false => "deminiaturize:",
+    };
+    // SAFETY: `void (id, SEL, id)`, both.
+    unsafe {
+        objc::msg_send!(receiver, objc::sel::get(name), std::ptr::null_mut() => Id; ());
+    }
 }
 
 unsafe extern "C" fn is_miniaturized(receiver: Id, _sel: Sel) -> u8 {
@@ -3353,6 +4439,7 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
             crate::event::post_for(receiver, DID_MOVE);
         }
     }
+    autosave_frame(receiver);
     match (changed, minimized, entered, fullscreen) {
         (true, true, ..) => Some(DID_MINIATURIZE),
         (true, false, ..) => Some(DID_DEMINIATURIZE),
@@ -3365,25 +4452,43 @@ pub(crate) fn window_state_changed(receiver: Id) -> Option<&'static str> {
 /// `-zoom:`: the window manager's maximize, and back.
 unsafe extern "C" fn zoom(receiver: Id, _sel: Sel, _sender: Id) {
     let window = window_of(receiver);
-    if window.sdl.is_null() || window.style_mask & style::RESIZABLE == 0 {
+    let sdl = window.sdl;
+    if sdl.is_null() || window.style_mask & style::RESIZABLE == 0 {
         return;
     }
-    match sdl3::video::window_flags(window.sdl) & sdl3::video::flags::MAXIMIZED != 0 {
-        true => sdl3::video::restore_window(window.sdl),
-        false => sdl3::video::maximize_window(window.sdl),
-    };
+    // A zoomed frame restored at launch has no pre-zoom frame to return to.
+    if sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0 {
+        sdl3::video::restore_window(sdl);
+    } else if !sdl3::video::window_is_zoomed(sdl) && !fills_visible_frame(receiver) {
+        sdl3::video::maximize_window(sdl);
+    }
 }
 
-/// `-isZoomed`: whether the window fills its screen.
-///
-/// Asked of the window's actual size rather than remembered, because a user can
-/// zoom one by dragging it and a remembered flag would then be a claim about
-/// what the program last did.
-unsafe extern "C" fn is_zoomed(receiver: Id, sel: Sel) -> u8 {
-    // SAFETY: `-frame` is `NSRect (id, SEL)`.
-    let frame = unsafe { frame(receiver, sel) };
-    let screen = crate::geometry::primary_height();
-    (frame.size.height >= screen) as u8
+fn fills_visible_frame(receiver: Id) -> bool {
+    let mut frame = host_for_frame(receiver, send_rect_stret(receiver, "frame"));
+    if let Some((top, left, bottom, right)) = sdl3::video::window_borders(window_of(receiver).sdl) {
+        frame.origin.x -= f64::from(left);
+        frame.origin.y -= f64::from(bottom);
+        frame.size.width += f64::from(left + right);
+        frame.size.height += f64::from(top + bottom);
+    }
+    let visible = visible_frame_of(receiver);
+    // Screen bounds and window geometry can round independently to points.
+    visible.size.width > 0.0
+        && visible.size.height > 0.0
+        && (frame.origin.x - visible.origin.x).abs() <= 1.0
+        && (frame.origin.y - visible.origin.y).abs() <= 1.0
+        && (frame.size.width - visible.size.width).abs() <= 1.0
+        && (frame.size.height - visible.size.height).abs() <= 1.0
+}
+
+/// The host flag handles compositor maximization. The frame comparison also
+/// handles a zoomed window opened from the persisted geometry.
+unsafe extern "C" fn is_zoomed(receiver: Id, _sel: Sel) -> u8 {
+    let sdl = window_of(receiver).sdl;
+    u8::from(
+        !sdl.is_null() && (sdl3::video::window_is_zoomed(sdl) || fills_visible_frame(receiver)),
+    )
 }
 
 /// The size limits, kept and reported.
@@ -3408,14 +4513,91 @@ unsafe extern "C" fn set_max_size(receiver: Id, _sel: Sel, size: NSSize) {
     window_of(receiver).maximum = size;
 }
 
-/// `-standardWindowButton:`: the close, minimise and zoom buttons.
+/// `NSWindowButton`s that `-standardWindowButton:` answers with a button.
+mod window_button {
+    pub const CLOSE: usize = 0;
+    pub const MINIATURIZE: usize = 1;
+    pub const ZOOM: usize = 2;
+}
+
+fn new_window_button(frame: NSRect) -> Id {
+    let Some(class) = objc::class::lookup(c"NSButton") else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        init(
+            objc::object::create_instance(class, 0),
+            objc::sel::get("initWithFrame:"),
+            frame,
+        )
+    }
+}
+
+// Detached buttons have an intrinsic size even for a borderless style.
+unsafe extern "C" fn standard_button_for_style(
+    _receiver: Id,
+    _sel: Sel,
+    which: usize,
+    _style: usize,
+) -> Id {
+    const BUTTON_SIZE: CGFloat = 14.0;
+    match which {
+        window_button::CLOSE | window_button::MINIATURIZE | window_button::ZOOM => {
+            objc::arc::autorelease(new_window_button(NSRect {
+                origin: NSPoint::default(),
+                size: NSSize {
+                    width: BUTTON_SIZE,
+                    height: BUTTON_SIZE,
+                },
+            }))
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// `-standardWindowButton:`: the close, minimize and zoom buttons, framed
+/// where the titlebar shows them; nil for a window without them. Gecko sizes
+/// the room it leaves for them from their frames.
 ///
-/// Nil, which is what AppKit answers for a button the window's style mask does
-/// not include - and an SDL window's decorations are the platform's, not
-/// objects this runtime has. A program asking for one is usually about to hide
-/// it, which is already the case.
-unsafe extern "C" fn standard_window_button(_receiver: Id, _sel: Sel, _which: usize) -> Id {
-    std::ptr::null_mut()
+/// FIXME (ACCURACY): the buttons are not in the view hierarchy, and the
+/// window buttons drawn are the chrome's, so hiding or retargeting these
+/// changes nothing.
+unsafe extern "C" fn standard_window_button(receiver: Id, _sel: Sel, which: usize) -> Id {
+    let part = match which {
+        window_button::CLOSE => chrome::titlebar::Part::Close,
+        window_button::MINIATURIZE => chrome::titlebar::Part::Minimize,
+        window_button::ZOOM => chrome::titlebar::Part::Zoom,
+        _ => return std::ptr::null_mut(),
+    };
+    let Some(layout) = crate::decor::standard_buttons(receiver) else {
+        return std::ptr::null_mut();
+    };
+    let Some(rect) = layout.rect_of(part) else {
+        return std::ptr::null_mut();
+    };
+    // In the titlebar's coordinates, as AppKit's buttons are its subviews:
+    // a program measures the titlebar from them.
+    let frame = NSRect {
+        origin: NSPoint {
+            x: CGFloat::from(rect.x),
+            y: CGFloat::from(layout.bounds.height - rect.y - rect.height),
+        },
+        size: NSSize {
+            width: CGFloat::from(rect.width),
+            height: CGFloat::from(rect.height),
+        },
+    };
+    let window = window_of(receiver);
+    let button = &mut window.buttons[which];
+    if button.is_null() {
+        *button = new_window_button(frame);
+    } else {
+        send_frame(*button, frame);
+    }
+    *button
 }
 
 /// `-windowNumber`, which is SDL's own window id.
@@ -3476,13 +4658,25 @@ fn children() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
     &TABLE
 }
 
-unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, _ordered: isize) {
+/// `-addChildWindow:ordered:`. A child of a window on the screen is ordered
+/// onto it too, which is how Gecko shows a popup that belongs to its window.
+///
+/// FIXME (ACCURACY): a child ordered below its parent is shown above it, as
+/// the host offers no stacking against a particular window.
+unsafe extern "C" fn add_child_window(receiver: Id, _sel: Sel, child: Id, ordered: isize) {
     if child.is_null() {
         return;
     }
-    let mut table = children().lock().unwrap_or_else(|e| e.into_inner());
-    table.retain(|(_, c)| *c != child as usize);
-    table.push((receiver as usize, child as usize));
+    {
+        let mut table = children().lock().unwrap_or_else(|e| e.into_inner());
+        table.retain(|(_, c)| *c != child as usize);
+        table.push((receiver as usize, child as usize));
+    }
+    if window_of(receiver).shown != 0 && window_of(child).shown == 0 {
+        // SAFETY: `-windowNumber` is `NSInteger (id, SEL)`.
+        let parent = unsafe { objc::msg_send!(receiver, objc::sel::get("windowNumber"); isize) };
+        send_order(child, ordered, parent, false);
+    }
 }
 
 unsafe extern "C" fn remove_child_window(receiver: Id, _sel: Sel, child: Id) {
@@ -3513,17 +4707,57 @@ unsafe extern "C" fn child_windows(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn parent_window(receiver: Id, _sel: Sel) -> Id {
+    parent_of(receiver)
+}
+
+/// The window `-addChildWindow:ordered:` made `child` a child of, or nil.
+fn parent_of(child: Id) -> Id {
     children()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|(_, c)| *c == receiver as usize)
+        .find(|(_, c)| *c == child as usize)
         .map_or(std::ptr::null_mut(), |(p, _)| *p as Id)
 }
 
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _flag: u8) {}
 
 unsafe extern "C" fn ignored_object(_receiver: Id, _sel: Sel, _object: Id) {}
+
+/// `-setOpaque:`. Takes effect the next time the window is ordered front,
+/// since the host decides a window's transparency when it makes it.
+unsafe extern "C" fn set_opaque(receiver: Id, _sel: Sel, flag: u8) {
+    trace!("{receiver:p} opaque {}", flag != 0);
+    window_of(receiver).transparent = usize::from(flag == 0);
+}
+
+unsafe extern "C" fn is_opaque(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(window_of(receiver).transparent == 0)
+}
+
+/// Ask the window, so a subclass's override decides, what AppKit's compositor
+/// would: its background and whether it is opaque. The answers are kept
+/// because the window is composited off the main thread, where guest code
+/// cannot be called.
+///
+/// FIXME (ACCURACY): an override whose answer changes is only heard again
+/// when the window is ordered front or its background is set.
+fn ask_appearance(receiver: Id) {
+    let translucent = !crate::event::answers(receiver, "isOpaque");
+    let background = objc::sel::get("backgroundColor");
+    // SAFETY: null or a live object.
+    let overridden = unsafe { objc::object::class_of(receiver) }
+        .and_then(|class| class.method(background))
+        .is_some_and(|method| method.implementation() != background_color as *const c_void);
+    let answered = match overridden {
+        // SAFETY: `-backgroundColor` is `id (id, SEL)`.
+        true => objc::arc::retain(unsafe { objc::msg_send!(receiver, background; Id) }),
+        false => std::ptr::null_mut(),
+    };
+    let window = window_of(receiver);
+    window.translucent = usize::from(translucent);
+    objc::arc::release(std::mem::replace(&mut window.answered_background, answered));
+}
 
 unsafe extern "C" fn set_titlebar_transparent(receiver: Id, _sel: Sel, flag: u8) {
     window_of(receiver).titlebar_transparent = usize::from(flag != 0);
@@ -3553,14 +4787,6 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
 
 unsafe extern "C" fn no(_receiver: Id, _sel: Sel) -> u8 {
     0
-}
-
-unsafe extern "C" fn no_with_object(_receiver: Id, _sel: Sel, _object: Id) -> u8 {
-    0
-}
-
-unsafe extern "C" fn yes_with_object(_receiver: Id, _sel: Sel, _object: Id) -> u8 {
-    1
 }
 
 /// `NSWindowOcclusionStateVisible`: no compositor here reports occlusion.
@@ -3651,60 +4877,165 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::effective_of(crate::application::shared())
 }
 
-/// Send a getter answering an `NSRect`, which returns through `_stret`.
-fn send_rect(receiver: Id, selector: &str) -> NSRect {
-    if receiver.is_null() {
-        return NSRect::default();
-    }
-    // SAFETY: `NSRect (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
-            std::mem::transmute(objc::msg::entry_stret());
-        f(receiver, objc::sel::get(selector))
-    }
-}
-
 /// `-stringWithSavedFrame`: the frame and its screen's visible frame, as
 /// AppKit spells them: eight numbers, each followed by a space.
 unsafe extern "C" fn string_with_saved_frame(receiver: Id, _sel: Sel) -> Id {
-    let frame = send_rect(receiver, "frame");
-    // SAFETY: `NSScreen * (id, SEL)`.
-    let screen = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("screen"))
-    };
-    let visible = send_rect(screen, "visibleFrame");
-    let text: String = [frame, visible]
-        .iter()
-        .flat_map(|r| [r.origin.x, r.origin.y, r.size.width, r.size.height])
-        .map(|n| format!("{} ", n.round() as i64))
-        .collect();
-    objc::arc::autorelease(foundation::string::from_str(&text))
+    objc::arc::autorelease(foundation::string::from_str(&saved_frame_string(receiver)))
 }
 
-/// `-setFrameFromString:`: the first four numbers of a saved frame.
-unsafe extern "C" fn set_frame_from_string(receiver: Id, _sel: Sel, string: Id) {
-    // SAFETY: an `NSString` or nil.
-    let text = String::from_utf8_lossy(&unsafe { foundation::string::bytes(string) }).into_owned();
-    let numbers: Vec<f64> = text
-        .split_whitespace()
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    let [x, y, width, height, ..] = numbers[..] else {
-        return;
-    };
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let frame = NSRect {
+fn saved_frame_string(receiver: Id) -> String {
+    [
+        send_rect_stret(receiver, "frame"),
+        visible_frame_of(receiver),
+    ]
+    .iter()
+    .flat_map(|r| [r.origin.x, r.origin.y, r.size.width, r.size.height])
+    .map(|n| format!("{} ", n.round() as i64))
+    .collect()
+}
+
+fn visible_frame_of(receiver: Id) -> NSRect {
+    // SAFETY: `NSScreen * (id, SEL)`.
+    let screen = unsafe { objc::msg_send!(receiver, objc::sel::get("screen"); Id) };
+    send_rect_stret(screen, "visibleFrame")
+}
+
+fn read_saved_rect(fields: &mut std::str::SplitWhitespace<'_>) -> Option<NSRect> {
+    let mut number = || fields.next()?.parse::<f64>().ok().filter(|n| n.is_finite());
+    let (x, y, width, height) = (number()?, number()?, number()?, number()?);
+    (width > 0.0 && height > 0.0).then_some(NSRect {
         origin: NSPoint { x, y },
         size: NSSize { width, height },
-    };
+    })
+}
+
+fn apply_saved_frame(receiver: Id, frame: NSRect) {
     // SAFETY: `void (id, SEL, NSRect, BOOL)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel, NSRect, u8) = std::mem::transmute(objc::msg::entry());
         f(receiver, objc::sel::get("setFrame:display:"), frame, 1);
     }
+}
+
+unsafe extern "C" fn set_frame_from_string(receiver: Id, _sel: Sel, string: Id) {
+    // SAFETY: an NSString or nil.
+    let bytes = unsafe { foundation::string::bytes(string) };
+    if let Some(frame) = read_saved_rect(&mut String::from_utf8_lossy(&bytes).split_whitespace()) {
+        apply_saved_frame(receiver, frame);
+    }
+}
+
+/// The name is an NSString or nil.
+unsafe fn frame_preference_key(name: Id) -> Option<String> {
+    let bytes = unsafe { foundation::string::bytes(name) };
+    (!bytes.is_empty()).then(|| format!("NSWindow Frame {}", String::from_utf8_lossy(&bytes)))
+}
+
+unsafe extern "C" fn save_frame_using_name(receiver: Id, _sel: Sel, name: Id) {
+    if let Some(key) = unsafe { frame_preference_key(name) } {
+        preferences::set_value(
+            &preferences::current_application(),
+            &key,
+            Some(Value::String(saved_frame_string(receiver))),
+        );
+    }
+}
+
+unsafe extern "C" fn remove_frame_using_name(_class: Id, _sel: Sel, name: Id) {
+    if let Some(key) = unsafe { frame_preference_key(name) } {
+        preferences::set_value(&preferences::current_application(), &key, None);
+    }
+}
+
+/// Preserve the frame's relative placement when its saved display is gone.
+fn rebase_saved_frame(frame: &mut NSRect, saved_screen: NSRect) {
+    let screens = sdl3::video::displays()
+        .into_iter()
+        .filter_map(sdl3::video::display_usable_bounds)
+        .map(|b| crate::geometry::rect_from_sdl(b.x, b.y, b.w, b.h));
+    let mut screens = screens.peekable();
+    let Some(&fallback) = screens.peek() else {
+        return;
+    };
+    if screens.any(|screen| screen == saved_screen) {
+        return;
+    }
+    let place = |position: f64, old_space: f64, new_space: f64| {
+        ((position / old_space.max(1.0)).clamp(0.0, 1.0) * new_space.max(0.0)).round()
+    };
+    frame.origin.x = fallback.origin.x
+        + place(
+            frame.origin.x - saved_screen.origin.x,
+            saved_screen.size.width - frame.size.width,
+            fallback.size.width - frame.size.width,
+        );
+    frame.origin.y = fallback.origin.y
+        + place(
+            frame.origin.y - saved_screen.origin.y,
+            saved_screen.size.height - frame.size.height,
+            fallback.size.height - frame.size.height,
+        );
+}
+
+fn restore_frame(receiver: Id, key: &str, force: bool) -> bool {
+    let window = window_of(receiver);
+    if window.sdl.is_null() {
+        return false;
+    }
+    let Some(Value::String(text)) = preferences::value(&preferences::current_application(), key)
+    else {
+        return false;
+    };
+    let mut fields = text.split_whitespace();
+    let Some(mut frame) = read_saved_rect(&mut fields) else {
+        return false;
+    };
+    if let Some(saved_screen) = read_saved_rect(&mut fields) {
+        rebase_saved_frame(&mut frame, saved_screen);
+    }
+    let limit = |value: f64, minimum: f64, maximum: f64| {
+        if maximum > 0.0 {
+            value.min(maximum).max(minimum)
+        } else {
+            value.max(minimum)
+        }
+    };
+    let size = if force || window.style_mask & style::RESIZABLE != 0 {
+        NSSize {
+            width: limit(frame.size.width, window.minimum.width, window.maximum.width),
+            height: limit(
+                frame.size.height,
+                window.minimum.height,
+                window.maximum.height,
+            ),
+        }
+    } else {
+        send_rect_stret(receiver, "frame").size
+    };
+    frame.origin.y += frame.size.height - size.height;
+    frame.size = size;
+    // Restore without replacing the persisted frame with one constrained
+    // by today's display or the window's current size limits.
+    objc::arc::retain(receiver);
+    let restoring = std::mem::replace(&mut window_of(receiver).restoring_frame, true);
+    apply_saved_frame(receiver, frame);
+    window_of(receiver).restoring_frame = restoring;
+    objc::arc::release(receiver);
+    true
+}
+
+unsafe extern "C" fn set_frame_using_name_force(
+    receiver: Id,
+    _sel: Sel,
+    name: Id,
+    force: u8,
+) -> u8 {
+    let key = unsafe { frame_preference_key(name) };
+    u8::from(key.is_some_and(|key| restore_frame(receiver, &key, force != 0)))
+}
+
+unsafe extern "C" fn set_frame_using_name(receiver: Id, sel: Sel, name: Id) -> u8 {
+    unsafe { set_frame_using_name_force(receiver, sel, name, 0) }
 }
 
 pub(crate) fn install() {
@@ -3717,21 +5048,32 @@ pub(crate) fn install() {
     methods!(panel, {
         "becomesKeyOnlyIfNeeded" => becomes_key_only_if_needed, c"c16@0:8";
         "setBecomesKeyOnlyIfNeeded:" => set_becomes_key_only_if_needed, c"v20@0:8c16";
+        "canBecomeMainWindow" => no, c"c16@0:8";
+    });
+    let theme_frame = objc::class::lookup(c"NSThemeFrame").expect("declared before its methods");
+    methods!(theme_frame, {
+        "_closeButtonOrigin" => close_button_origin, c"{CGPoint=dd}16@0:8";
+        "_titlebarHeight" => theme_frame_titlebar_height, c"d16@0:8";
+        "_tileTitlebarAndRedisplay:" => tile_titlebar, c"v20@0:8c16";
     });
     let class = objc::class::lookup(c"NSWindow").expect("declared before its methods");
     class_methods!(class, {
+        "standardWindowButton:forStyleMask:" => standard_button_for_style, c"@32@0:8Q16Q24";
         "windowNumberAtPoint:belowWindowWithWindowNumber:" => window_number_at_point,
             c"q40@0:8{CGPoint=dd}16q32";
         "contentRectForFrameRect:styleMask:" => content_rect_for_frame_style,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
         "frameRectForContentRect:styleMask:" => frame_rect_for_content_style,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16Q48";
+        "frameViewClassForStyleMask:" => frame_view_class, c"#24@0:8Q16";
+        "removeFrameUsingName:" => remove_frame_using_name, c"v24@0:8@16";
         // Windows never merge into tabs here, which is what turning it off asks.
         "setAllowsAutomaticWindowTabbing:" => ignored_flag, c"v20@0:8c16";
     });
     methods!(class, {
         "appearance" => appearance, c"@16@0:8";
         "setAppearance:" => set_appearance, c"v24@0:8@16";
+        "windowTitlebarLayoutDirection" => crate::application::layout_direction, c"q16@0:8";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
         "init" => init_plain, c"@16@0:8";
         "initWithContentRect:styleMask:backing:defer:" => init_with_content_rect,
@@ -3786,14 +5128,15 @@ pub(crate) fn install() {
         "title" => title, c"@16@0:8";
         "setTitle:" => set_title, c"v24@0:8@16";
         "makeKeyAndOrderFront:" => make_key_and_order_front, c"v24@0:8@16";
-        "makeKeyWindow" => ignored, c"v16@0:8";
-        "makeMainWindow" => ignored, c"v16@0:8";
+        "makeKeyWindow" => make_key_window, c"v16@0:8";
+        "makeMainWindow" => make_main_window, c"v16@0:8";
         // Private. The number is SDL's window id and cannot be reassigned;
         // Gecko sets -1 then the old number back to reset a reshown popup in
         // the window server's cache, which this runtime has no counterpart of.
         "_setWindowNumber:" => ignored_integer, c"v24@0:8q16";
-        "orderFront:" => make_key_and_order_front, c"v24@0:8@16";
+        "orderFront:" => order_front_selector, c"v24@0:8@16";
         "orderFrontRegardless" => order_front_regardless, c"v16@0:8";
+        "orderWindow:relativeTo:" => order_window_relative_to, c"v32@0:8q16q24";
         "orderOut:" => order_out, c"v24@0:8@16";
         "close" => close, c"v16@0:8";
         "dealloc" => dealloc, c"v16@0:8";
@@ -3805,7 +5148,7 @@ pub(crate) fn install() {
         "canBecomeMainWindow" => can_become_key, c"c16@0:8";
         "constrainFrameRect:toScreen:" => constrain_frame_rect,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
-        "isMainWindow" => is_key_window, c"c16@0:8";
+        "isMainWindow" => is_main_window, c"c16@0:8";
         "isVisible" => is_visible, c"c16@0:8";
         "setIsVisible:" => set_is_visible, c"v20@0:8c16";
         // One space: ordering any window in puts it on the active one.
@@ -3826,13 +5169,15 @@ pub(crate) fn install() {
         "styleMask" => style_mask, c"Q16@0:8";
         "setStyleMask:" => set_style_mask, c"v24@0:8Q16";
         "setReleasedWhenClosed:" => ignored_flag, c"v20@0:8c16";
-        "isOpaque" => yes, c"c16@0:8";
-        "setOpaque:" => ignored_flag, c"v20@0:8c16";
+        "isOpaque" => is_opaque, c"c16@0:8";
+        "backingType" => backing_type, c"Q16@0:8";
+        "setBackingType:" => set_backing_type, c"v24@0:8Q16";
+        "setOpaque:" => set_opaque, c"v20@0:8c16";
         "setHidesOnDeactivate:" => set_hides_on_deactivate, c"v20@0:8c16";
         "hidesOnDeactivate" => hides_on_deactivate, c"c16@0:8";
         "setExcludedFromWindowsMenu:" => set_excluded_from_windows_menu, c"v20@0:8c16";
         "isExcludedFromWindowsMenu" => is_excluded_from_windows_menu, c"c16@0:8";
-        "orderBack:" => ignored_object, c"v24@0:8@16";
+        "orderBack:" => order_back, c"v24@0:8@16";
         "occlusionState" => visible_occlusion, c"Q16@0:8";
         "setToolbar:" => ignored_object, c"v24@0:8@16";
         "contentBorderThicknessForEdge:" => zero_border, c"d24@0:8Q16";
@@ -3842,10 +5187,11 @@ pub(crate) fn install() {
         "setRestorationClass:" => ignored_integer, c"v24@0:8#16";
         "restorationClass" => nil, c"#16@0:8";
         "invalidateRestorableState" => ignored, c"v16@0:8";
-        // Frames are not persisted, so a saved one is never there to restore.
-        "saveFrameUsingName:" => ignored_integer, c"v24@0:8@16";
-        "setFrameUsingName:" => no_with_object, c"c24@0:8@16";
-        "setFrameAutosaveName:" => yes_with_object, c"c24@0:8@16";
+        "saveFrameUsingName:" => save_frame_using_name, c"v24@0:8@16";
+        "setFrameUsingName:" => set_frame_using_name, c"c24@0:8@16";
+        "setFrameUsingName:force:" => set_frame_using_name_force, c"c28@0:8@16c24";
+        "setFrameAutosaveName:" => set_frame_autosave_name, c"c24@0:8@16";
+        "frameAutosaveName" => frame_autosave_name, c"@16@0:8";
         "stringWithSavedFrame" => string_with_saved_frame, c"@16@0:8";
         "setFrameFromString:" => set_frame_from_string, c"v24@0:8@16";
         // The textured bottom bar: no such chrome is drawn here.
@@ -3854,18 +5200,20 @@ pub(crate) fn install() {
         "setShowsResizeIndicator:" => ignored_flag, c"v20@0:8c16";
         "standardWindowButton:" => standard_window_button, c"@24@0:8Q16";
         "windowNumber" => window_number, c"q16@0:8";
+        "orderedIndex" => ordered_index, c"q16@0:8";
         "setTitlebarAppearsTransparent:" => set_titlebar_transparent, c"v20@0:8c16";
         "titlebarAppearsTransparent" => titlebar_transparent, c"c16@0:8";
         "setTitleVisibility:" => set_title_visibility, c"v24@0:8q16";
         "titleVisibility" => title_visibility, c"q16@0:8";
+        // FIXME (ACCURACY): kept and read back; the title bar is drawn with no
+        // separator whatever the style.
+        "titlebarSeparatorStyle" => crate::props::get_integer, c"q16@0:8";
+        "setTitlebarSeparatorStyle:" => crate::props::set_integer, c"v24@0:8q16";
         "setTabbingMode:" => ignored_integer, c"v24@0:8q16";
-        "setAnimationBehavior:" => ignored_integer, c"v24@0:8q16";
+        "animationBehavior" => animation_behavior, c"q16@0:8";
+        "setAnimationBehavior:" => set_animation_behavior, c"v24@0:8q16";
         "setHasShadow:" => ignored_flag, c"v20@0:8c16";
         "setOneShot:" => ignored_flag, c"v20@0:8c16";
-        // Drag-and-drop from the host is not delivered; accepting the registration
-        // keeps SDL's window setup from failing on it.
-        "registerForDraggedTypes:" => ignored_object, c"v24@0:8@16";
-        "unregisterDraggedTypes" => ignored, c"v16@0:8";
         // The window is always presented in the host's colour space; SDL 1.2 sets sRGB.
         "setColorSpace:" => ignored_object, c"v24@0:8@16";
         // No shadow is drawn, so there is none to recompute.
@@ -3873,11 +5221,14 @@ pub(crate) fn install() {
         // A no-op on every macOS since 10.10; Unity 5 still sends it.
         "useOptimizedDrawing:" => ignored_flag, c"v20@0:8c16";
         "setDocumentEdited:" => ignored_flag, c"v20@0:8c16";
-        "setWorksWhenModal:" => ignored_flag, c"v20@0:8c16";
+        "worksWhenModal" => works_when_modal, c"c16@0:8";
+        "setWorksWhenModal:" => set_works_when_modal, c"v20@0:8c16";
         "setResizeIncrements:" => ignored_size, c"v32@0:8{CGSize=dd}16";
         "setTitleWithRepresentedFilename:" => set_title_with_represented_filename, c"v24@0:8@16";
         "representedFilename" => represented_filename, c"@16@0:8";
         "setRepresentedFilename:" => set_represented_filename, c"v24@0:8@16";
+        "representedURL" => represented_url, c"@16@0:8";
+        "setRepresentedURL:" => set_represented_url, c"v24@0:8@16";
         "ignoresMouseEvents" => no, c"c16@0:8";
         "toolbar" => nil, c"@16@0:8";
         "depthLimit" => zero_depth, c"i16@0:8";
@@ -3891,6 +5242,8 @@ pub(crate) fn install() {
         "showsToolbarButton" => shows_toolbar_button, c"c16@0:8";
         "setMovable:" => set_movable, c"v20@0:8c16";
         "isMovable" => is_movable, c"c16@0:8";
+        "_resizeDirectionForMouseLocation:" => resize_direction_for_mouse_location,
+            c"q32@0:8{CGPoint=dd}16";
         "performWindowDragWithEvent:" => perform_window_drag_with_event, c"v24@0:8@16";
         "setIgnoresMouseEvents:" => ignored_flag, c"v20@0:8c16";
         "collectionBehavior" => collection_behavior, c"Q16@0:8";
@@ -3898,6 +5251,7 @@ pub(crate) fn install() {
         "firstResponder" => first_responder, c"@16@0:8";
         "makeFirstResponder:" => make_first_responder, c"c24@0:8@16";
         "initialFirstResponder" => initial_first_responder, c"@16@0:8";
+        "recalculateKeyViewLoop" => recalculate_key_view_loop, c"v16@0:8";
         "nextResponder" => next_responder, c"@16@0:8";
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setInitialFirstResponder:" => set_initial_first_responder, c"v24@0:8@16";
@@ -3921,7 +5275,10 @@ pub(crate) fn install() {
         "performMiniaturize:" => miniaturize, c"v24@0:8@16";
         "deminiaturize:" => deminiaturize, c"v24@0:8@16";
         "isMiniaturized" => is_miniaturized, c"c16@0:8";
+        "setIsMiniaturized:" => set_is_miniaturized, c"v20@0:8c16";
         "isZoomed" => is_zoomed, c"c16@0:8";
+        // As NSView's: no live-resize session is ever started here.
+        "inLiveResize" => no, c"c16@0:8";
         "center" => ignored, c"v16@0:8";
         "display" => display_window, c"v16@0:8";
         "displayIfNeeded" => ignored, c"v16@0:8";
@@ -3947,6 +5304,26 @@ mod fullscreen_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_window_takes_key_when_it_can_become_key_unless_it_is_a_tooltip() {
+        crate::bootstrap();
+        let window =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        let body = window_of(window);
+
+        for level in [0, window_level::FLOATING, window_level::POPUP_MENU] {
+            body.level = level;
+            body.style_mask = 0;
+            assert!(!takes_key(window, presentation(body)), "level {level}");
+            body.style_mask = style::RESIZABLE;
+            assert!(takes_key(window, presentation(body)), "level {level}");
+        }
+
+        body.level = window_level::SCREEN_SAVER;
+        assert!(!takes_key(window, presentation(body)));
+        objc::arc::release(window);
+    }
+
     /// What a window is, is read off its style mask and its level together -
     /// and is read again at every ordering, because a toolkit reuses one window
     /// as a dialog and then as a tooltip.
@@ -3968,6 +5345,16 @@ mod tests {
         body.style_mask = 0;
         body.level = 0;
         assert_eq!(presentation(body), Presentation::Toplevel);
+
+        // Borderless above the ordinary level is a popup when it hides on
+        // deactivation, and a toplevel otherwise.
+        body.level = window_level::FLOATING;
+        assert_eq!(presentation(body), Presentation::Toplevel);
+        body.hides_on_deactivate = 1;
+        assert_eq!(presentation(body), Presentation::Menu);
+        body.level = window_level::NORMAL;
+        assert_eq!(presentation(body), Presentation::Toplevel);
+        body.hides_on_deactivate = 0;
 
         // Borderless at menu level and above are the two popups.
         body.level = window_level::POPUP_MENU;
@@ -4016,6 +5403,430 @@ mod tests {
     /// A window with no SDL window behind it still records its alpha: the
     /// property reads back what the program set, whether or not the host
     /// composites it.
+    fn titled_window() -> Id {
+        made_window(c"NSWindow", style::TITLED)
+    }
+
+    fn made_window(class: &std::ffi::CStr, style_mask: usize) -> Id {
+        crate::bootstrap();
+        let rect = NSRect {
+            origin: NSPoint { x: 20.0, y: 20.0 },
+            size: NSSize {
+                width: 180.0,
+                height: 120.0,
+            },
+        };
+        let object = objc::object::create_instance(objc::class::lookup(class).expect("a class"), 0);
+        unsafe {
+            init_with_content_rect(
+                object,
+                objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                rect,
+                style_mask,
+                0,
+                0,
+            )
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_dialog_is_not_modal_for_a_window_that_was_ordered_out() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let first = titled_window();
+        let second = titled_window();
+        let order = objc::sel::get("orderFront:");
+        // SAFETY: two windows this test made.
+        unsafe {
+            order_front_selector(first, order, std::ptr::null_mut());
+            order_front_selector(second, order, std::ptr::null_mut());
+            order_out(first, objc::sel::get("orderOut:"), std::ptr::null_mut());
+        }
+        set_key_window(std::ptr::null_mut());
+        assert_eq!(crate::dialog::parent(), window_of(second).sdl);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn order_front_keeps_key_on_a_shown_window_and_make_key_window_moves_it() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let first = titled_window();
+        let second = titled_window();
+        let order = objc::sel::get("orderFront:");
+        unsafe {
+            order_front_selector(first, order, std::ptr::null_mut());
+            order_front_selector(second, order, std::ptr::null_mut());
+            assert_eq!(key_window(), second);
+
+            order_front_selector(first, order, std::ptr::null_mut());
+            assert_eq!(key_window(), second);
+
+            set_is_visible(first, objc::sel::get("setIsVisible:"), 1);
+            assert_eq!(key_window(), second);
+
+            make_key_window(first, objc::sel::get("makeKeyWindow"));
+            assert_eq!(key_window(), first);
+
+            window_of(second).style_mask = 0;
+            make_key_window(second, objc::sel::get("makeKeyWindow"));
+            assert_eq!(key_window(), first);
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_is_all_content_has_no_menu_bar() {
+        crate::bootstrap();
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let dialog = style::TITLED | style::FULL_SIZE_CONTENT;
+        assert!(is_menuless(window, dialog));
+        assert!(!is_menuless(window, dialog | style::CLOSABLE));
+        assert!(!is_menuless(window, style::TITLED));
+        objc::arc::release(window);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_titled_panel_is_a_dialog_of_the_window_it_was_opened_over() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let document = made_window(
+            c"NSWindow",
+            style::TITLED | style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE,
+        );
+        unsafe {
+            order_front_selector(
+                document,
+                objc::sel::get("orderFront:"),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(crate::event::main_window(), document);
+
+        // With the miniaturize bit, which Qt 6.3 and later set on every window.
+        let dialog = made_window(
+            c"NSPanel",
+            style::TITLED | style::CLOSABLE | style::MINIATURIZABLE | style::RESIZABLE,
+        );
+        assert_eq!(dialog_owner(dialog), window_of(document).sdl);
+        // A window that is not a panel belongs to nothing, whatever its buttons.
+        let other = made_window(c"NSWindow", style::TITLED | style::CLOSABLE);
+        assert!(dialog_owner(other).is_null());
+        // Nor does a palette, or a panel with no title bar.
+        let palette = made_window(c"NSPanel", style::TITLED | style::UTILITY_WINDOW);
+        assert!(dialog_owner(palette).is_null());
+        let bare = made_window(c"NSPanel", style::RESIZABLE);
+        assert!(dialog_owner(bare).is_null());
+    }
+
+    fn maximized_window() -> Id {
+        let window = made_window(c"NSWindow", style::TITLED | style::RESIZABLE);
+        order_front(window, true);
+        // Ordering can replace the SDL window to apply client decorations.
+        let sdl = window_of(window).sdl;
+        assert!(sdl3::video::maximize_window(sdl));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            crate::event::pump(std::ptr::null_mut());
+            if sdl3::video::window_flags(sdl) & sdl3::video::flags::MAXIMIZED != 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "maximize timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        window
+    }
+
+    #[test]
+    fn setting_a_smaller_frame_unzooms_the_window() {
+        if !sdl3::isolated::run_here_on_dummy_desktop("960x640") {
+            return;
+        }
+        let window = maximized_window();
+        let target = NSRect {
+            origin: NSPoint { x: 160.0, y: 100.0 },
+            size: NSSize {
+                width: 600.0,
+                height: 430.0,
+            },
+        };
+        unsafe { set_frame_display(window, objc::sel::get("setFrame:display:"), target, 1) };
+        crate::event::pump(std::ptr::null_mut());
+        assert_eq!(unsafe { is_zoomed(window, objc::sel::get("isZoomed")) }, 0);
+        assert_eq!(host_frame(window), Some(target));
+        assert_eq!(unsafe { frame(window, objc::sel::get("frame")) }, target);
+    }
+
+    #[test]
+    fn setting_a_smaller_content_size_unzooms_and_keeps_the_top_edge() {
+        if !sdl3::isolated::run_here_on_dummy_desktop("960x640") {
+            return;
+        }
+        let window = maximized_window();
+        let before = host_frame(window).unwrap();
+        let size = NSSize {
+            width: before.size.width,
+            height: 430.0,
+        };
+        unsafe { set_content_size(window, objc::sel::get("setContentSize:"), size) };
+        crate::event::pump(std::ptr::null_mut());
+        assert_eq!(unsafe { is_zoomed(window, objc::sel::get("isZoomed")) }, 0);
+        assert_eq!(
+            crate::view::frame_of(window_of(window).content_view).size,
+            size
+        );
+        let after = host_frame(window).unwrap();
+        assert_eq!(
+            after.origin.y + after.size.height,
+            before.origin.y + before.size.height
+        );
+        assert_eq!(after.origin.x, before.origin.x);
+    }
+
+    #[test]
+    #[ignore = "requires a window manager that maximizes windows"]
+    fn a_maximized_window_keeps_its_host_size_across_titlebar_changes() {
+        let window = maximized_window();
+        let host = host_frame(window).unwrap();
+        let check_size = || {
+            let actual = unsafe { frame(window, objc::sel::get("frame")) };
+            assert_eq!(
+                actual.size,
+                content_for_frame(host, inset_above_frame(window)).size
+            );
+            let content = crate::view::frame_of(window_of(window).content_view);
+            assert_eq!(
+                content.size,
+                content_for_frame(host, content_inset(window)).size
+            );
+            assert_eq!(window_of(window).size_pending, 0.0);
+        };
+        let restore = window_of(window).requested;
+        let mut larger = host;
+        larger.size.height += 60.0;
+        for extra in [style::FULL_SIZE_CONTENT, 0] {
+            unsafe {
+                set_style_mask(
+                    window,
+                    objc::sel::get("setStyleMask:"),
+                    style::TITLED | style::RESIZABLE | extra,
+                );
+                set_frame_display(window, objc::sel::get("setFrame:display:"), larger, 1);
+                check_size();
+                set_content_size(window, objc::sel::get("setContentSize:"), larger.size);
+                check_size();
+                assert_eq!(window_of(window).requested, restore);
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_popup_gets_the_keys_of_the_window_under_it_and_returns_key_when_ordered_out() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let Some(probe) = sdl3::video::create_window(c"key popup preflight", 32, 32, 0) else {
+            return; // no graphical SDL display available
+        };
+        sdl3::video::destroy_window(probe);
+        let under = titled_window();
+        let popup = titled_window();
+        window_of(popup).style_mask = style::RESIZABLE;
+        window_of(popup).level = window_level::POPUP_MENU;
+        let order = objc::sel::get("makeKeyAndOrderFront:");
+        unsafe {
+            make_key_and_order_front(under, order, std::ptr::null_mut());
+            assert_eq!(key_target(under), under);
+
+            make_key_and_order_front(popup, order, std::ptr::null_mut());
+            assert_eq!(presentation_of_sdl(sdl_window(popup)), Presentation::Menu);
+            assert_eq!(key_window(), popup);
+            assert_eq!(key_target(under), popup);
+
+            order_out(popup, objc::sel::get("orderOut:"), std::ptr::null_mut());
+            assert_eq!(key_window(), under);
+            assert_eq!(key_target(under), under);
+        }
+    }
+
+    static DESTROYED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+    fn note_destroyed(window: sdl3::Window) {
+        DESTROYED.lock().unwrap().push(window as usize);
+    }
+
+    /// A toolkit makes a new window for every menu and tooltip and frees it
+    /// after. Its SDL window must go too, or every one keeps its Metal
+    /// swapchain, threads and device files until the process runs out.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_freed_window_destroys_its_sdl_window_and_leaves_the_others() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        add_destroy_hook(note_destroyed);
+        let kept = titled_window();
+        let freed = titled_window();
+        let kept_sdl = window_of(kept).sdl;
+        let freed_sdl = window_of(freed).sdl;
+        assert!(sdl3::video::live_window_id(freed_sdl).is_some());
+
+        assert_eq!(objc::arc::retain_count(freed), 1);
+        objc::arc::release(freed);
+        assert!(sdl3::video::live_window_id(freed_sdl).is_none());
+        assert!(DESTROYED.lock().unwrap().contains(&(freed_sdl as usize)));
+
+        assert!(sdl3::video::live_window_id(kept_sdl).is_some());
+        assert!(!DESTROYED.lock().unwrap().contains(&(kept_sdl as usize)));
+        objc::arc::release(kept);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_panel_taking_key_leaves_the_main_window_main() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let document = titled_window();
+        let panel =
+            objc::object::create_instance(objc::class::lookup(c"NSPanel").expect("NSPanel"), 0);
+        window_of(panel).style_mask = style::TITLED;
+        let is_main = objc::sel::get("isMainWindow");
+        unsafe {
+            crate::event::announce_key(document);
+            assert_eq!(is_main_window(document, is_main), 1);
+
+            crate::event::announce_key(panel);
+            assert_eq!(is_main_window(document, is_main), 1);
+            assert_eq!(is_main_window(panel, is_main), 0);
+
+            crate::event::announce_resign(document);
+            assert_eq!(is_main_window(document, is_main), 0);
+        }
+    }
+
+    #[test]
+    fn key_goes_to_the_main_window_when_a_key_popup_is_ordered_out() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let Some(probe) = sdl3::video::create_window(c"key after preflight", 32, 32, 0) else {
+            return; // no graphical SDL display available
+        };
+        sdl3::video::destroy_window(probe);
+        let main = titled_window();
+        let later = titled_window();
+        let popup = made_window(c"NSPanel", style::RESIZABLE);
+        window_of(popup).level = window_level::POPUP_MENU;
+        let order = objc::sel::get("makeKeyAndOrderFront:");
+        unsafe {
+            make_key_and_order_front(later, order, std::ptr::null_mut());
+            make_key_and_order_front(main, order, std::ptr::null_mut());
+            order_front_regardless(later, objc::sel::get("orderFrontRegardless"));
+            make_key_and_order_front(popup, order, std::ptr::null_mut());
+            assert_eq!(key_window(), popup);
+
+            order_out(popup, objc::sel::get("orderOut:"), std::ptr::null_mut());
+            assert_eq!(key_window(), main);
+        }
+    }
+
+    #[test]
+    fn a_key_popup_resigns_with_the_host_focus_and_is_key_again_when_it_returns() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let Some(probe) = sdl3::video::create_window(c"key restore preflight", 32, 32, 0) else {
+            return; // no graphical SDL display available
+        };
+        sdl3::video::destroy_window(probe);
+        let under = titled_window();
+        let popup = made_window(c"NSPanel", style::RESIZABLE);
+        window_of(popup).level = window_level::POPUP_MENU;
+        let order = objc::sel::get("makeKeyAndOrderFront:");
+        let focus = |gained| {
+            crate::event::deliver_past_modal(sdl3::video::Event::WindowFocus {
+                window: sdl3::video::window_id(unsafe { sdl_window(under) }),
+                gained,
+            });
+        };
+        unsafe {
+            make_key_and_order_front(under, order, std::ptr::null_mut());
+            make_key_and_order_front(popup, order, std::ptr::null_mut());
+        }
+        assert_eq!(crate::event::announced_key(), popup);
+
+        focus(false);
+        assert!(crate::event::announced_key().is_null());
+
+        focus(true);
+        assert_eq!(key_window(), popup);
+        assert_eq!(crate::event::announced_key(), popup);
+        assert_eq!(crate::event::main_window(), under);
+    }
+
+    #[test]
+    fn a_mouse_down_makes_a_popup_key_unless_it_becomes_key_only_if_needed() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        let Some(probe) = sdl3::video::create_window(c"click key preflight", 32, 32, 0) else {
+            return; // no graphical SDL display available
+        };
+        sdl3::video::destroy_window(probe);
+        let under = titled_window();
+        let popup = made_window(c"NSPanel", style::RESIZABLE);
+        window_of(popup).level = window_level::POPUP_MENU;
+        let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        let text = objc::object::create_instance(objc::class::lookup(c"NSText").unwrap(), 0);
+        unsafe {
+            make_key_and_order_front(
+                under,
+                objc::sel::get("makeKeyAndOrderFront:"),
+                std::ptr::null_mut(),
+            );
+            order_front_selector(popup, objc::sel::get("orderFront:"), std::ptr::null_mut());
+        }
+        assert_eq!(key_window(), under);
+
+        window_of(popup).becomes_key_only_if_needed = 1;
+        mouse_down(popup, view);
+        assert_eq!(key_window(), under);
+        mouse_down(popup, text);
+        assert_eq!(key_window(), popup);
+
+        unsafe { make_key_window(under, objc::sel::get("makeKeyWindow")) };
+        window_of(popup).becomes_key_only_if_needed = 0;
+        mouse_down(popup, view);
+        assert_eq!(key_window(), popup);
+
+        mouse_down(under, view);
+        assert_eq!(key_window(), under);
+    }
+
     #[test]
     fn a_window_reports_the_alpha_it_was_set() {
         crate::bootstrap();
@@ -4039,6 +5850,75 @@ mod tests {
             assert_eq!(alpha_value(window, get), 0.0);
         }
         objc::arc::release(window);
+    }
+
+    #[test]
+    fn a_window_reports_the_animation_behavior_it_was_set() {
+        const DEFAULT: isize = 0;
+        const NONE: isize = 2;
+        const ALERT_PANEL: isize = 5;
+        const UNKNOWN: isize = -1;
+        crate::bootstrap();
+        let window =
+            objc::object::create_instance(objc::class::lookup(c"NSPanel").expect("NSPanel"), 0);
+        let get = objc::sel::get("animationBehavior");
+        let set = objc::sel::get("setAnimationBehavior:");
+        // SAFETY: `-animationBehavior` is `NSInteger (id, SEL)` and
+        // `-setAnimationBehavior:` its setter, on a window this test made.
+        unsafe {
+            assert_eq!(objc::msg_send!(window, get; isize), DEFAULT);
+            for behavior in [NONE, ALERT_PANEL, UNKNOWN, DEFAULT] {
+                objc::msg_send!(window, set, behavior => isize; ());
+                assert_eq!(objc::msg_send!(window, get; isize), behavior);
+            }
+        }
+        objc::arc::release(window);
+    }
+
+    /// Qt makes a window translucent by answering `-isOpaque` and
+    /// `-backgroundColor` itself, never calling their setters.
+    #[test]
+    fn a_window_is_composited_with_what_its_overrides_answer() {
+        crate::bootstrap();
+        unsafe extern "C" fn not_opaque(_receiver: Id, _sel: Sel) -> u8 {
+            0
+        }
+        unsafe extern "C" fn clear(_receiver: Id, _sel: Sel) -> Id {
+            crate::color::named_color("clearColor").expect("a named colour")
+        }
+        let name = c"RosemaryTestTranslucentWindow";
+        let class = objc::class::lookup(name).unwrap_or_else(|| {
+            let class = corefoundation::base::register(
+                name,
+                objc::class::lookup(c"NSWindow"),
+                INSTANCE_SIZE,
+                false,
+            );
+            class.add_method(
+                objc::sel::get("isOpaque"),
+                not_opaque as *const c_void,
+                c"c16@0:8",
+            );
+            class.add_method(
+                objc::sel::get("backgroundColor"),
+                clear as *const c_void,
+                c"@16@0:8",
+            );
+            class
+        });
+        let translucent = objc::object::create_instance(class, 0);
+        let plain =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        ask_appearance(translucent);
+        ask_appearance(plain);
+        let alpha =
+            |window| flags_for(window_of(window), Api::Undecided) & sdl3::video::flags::TRANSPARENT;
+        assert_ne!(alpha(translucent), 0);
+        assert_eq!(background_pixel(translucent), [0, 0, 0, 0]);
+        assert_eq!(alpha(plain), 0);
+        assert!(window_of(plain).answered_background.is_null());
+        objc::arc::release(translucent);
+        objc::arc::release(plain);
     }
 
     /// The two flags that are stored and answered, each defaulting the way
@@ -4065,6 +5945,77 @@ mod tests {
             set_shows_toolbar_button(window, set, 1);
             assert_eq!(shows_toolbar_button(window, get), 1);
         }
+        objc::arc::release(window);
+    }
+
+    /// Answers a Mac gives for a 400 by 332 titled window and a 400 by 300
+    /// borderless one, both resizable.
+    #[test]
+    fn a_press_near_an_edge_names_the_direction_it_resizes() {
+        use resize_direction::*;
+        let titled = NSSize {
+            width: 400.0,
+            height: 332.0,
+        };
+        let borderless = NSSize {
+            height: 300.0,
+            ..titled
+        };
+        for (size, x, y, expected) in [
+            (titled, 200.0, 150.0, NONE),
+            (titled, -3.5, 166.0, LEFT),
+            (titled, 2.5, 166.0, LEFT),
+            (titled, 3.0, 166.0, NONE),
+            (titled, -5.0, 166.0, NONE),
+            (titled, 398.0, 166.0, RIGHT),
+            (titled, 403.5, 166.0, RIGHT),
+            (titled, 200.0, 331.0, TOP),
+            (titled, 200.0, 328.0, NONE),
+            (titled, 200.0, 1.0, BOTTOM),
+            (titled, 6.0, 6.0, BOTTOM_LEFT),
+            (titled, 394.0, 6.0, BOTTOM_RIGHT),
+            (titled, 6.0, 326.0, TOP_LEFT),
+            (titled, 394.0, 326.0, TOP_RIGHT),
+            // Inside the corner's arc, and outside it.
+            (titled, 14.0, 14.0, NONE),
+            (titled, -2.0, -2.0, NONE),
+            (borderless, 0.0, 150.0, LEFT),
+            (borderless, -0.5, 150.0, NONE),
+            (borderless, 10.0, 10.0, BOTTOM_LEFT),
+            (borderless, 13.0, 1.0, BOTTOM),
+        ] {
+            let is_titled = size.height == titled.height;
+            assert_eq!(
+                resize_direction(NSPoint { x, y }, size, is_titled),
+                expected,
+                "titled {is_titled} at ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_axis_that_can_resize_has_a_direction() {
+        use resize_direction::*;
+        let size = |width, height| NSSize { width, height };
+        let unset = size(0.0, 0.0);
+        assert_eq!(direction_within(LEFT, unset, unset), LEFT);
+        let (least, most) = (size(1.0, 300.0), size(4000.0, 300.0));
+        assert_eq!(direction_within(LEFT, least, most), LEFT);
+        assert_eq!(direction_within(BOTTOM, least, most), NONE);
+        assert_eq!(direction_within(TOP_LEFT, least, most), TOP_LEFT);
+        assert_eq!(direction_within(TOP_LEFT, most, most), NONE);
+    }
+
+    #[test]
+    fn a_window_that_does_not_resize_has_no_direction() {
+        crate::bootstrap();
+        let window =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        window_of(window).style_mask = style::TITLED;
+        let sel = objc::sel::get("_resizeDirectionForMouseLocation:");
+        // SAFETY: `NSInteger (id, SEL, NSPoint)`, sent as a program sends it.
+        let direction = unsafe { objc::msg_send!(window, sel, NSPoint::default() => NSPoint; i64) };
+        assert_eq!(direction, resize_direction::NONE);
         objc::arc::release(window);
     }
 
@@ -4136,6 +6087,60 @@ mod tests {
         }
         assert_eq!(objc::arc::retain_count(view), 1);
         objc::arc::release(view);
+    }
+
+    #[test]
+    fn the_close_button_stays_where_the_frame_view_last_tiled_it() {
+        crate::bootstrap();
+        thread_local! {
+            static ORIGIN: std::cell::Cell<NSPoint> = const {
+                std::cell::Cell::new(NSPoint { x: 40.0, y: -30.0 })
+            };
+        }
+        unsafe extern "C" fn moved_origin(_receiver: Id, _sel: Sel) -> NSPoint {
+            ORIGIN.get()
+        }
+        unsafe extern "C" fn moved_frame_class(_receiver: Id, _sel: Sel, _mask: usize) -> Id {
+            objc::class::lookup(c"MovedThemeFrame").unwrap() as *const objc::class::Class as Id
+        }
+        let theme_frame = objc::class::lookup(c"NSThemeFrame").unwrap();
+        let moved = objc::class::allocate_pair(Some(theme_frame), c"MovedThemeFrame", 0).unwrap();
+        moved.add_method(
+            objc::sel::get("_closeButtonOrigin"),
+            moved_origin as objc::class::Imp,
+            c"{CGPoint=dd}16@0:8",
+        );
+        objc::class::register_pair(moved);
+        let base = objc::class::lookup(c"NSWindow").unwrap();
+        let themed = objc::class::allocate_pair(Some(base), c"MovedButtonsWindow", 0).unwrap();
+        themed.metaclass().add_method(
+            objc::sel::get("frameViewClassForStyleMask:"),
+            moved_frame_class as objc::class::Imp,
+            c"#24@0:8Q16",
+        );
+        objc::class::register_pair(themed);
+
+        let window = objc::object::create_instance(themed, 0);
+        window_of(window).style_mask = style::TITLED | style::FULL_SIZE_CONTENT;
+        install_frame_view(window);
+        let frame_view = window_of(window).frame_view;
+        assert!(
+            unsafe { objc::object::class_of(frame_view) }
+                .is_some_and(|class| std::ptr::eq(class, moved))
+        );
+        let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        unsafe {
+            set_content_view(window, objc::sel::get("setContentView:"), view);
+            assert_eq!(crate::view::superview_of(view), frame_view);
+        }
+
+        // No SDL window: the frame is empty, so the top is at 0.
+        let at = |height| close_button_position(window, height).map(|p| (p.x, p.y));
+        assert_eq!(at(18.0), Some((40.0, 12.0)));
+        ORIGIN.set(NSPoint { x: 60.0, y: -50.0 });
+        assert_eq!(at(18.0), Some((40.0, 12.0)));
+        unsafe { tile_titlebar(frame_view, objc::sel::get("_tileTitlebarAndRedisplay:"), 0) };
+        assert_eq!(at(18.0), Some((60.0, 32.0)));
     }
 
     #[test]
@@ -4253,14 +6258,14 @@ mod tests {
         // The default. A window with neither flag has no `EGLSurface`, so
         // `SDL_Vulkan_CreateSurface` can convert it and Metal presentation
         // needs nothing known in advance about the guest.
-        let plain = creation_flags(style::TITLED | style::RESIZABLE, Api::Undecided);
+        let plain = creation_flags(style::TITLED | style::RESIZABLE, false, Api::Undecided);
         assert_eq!(plain & flags::OPENGL, 0);
         assert_eq!(plain & flags::VULKAN, 0);
         assert_eq!(plain & flags::METAL != 0, cfg!(target_os = "macos"));
 
         // A guest that asks for an `NSOpenGLContext` gets the window rebuilt
         // as this, because SDL will not convert to OpenGL.
-        let gl = creation_flags(style::TITLED | style::RESIZABLE, Api::OpenGl);
+        let gl = creation_flags(style::TITLED | style::RESIZABLE, false, Api::OpenGl);
         assert_ne!(gl & flags::OPENGL, 0);
         assert_eq!(gl & flags::VULKAN, 0);
         assert_eq!(gl & flags::METAL, 0);
@@ -4269,7 +6274,7 @@ mod tests {
         // whole point is that at most one driver owns the surface.
         for style in [0, style::TITLED, style::RESIZABLE, style::CLOSABLE] {
             for api in [Api::Undecided, Api::OpenGl] {
-                let flags = creation_flags(style, api);
+                let flags = creation_flags(style, false, api);
                 assert!(
                     flags & flags::OPENGL == 0 || flags & flags::VULKAN == 0,
                     "a window was asked for both graphics APIs"
@@ -4279,14 +6284,46 @@ mod tests {
 
         // The rest of the mapping is unchanged by any of it.
         let api = Api::Undecided;
-        assert_ne!(creation_flags(style::RESIZABLE, api) & flags::RESIZABLE, 0);
+        assert_ne!(
+            creation_flags(style::RESIZABLE, false, api) & flags::RESIZABLE,
+            0
+        );
         assert_eq!(
-            creation_flags(style::TITLED, api) & flags::BORDERLESS != 0,
+            creation_flags(style::TITLED, false, api) & flags::BORDERLESS != 0,
             draws_own_titlebar(),
             "a titled window is bordered exactly when the host draws its titlebar"
         );
-        assert_ne!(creation_flags(0, api) & flags::BORDERLESS, 0);
-        assert_ne!(creation_flags(0, api) & flags::HIDDEN, 0);
+        assert_ne!(creation_flags(0, false, api) & flags::BORDERLESS, 0);
+        assert_ne!(creation_flags(0, false, api) & flags::HIDDEN, 0);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
+    fn a_size_the_host_refused_gives_way_to_the_real_one() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        crate::bootstrap();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let size = NSSize {
+            width: 320.0,
+            height: 240.0,
+        };
+        let origin = NSPoint::default();
+        // SAFETY: a fresh window this test made.
+        assert!(unsafe { init_with_content_rect_for_tests(object, NSRect { origin, size }) });
+        let content = || crate::view::frame_of(content_view_of(object)).size;
+        let real = content();
+        fit_content_view_to(object, NSSize::default());
+        window_of(object).size_pending = darwin::mach::media_time();
+        settle_refused_size();
+        assert_ne!(content(), real, "the host may still answer");
+        window_of(object).size_pending -= SIZE_REPORT_LIMIT;
+        settle_refused_size();
+        assert_eq!(content(), real);
     }
 
     /// A window becomes an OpenGL window only when one is asked for, and
@@ -4415,9 +6452,7 @@ mod tests {
             // Exercise the public Objective-C guest operation, not simply
             // mutate AppKit's visibility marker.
             unsafe {
-                let order: unsafe extern "C" fn(Id, Sel, Id) =
-                    std::mem::transmute(objc::msg::entry());
-                order(child, objc::sel::get("orderOut:"), std::ptr::null_mut());
+                objc::msg_send!(child, objc::sel::get("orderOut:"), std::ptr::null_mut() => Id; ());
             }
             assert!(!is_shown(child));
             assert_ne!(
@@ -4445,9 +6480,11 @@ mod tests {
             assert_eq!(draws_with_opengl(replacement_child), gl_child);
 
             unsafe {
-                let order: unsafe extern "C" fn(Id, Sel, Id) =
-                    std::mem::transmute(objc::msg::entry());
-                order(child, objc::sel::get("orderFront:"), std::ptr::null_mut());
+                objc::msg_send!(
+                    child,
+                    objc::sel::get("orderFront:"),
+                    std::ptr::null_mut() => Id; ()
+                );
             }
             assert!(is_shown(child));
             assert_eq!(
@@ -4466,6 +6503,10 @@ mod tests {
     /// A guest NSOpenGLContext must keep its native context when its SDL popup
     /// is reparented by an unrelated parent window recreation.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows gives a hidden window no framebuffer to draw in"
+    )]
     fn gl_popup_rehome_preserves_guest_context_and_surface_ownership() {
         if !sdl3::isolated::run_here() {
             return;
@@ -4620,6 +6661,10 @@ mod tests {
     /// Parent remake must observe a binding still between native make-current
     /// and its publication to the cross-thread drawable registry.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn gl_popup_rehome_waits_for_inflight_native_binding() {
         if !sdl3::isolated::run_here() {
             return;
@@ -4763,6 +6808,10 @@ mod tests {
     /// the SDL event thread. The owning thread repairs its binding at the
     /// first AppKit GL boundary, with no guest makeCurrentContext call.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn gl_popup_rehome_restores_render_thread_before_flush() {
         if !sdl3::isolated::run_here() {
             return;
@@ -4939,7 +6988,7 @@ mod tests {
         let inset = content_inset(object);
         assert_eq!(
             inset,
-            crate::decor::inset_for(crate::decor::config(), true, false, false)
+            crate::decor::inset_for(crate::decor::config(), true, false, false, false)
         );
         // SAFETY: a window this test made.
         let sdl = unsafe { sdl_window(object) };
@@ -4957,6 +7006,85 @@ mod tests {
         assert_eq!(frame.size.height, 300.0 + inset);
         assert_eq!(frame.origin, content.origin, "the frame grows upwards");
         assert_eq!(back, content);
+
+        let view =
+            objc::object::create_instance(objc::class::lookup(c"NSView").expect("NSView"), 0);
+        // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
+        unsafe { set_content_view(object, objc::sel::get("setContentView:"), view) };
+        assert_eq!(crate::view::frame_of(view).size.height, 300.0);
+    }
+
+    #[test]
+    fn standard_buttons_have_a_size_without_a_window() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSWindow").unwrap();
+        let sel = objc::sel::get("standardWindowButton:forStyleMask:");
+        // SAFETY: the class method takes a button kind and style mask.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, usize, usize) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            for kind in [
+                window_button::CLOSE,
+                window_button::MINIATURIZE,
+                window_button::ZOOM,
+            ] {
+                let button = send(objc::class::ptr(class) as Id, sel, kind, 0);
+                assert!(!button.is_null());
+                let frame = crate::view::frame_of(button);
+                assert_eq!((frame.size.width, frame.size.height), (14.0, 14.0));
+            }
+        }
+    }
+
+    /// A full-size content window's content fills its frame, so the frame
+    /// is its content rectangle and any chrome of this runtime's (a menu
+    /// strip) is rows of the SDL window above it.
+    #[test]
+    fn a_full_size_content_window_is_its_frame() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        crate::bootstrap();
+        if sdl3::video::create_window(c"", 1, 1, sdl3::video::flags::HIDDEN).is_none() {
+            return;
+        }
+        let object =
+            objc::object::create_instance(objc::class::lookup(c"NSWindow").expect("NSWindow"), 0);
+        let content = NSRect {
+            origin: NSPoint { x: 40.0, y: 60.0 },
+            size: NSSize {
+                width: 400.0,
+                height: 300.0,
+            },
+        };
+        // SAFETY: a fresh window, and the selector's own signature.
+        unsafe {
+            init_with_content_rect(
+                object,
+                objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                content,
+                style::TITLED | style::FULL_SIZE_CONTENT,
+                0,
+                0,
+            )
+        };
+        let above = content_inset(object);
+        // SAFETY: a window this test made.
+        let sdl = unsafe { sdl_window(object) };
+        let (_, height) = sdl3::video::window_size(sdl).expect("a window");
+        assert_eq!(f64::from(height), 300.0 + above);
+        // SAFETY: `-frame` and the conversions are this crate's methods.
+        let (frame, back, layout) = unsafe {
+            let frame = frame(object, objc::sel::get("frame"));
+            let back =
+                content_rect_for_frame(object, objc::sel::get("contentRectForFrameRect:"), frame);
+            let layout = content_layout_rect(object, objc::sel::get("contentLayoutRect"));
+            (frame, back, layout)
+        };
+        assert_eq!(frame.size, content.size);
+        assert_eq!(back, frame, "the content fills the frame");
+        let titlebar = crate::decor::overlaid_titlebar_height(crate::decor::config(), true, false);
+        assert_eq!(layout.size.height, 300.0 - titlebar);
 
         let view =
             objc::object::create_instance(objc::class::lookup(c"NSView").expect("NSView"), 0);
@@ -5007,8 +7135,16 @@ mod tests {
         );
         objc::class::register_pair(accepting);
         let window_class = objc::class::lookup(c"NSWindow").expect("NSWindow");
-        for (class, takes_it) in [(view, false), (accepting, true)] {
+        for (class, framed, takes_it) in [
+            (view, true, false),
+            (accepting, false, true),
+            (accepting, true, true),
+        ] {
             let window = objc::object::create_instance(window_class, 0);
+            if framed {
+                install_frame_view(window);
+                assert!(!window_of(window).frame_view.is_null());
+            }
             let content = objc::object::create_instance(class, 0);
             // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
             unsafe { set_content_view(window, objc::sel::get("setContentView:"), content) };

@@ -1,3 +1,5 @@
+mod argument;
+pub(super) use argument::Arguments;
 mod body;
 mod convert;
 mod intrinsic;
@@ -9,15 +11,27 @@ mod types;
 use super::*;
 
 use convert::{PointerAlias, cast_operation, narrow, reinterpretation, widen};
-use intrinsic::{air_intrinsic, known_helper};
+use intrinsic::{air_intrinsic, float_splat, known_helper, typed_air_intrinsic};
 use switch::{PendingSwitch, PhiFixup, block_id, expand_switch, is_terminator};
 use types::{
     address_space_of, aggregate_types, boolean_type, emit, float_predicate, integer_predicate,
     ir_type, layout, member_type, zero_composite,
 };
 
+/// A `GLOBALVAR` flags bit: the record names the value type, not a pointer.
+const GLOBAL_EXPLICIT_TYPE: u64 = 1 << 1;
+/// Where an explicitly typed `GLOBALVAR` keeps its address space in its flags.
+const GLOBAL_ADDRESS_SPACE_SHIFT: u64 = 2;
+/// LLVM's `CE_CAST` opcode for `bitcast`.
+const CAST_BITCAST: u64 = 11;
+/// `CE_CAST`'s opcode for `addrspacecast`. Only the compiler's own lists of
+/// globals hold one in AIR.
+const CAST_ADDRESS_SPACE: u64 = 12;
+
 #[derive(Clone, Debug, PartialEq)]
 enum Constant {
+    /// A pointer `bitcast` of another constant.
+    Bitcast(usize),
     Null,
     Undef,
     Integer(u64),
@@ -54,13 +68,29 @@ impl ValueTable {
         Self::decode_inner(module, None, types, &[])
     }
 
+    /// The module global an LLVM value is the address of.
+    pub(super) fn global_index(&self, id: usize) -> Option<u32> {
+        match self.values.get(id)?.constant {
+            Some(Constant::Global(index)) => Some(index),
+            _ => None,
+        }
+    }
+
     pub(super) fn decode(
         module: &BitcodeBlock,
         body: &BitcodeBlock,
         types: &[DecodedType],
         parameters: &[usize],
     ) -> Result<Self, TranslateError> {
-        Self::decode_inner(module, Some(body), types, parameters)
+        let table = Self::decode_inner(module, Some(body), types, parameters)?;
+        let names_no_value = |value: &Value| match &value.constant {
+            Some(Constant::Aggregate(ids)) => ids.iter().any(|id| *id >= table.values.len()),
+            _ => false,
+        };
+        if table.values.iter().any(names_no_value) {
+            return Err(semantic("LLVM aggregate constant names a missing value"));
+        }
+        Ok(table)
     }
 
     fn decode_inner(
@@ -98,15 +128,37 @@ impl ValueTable {
                 7 => {
                     let fields = record_values(record);
                     let index = if *version == 2 { 2 } else { 0 };
-                    let pointer = type_reference(fields.get(index), types.len())?;
+                    let declared = type_reference(fields.get(index), types.len())?;
                     let flags = fields.get(index + 1).copied().unwrap_or(0);
-                    // Bit 1 says the record names the value type and its own
-                    // address space; without it the type field is a pointer.
-                    if flags & 2 != 0 {
-                        return Err(semantic(
-                            "LLVM global variable with an explicit value type needs decoding",
-                        ));
+                    // Appending arrays (llvm.global_ctors, llvm.used) address
+                    // the compiler and linker: they have a value ID but no
+                    // storage a shader reads.
+                    const APPENDING: u64 = 2;
+                    if fields.get(index + 3) == Some(&APPENDING) {
+                        table.values.push(Value {
+                            ty: declared,
+                            constant: None,
+                        });
+                        continue;
                     }
+                    // With the explicit-type bit the record names the value
+                    // type and its own address space; without it the type
+                    // field is the pointer.
+                    let pointer = match flags & GLOBAL_EXPLICIT_TYPE {
+                        0 => declared,
+                        _ => {
+                            let space = flags >> GLOBAL_ADDRESS_SPACE_SHIFT;
+                            types
+                                .iter()
+                                .position(|ty| {
+                                    matches!(ty, DecodedType::Pointer { pointee, address_space }
+                                        if *pointee == declared && *address_space == space)
+                                })
+                                .ok_or_else(|| {
+                                    semantic("LLVM global variable's pointer type is not in the type table")
+                                })?
+                        }
+                    };
                     let DecodedType::Pointer {
                         pointee,
                         address_space,
@@ -176,7 +228,6 @@ impl ValueTable {
         block: &BitcodeBlock,
         types: &[DecodedType],
     ) -> Result<(), TranslateError> {
-        let start = self.values.len();
         let mut current_type = None;
         for record in block.elements.iter().filter_map(BitcodeElement::as_record) {
             let fields = record_values(record);
@@ -193,28 +244,6 @@ impl ValueTable {
                 ty,
                 constant: Some(constant),
             });
-        }
-        // Constants can refer to later constants in the same block. Validate
-        // after allocating every ID, without recursively expanding the graph.
-        for value in &self.values[start..] {
-            if let Some(Constant::Aggregate(ids)) = &value.constant {
-                let expected = aggregate_types(&types[value.ty])?;
-                if ids.len() != expected.len() {
-                    return Err(semantic(
-                        "LLVM aggregate constant has incorrect element count",
-                    ));
-                }
-                for (&id, ty) in ids.iter().zip(expected) {
-                    let member = self.values.get(id).ok_or_else(|| {
-                        semantic("LLVM aggregate constant refers to a missing value")
-                    })?;
-                    if member.ty != ty || member.constant.is_none() {
-                        return Err(semantic(
-                            "LLVM aggregate constant has an invalid element type or nonconstant value",
-                        ));
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -245,6 +274,14 @@ impl ValueTable {
         } else {
             encoded
         } as usize)
+    }
+
+    /// The constant initializing the global module value `value` names.
+    pub(super) fn global_initializer(&self, value: usize) -> Option<usize> {
+        self.globals
+            .iter()
+            .find(|global| global.value_id == value)?
+            .initializer
     }
 
     pub(super) fn integer(&self, id: usize, types: &[DecodedType]) -> Result<u64, TranslateError> {
@@ -300,14 +337,16 @@ impl ValueTable {
     /// defines after the record which names it, so this runs once the whole
     /// value table exists.
     ///
-    /// A global in the `air.fc_initializer` section is a function constant,
-    /// and its name, `<name>.MTL_FC_INIT_<index>_<type>`, is the only place
-    /// AIR records which one.
+    /// A function constant is a global in the `air.fc_initializer` section or,
+    /// from newer compilers, one the module's metadata lists. Its own name,
+    /// `<name>.MTL_FC_INIT_<index>_<type>`, may be mangled, where the
+    /// metadata has the name Metal looks it up by.
     pub(super) fn global_variables(
         &self,
         types: &[DecodedType],
         names: &HashMap<usize, String>,
         sections: &[String],
+        constant_names: &HashMap<usize, &str>,
     ) -> Result<Vec<crate::ir::GlobalVariable>, TranslateError> {
         let mut operands = HashMap::new();
         self.globals
@@ -319,13 +358,19 @@ impl ValueTable {
                     .transpose()?;
                 let ty = ir_type(global.pointee, types)?;
                 let name = names.get(&global.value_id).cloned().unwrap_or_default();
-                let function_constant = match super::section_name(global.section, sections) {
-                    Some("air.fc_initializer") => {
-                        let slot = crate::specialize::parse_slot_name(&name).ok_or_else(|| {
-                            semantic(format!(
-                                "AIR function constant global `{name}` has no MTL_FC_INIT name"
-                            ))
-                        })?;
+                let source_name = constant_names.get(&global.value_id);
+                let section = super::section_name(global.section, sections);
+                let function_constant = match section {
+                    _ if source_name.is_some() || section == Some("air.fc_initializer") => {
+                        let mut slot =
+                            crate::specialize::parse_slot_name(&name).ok_or_else(|| {
+                                semantic(format!(
+                                    "AIR function constant global `{name}` has no MTL_FC_INIT name"
+                                ))
+                            })?;
+                        if let Some(source_name) = source_name {
+                            slot.name = (*source_name).to_owned();
+                        }
                         if global.space != AddressSpace::Constant
                             || !crate::specialize::encoding_matches(&ty, &slot.encoding)
                         {
@@ -368,11 +413,19 @@ impl ValueTable {
             .values
             .get(id)
             .ok_or_else(|| semantic("missing LLVM constant"))?;
-        let ty = ir_type(value.ty, types)?;
         let constant = value
             .constant
             .as_ref()
             .ok_or_else(|| semantic("LLVM value has no lowered operand"))?;
+        // A cast to the opaque sampler pointer AIR passes samplers as is only
+        // made of an inline sampler's state, which the entry binds first.
+        if let Constant::Bitcast(source) = constant {
+            return operands
+                .get(source)
+                .cloned()
+                .ok_or_else(|| semantic("LLVM constant pointer bitcast needs lowering"));
+        }
+        let ty = ir_type(value.ty, types)?;
         active.push(id);
         let result = match constant {
             Constant::Integer(value) if ty == Type::Bool => Operand::Bool(*value != 0),
@@ -383,8 +436,21 @@ impl ValueTable {
             Constant::Null if matches!(ty, Type::Int { .. }) => Operand::Integer { ty, value: 0 },
             Constant::Null if matches!(ty, Type::Float { .. }) => Operand::Float { ty, bits: 0 },
             Constant::Aggregate(ids) => {
+                // Checked here because constants may refer to later ones, and
+                // because the compiler's own lists hold functions.
+                let members = aggregate_types(&types[value.ty])?;
+                if ids.len() != members.len() {
+                    return Err(semantic(
+                        "LLVM aggregate constant has incorrect element count",
+                    ));
+                }
                 let mut elements = Vec::new();
-                for &id in ids {
+                for (&id, member) in ids.iter().zip(members) {
+                    if self.values.get(id).is_some_and(|value| value.ty != member) {
+                        return Err(semantic(
+                            "LLVM aggregate constant has an invalid element type",
+                        ));
+                    }
                     elements.push(self.materialize(id, types, operands, active)?);
                 }
                 Operand::Composite { ty, elements }
@@ -407,6 +473,7 @@ impl ValueTable {
             }
             Constant::Null => zero_composite(&ty)?,
             Constant::Global(index) => Operand::Global { index: *index, ty },
+            Constant::Bitcast(_) => unreachable!("answered before its type is needed"),
         };
         active.pop();
         operands.insert(id, result.clone());
@@ -423,6 +490,12 @@ pub(super) struct Signature<'a> {
     pub parameter_types: &'a [usize],
     pub result_type: usize,
     pub opaque_types: &'a HashMap<u32, Type>,
+    /// The module's own functions, which a call is inlined from. Without
+    /// them, a call to one is rejected.
+    pub callees: Option<&'a super::bitcode::Callees<'a>>,
+    /// The module values of inline sampler states, each passed as a sampler
+    /// parameter after the LLVM ones.
+    pub inline_samplers: &'a [usize],
 }
 
 /// Record the Metal IR operand an LLVM value lowered to.
@@ -482,6 +555,12 @@ fn decode_constant(
     ty: &DecodedType,
 ) -> Result<Constant, TranslateError> {
     match (code, fields, ty) {
+        // CE_CAST: opcode, source type, source.
+        (11, [CAST_BITCAST | CAST_ADDRESS_SPACE, _, source], DecodedType::Pointer { .. }) => {
+            Ok(Constant::Bitcast(usize::try_from(*source).map_err(
+                |_| semantic("LLVM constant reference overflows"),
+            )?))
+        }
         (2 | 3, [], DecodedType::Void | DecodedType::Function { .. } | DecodedType::Metadata) => {
             Err(semantic("LLVM constant has a nonvalue type"))
         }
