@@ -5,6 +5,7 @@
 use super::*;
 
 pub(super) struct NativeSampler {
+    pub(super) supports_arguments: bool,
     pub(super) host: HostId,
     pub(super) device: Id,
 }
@@ -66,6 +67,11 @@ pub(super) unsafe extern "C" fn new_sampler(receiver: Id, _sel: Sel, descriptor:
         unsafe { host_send_void_u64(host_desc, sel(selector), value) };
     }
     unsafe {
+        host_send_void_bool(
+            host_desc,
+            sel(c"setSupportArgumentBuffers:"),
+            values.support_argument_buffers,
+        );
         host_send_void_f32(host_desc, sel(c"setLodMinClamp:"), values.lod_min_clamp);
         host_send_void_f32(host_desc, sel(c"setLodMaxClamp:"), values.lod_max_clamp);
         host_send_void_bool(
@@ -87,18 +93,14 @@ pub(super) unsafe extern "C" fn new_sampler(receiver: Id, _sel: Sel, descriptor:
         return std::ptr::null_mut();
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLSamplerState",
         NativeSampler {
             host,
+            supports_arguments: values.support_argument_buffers,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn device(receiver: Id, _sel: Sel) -> Id {

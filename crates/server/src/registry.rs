@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use starnix::process::{self as host, Identity};
 
-use crate::credentials::{Change, Credentials, Denied};
+use crate::credentials::{self, Change, Credentials, Denied};
 use crate::protocol::{Application, Checkin, Launch, Process, Thread, Usage};
 
 pub const LAUNCHD: i32 = 1;
@@ -15,7 +15,7 @@ struct Record {
     identity: Identity,
     checkin: Checkin,
     credentials: Credentials,
-    /// Whether the process is launchd or descends from it, settled when it
+    /// Whether the process is launchd or a service of its, settled when it
     /// checked in: a daemon that double-forks is reparented by the host, and
     /// is launchd's all the same.
     system: bool,
@@ -105,7 +105,7 @@ impl Registry {
         false
     }
 
-    /// Whether `pid` is launchd or descends from it.
+    /// Whether `pid` is launchd or a service of its.
     pub fn is_system(&self, pid: i32) -> bool {
         self.records.get(&pid).is_some_and(|record| record.system)
     }
@@ -165,7 +165,16 @@ impl Registry {
                 }
             }
         }
-        let system = self.in_launchd_tree(pid);
+        // What a service starts as the prefix's user, as the open service does
+        // an application, is that user's: it outlives the service on a Mac,
+        // and the prefix must stay up for it.
+        //
+        // FIXME (ACCURACY): when the host's user is root the two look alike,
+        // and such an application ends with the last of the other guests.
+        let host_user = checkin.credentials.ruid;
+        let users_own =
+            checkin.fresh && credentials.ruid == host_user && host_user != credentials::ROOT;
+        let system = self.in_launchd_tree(pid) && !users_own;
         // A fresh image is a new task; checking in again on a new connection
         // continues the one there was. A pid with no live record - a `fork`
         // child, or a reused pid - is a new task either way.
@@ -517,7 +526,7 @@ mod tests {
 
     /// Two live processes: this one and the one that started it.
     fn two() -> (i32, i32) {
-        (me(), std::os::unix::process::parent_id() as i32)
+        (me(), libc::os::process::parent_id() as i32)
     }
 
     fn launch(registry: &mut Registry, app: Application, how: Launch) -> Option<i32> {
@@ -528,6 +537,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn opening_a_running_bundle_hands_the_launch_to_it() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -538,6 +551,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn a_launch_is_not_handed_to_an_instance_that_has_quit() {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let quit = child.id() as i32;
@@ -555,6 +569,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn a_new_instance_or_a_direct_run_is_another_application() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -570,6 +588,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn copies_of_one_application_run_side_by_side() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -589,6 +611,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn a_prohibited_application_is_one_per_identifier_even_with_new_instance() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -613,6 +639,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn an_exec_into_another_image_is_no_longer_the_application() {
         let (first, second) = two();
         let mut registry = Registry::new();
@@ -682,6 +712,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
     fn a_descendant_of_launchd_is_its_and_anyone_else_is_an_outsider() {
         let parent = host::process(me()).unwrap().ppid;
         let mut registry = Registry::new();
@@ -705,6 +739,30 @@ mod tests {
             registry.outsiders().is_empty(),
             "only running guests are ended"
         );
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "under Wine the process that started this one is not one of Windows'"
+    )]
+    fn what_a_service_launches_as_the_user_is_the_users() {
+        let parent = host::process(me()).unwrap().ppid;
+        let identity = host::identity(me()).unwrap();
+        for (uid, system) in [(credentials::ROOT, true), (USER, false), (USER + 1, true)] {
+            let mut registry = Registry::new();
+            registry.set_launchd(Some(parent));
+            // The service's worker: a `fork` child, which sends its own ids.
+            let worker = Checkin {
+                credentials: Credentials::of(uid, 20, vec![20]),
+                ..checkin("/usr/libexec/opend")
+            };
+            registry.checkin(me(), 1, worker, identity);
+            assert!(registry.is_system(me()), "the worker is the service's");
+            let app = fresh("/Applications/A.app/A", SetId::default());
+            registry.checkin(me(), 2, app, identity);
+            assert_eq!(registry.is_system(me()), system, "run as {uid}");
+        }
     }
 
     #[test]

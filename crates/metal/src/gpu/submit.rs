@@ -130,6 +130,13 @@ impl Gpu {
         queue
     }
 
+    /// Put every command buffer committed before this call on the queue, for
+    /// work outside any command buffer which reuses memory they use.
+    pub(crate) fn flush_commits(&self) {
+        self.recorder.wait_for_commits();
+        drop(self.lock_queue());
+    }
+
     /// Test controlled device-wide queue contention while AppKit presents
     /// another window. No guest or production path calls this.
     #[cfg(test)]
@@ -605,18 +612,32 @@ impl Gpu {
         resources: R,
         body: impl FnOnce(&Device, vk::CommandBuffer, &R),
     ) -> Result<(), String> {
+        self.one_shot_synchronized(resources, &[], &[], body)
+    }
+
+    /// [`Self::one_shot_owned`], after `wait` and signalling `signal`, which
+    /// `resources` keep.
+    pub(crate) fn one_shot_synchronized<R: Send + 'static>(
+        &self,
+        resources: R,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
+        body: impl FnOnce(&Device, vk::CommandBuffer, &R),
+    ) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("Vulkan logical device is lost".into());
         }
         crate::stats::count(crate::stats::Counter::ImmediateCalls);
         crate::stats::timed(crate::stats::Counter::ImmediateMicros, || {
-            self.one_shot_inner(resources, body)
+            self.one_shot_inner(resources, wait, signal, body)
         })
     }
 
     fn one_shot_inner<R: Send + 'static>(
         &self,
         resources: R,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
         body: impl FnOnce(&Device, vk::CommandBuffer, &R),
     ) -> Result<(), String> {
         const MAX_IMMEDIATE_CONTEXTS: usize = 8;
@@ -716,7 +737,13 @@ impl Gpu {
         // becomes uncertain. Recording/reset failures leave the owner safe to
         // recycle; a panic during the submit call must conservatively retain it.
         slot.completed = false;
-        if let Err(error) = self.submit(immediate.command_buffer, immediate.fence) {
+        let submitted = match wait.is_empty() && signal.is_empty() {
+            true => self.submit(immediate.command_buffer, immediate.fence),
+            false => {
+                self.submit_synchronized(immediate.command_buffer, immediate.fence, wait, signal)
+            }
+        };
+        if let Err(error) = submitted {
             // vkQueueSubmit did not queue the command buffer.
             slot.completed = true;
             return Err(error);

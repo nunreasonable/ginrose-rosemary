@@ -15,7 +15,6 @@ use chrome::menu::{Item, Panel, PanelLayout};
 use chrome::titlebar::{Bar, BarLayout, Lights, MenuTitle, Part};
 use chrome::{Canvas, Point, Rect, Theme, View};
 use objc::object::Id;
-use objc::sel::Sel;
 use static_init::dynamic;
 
 /// `ROSEMARY_DECORATIONS`: `client` (the default) draws the titlebar here;
@@ -162,7 +161,8 @@ pub(crate) struct Facts {
     pub closable: bool,
     pub miniaturizable: bool,
     pub resizable: bool,
-    pub panel: bool,
+    /// A window with no menu bar of its own.
+    pub menuless: bool,
     pub fullscreen: bool,
     /// Drawn as the full-screen reveal, as if the window were not full screen.
     pub revealed: bool,
@@ -185,25 +185,25 @@ pub(crate) struct Facts {
 pub(crate) fn inset_for(
     config: Config,
     titled: bool,
-    panel: bool,
+    menuless: bool,
     fullscreen: bool,
     full_size: bool,
 ) -> f64 {
     match titled && !fullscreen {
-        true => chrome_height(config, panel, false, full_size),
+        true => chrome_height(config, menuless, false, full_size),
         false => 0.0,
     }
 }
 
 /// The height of a titled window's chrome, drawn above its content or, when
 /// `revealed`, over a full-screen window.
-fn chrome_height(config: Config, panel: bool, revealed: bool, full_size: bool) -> f64 {
+fn chrome_height(config: Config, menuless: bool, revealed: bool, full_size: bool) -> f64 {
     let theme = theme();
     let titlebar = match config.decorations == Decorations::Client && !full_size {
         true => theme.titlebar_height,
         false => 0.0,
     };
-    let strip = match strip_menus(config, revealed, full_size) && !panel {
+    let strip = match strip_menus(config, revealed, full_size) && !menuless {
         true => theme.strip_height,
         false => 0.0,
     };
@@ -234,7 +234,7 @@ pub(crate) fn overlaid_titlebar_height(config: Config, titled: bool, fullscreen:
 fn rows(config: Config, facts: &Facts) -> (f32, f32) {
     let theme = theme();
     let inset = match facts.titled && !facts.fullscreen {
-        true => chrome_height(config, facts.panel, facts.revealed, facts.full_size),
+        true => chrome_height(config, facts.menuless, facts.revealed, facts.full_size),
         false => 0.0,
     } as f32;
     let titlebar =
@@ -579,7 +579,7 @@ fn menu_titles() -> Vec<(Id, MenuTitle)> {
 fn models(config: Config, facts: &Facts, window: Id) -> (Option<Bar>, Option<Bar>) {
     let (titlebar_height, strip_height) = rows(config, facts);
     let hidden = config.shown_menu(facts.revealed) == MenuPlacement::Hidden;
-    let menus: Vec<MenuTitle> = match hidden || facts.panel {
+    let menus: Vec<MenuTitle> = match hidden || facts.menuless {
         true => Vec::new(),
         false => menu_titles().into_iter().map(|(_, title)| title).collect(),
     };
@@ -705,6 +705,18 @@ fn place_buttons(standard: BarLayout, window: Id, top: f32) -> BarLayout {
     }
 }
 
+/// A full-screen window's facts as its reveal draws it: as if the window
+/// were not full screen, under a titlebar of AppKit's own, so a standard bar
+/// with buttons the guest's frame view does not move.
+fn reveal_facts(facts: &mut Facts) {
+    facts.fullscreen = false;
+    facts.revealed = true;
+    // AppKit disables minimizing a full-screen window.
+    facts.miniaturizable = false;
+    facts.full_size = false;
+    facts.titlebar_color = None;
+}
+
 /// Paint a full-size content window's buttons onto a transparent popup's
 /// pixels, `bounds` in window points.
 fn paint_buttons(bar: &Bar, bounds: Rect, scale: f32, generation: u64, theme: &Theme) -> Pixels {
@@ -746,10 +758,7 @@ pub(crate) fn pump() {
         // if the window were not full screen, and shown in a popup of its own.
         let revealed = facts.fullscreen && revealing == Some(window);
         if revealed {
-            facts.fullscreen = false;
-            facts.revealed = true;
-            // AppKit disables minimizing a full-screen window.
-            facts.miniaturizable = false;
+            reveal_facts(&mut facts);
         }
         let (titlebar_height, strip_height) = rows(config, &facts);
         let overlaid = overlays_buttons(config, &facts);
@@ -1068,6 +1077,40 @@ pub(crate) fn is_chrome_popup(id: u32) -> bool {
     tracking_popup(id) || chrome_of_popup(id).is_some()
 }
 
+/// Present a chrome popup's pixels again once the host has shown or moved
+/// it. A Wayland popup shows nothing presented before its first configure,
+/// and moves only with the commit after one, and these popups are otherwise
+/// presented only when their pixels change. The reveal presents every step.
+pub(crate) fn present_popup_again(id: u32) {
+    TRACKING.with(|tracking| {
+        if let Some(tracking) = tracking.borrow().as_ref() {
+            for level in tracking.levels.iter().filter(|l| l.popup_id == id) {
+                paint_level(level);
+            }
+        }
+    });
+    let Some(window) = OVERLAYS.with(|overlays| {
+        overlays
+            .borrow()
+            .iter()
+            .find(|(_, overlay)| overlay.popup.is_some_and(|(_, popup)| popup == id))
+            .map(|(window, _)| *window)
+    }) else {
+        return;
+    };
+    let Some(buttons) = with_chromes(|chromes| chromes.get(&window)?.overlay.clone()) else {
+        return;
+    };
+    OVERLAYS.with(|overlays| {
+        if let Some(overlay) = overlays.borrow_mut().get_mut(&window)
+            && let Some((popup, _)) = overlay.popup
+        {
+            overlay.generation = buttons.generation;
+            paint_overlay(popup, &buttons);
+        }
+    });
+}
+
 /// The window a popup showing its chrome belongs to, and where the popup's
 /// top-left is in the window's chrome, in points.
 fn chrome_of_popup(id: u32) -> Option<(Id, Point)> {
@@ -1152,6 +1195,7 @@ pub(crate) fn pointer_button(id: u32, button: u8, down: bool, clicks: u8, x: f32
                 && pressed == part
             {
                 match part {
+                    Part::Close if crate::application::blocked_by_modal(window) => {}
                     Part::Close => send(window, "performClose:"),
                     Part::Minimize => send(window, "performMiniaturize:"),
                     // A full-screen window's green button leaves full screen.
@@ -1171,8 +1215,7 @@ pub(crate) fn pointer_button(id: u32, button: u8, down: bool, clicks: u8, x: f32
 fn send(window: Id, selector: &str) {
     // SAFETY: every selector sent here is `void (id, SEL, id)` on NSWindow.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(window, objc::sel::get(selector), window);
+        objc::msg_send!(window, objc::sel::get(selector), window => Id; ());
     }
 }
 
@@ -1407,9 +1450,10 @@ fn step_reveal() {
                 let flags = sdl3::video::flags::POPUP_MENU
                     | sdl3::video::flags::NOT_FOCUSABLE
                     | sdl3::video::flags::HIGH_PIXEL_DENSITY;
-                let Some(popup) =
-                    sdl3::video::create_popup_window(sdl, 0, 0, width, visible, flags)
-                else {
+                // Unconstrained: the window covers any panel at the top edge.
+                let Some(popup) = sdl3::video::create_unconstrained_popup_window(
+                    sdl, 0, 0, width, visible, flags,
+                ) else {
                     crate::window::trace(format_args!(
                         "the full-screen reveal could not be made: {}",
                         sdl3::error()
@@ -1455,14 +1499,16 @@ fn paint_reveal(popup: sdl3::Window, chrome: &Pixels) {
 
 // A full-size content window's buttons sit over the guest's content, which
 // the presenters composite opaque under the chrome's rows. They are shown in
-// a transparent popup of their own instead, as the reveal is.
+// a transparent child of the window instead: on Wayland a subsurface, which
+// takes no input, so the window hit-tests the buttons as its own chrome;
+// elsewhere a popup, as the reveal is.
 
 struct Overlay {
-    /// The SDL window the popup hangs from.
+    /// The SDL window the buttons are shown over.
     parent: usize,
-    popup: sdl3::Window,
-    id: u32,
-    /// Where the popup is, in the parent's points.
+    /// The popup showing them and its id, or none for a subsurface.
+    popup: Option<(sdl3::Window, u32)>,
+    /// Where the buttons are, in the parent's points.
     rect: Rect,
     /// The parent's size when the popup was placed: a macOS host keeps a
     /// child window's offset from its parent's bottom left, so resizing the
@@ -1482,7 +1528,7 @@ fn overlay_of_popup(id: u32) -> Option<(Id, Point)> {
         overlays
             .borrow()
             .iter()
-            .find(|(_, overlay)| overlay.id == id)
+            .find(|(_, overlay)| overlay.popup.is_some_and(|(_, popup)| popup == id))
             .map(|(window, overlay)| (*window as Id, Point::new(overlay.rect.x, overlay.rect.y)))
     })
 }
@@ -1493,20 +1539,74 @@ pub(crate) fn buttons_popup() -> Option<sdl3::Window> {
         overlays
             .borrow()
             .values()
-            .next()
-            .map(|overlay| overlay.popup)
+            .find_map(|overlay| overlay.popup.map(|(popup, _)| popup))
     })
+}
+
+/// Show `bar`'s buttons at `rect` in a subsurface of `sdl`, painted at the
+/// whole scale a Wayland buffer has; false where there is none to show
+/// them in.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn show_in_subsurface(sdl: sdl3::Window, rect: Rect, bar: &Bar) -> bool {
+    let scale = match (
+        sdl3::video::window_size(sdl),
+        sdl3::video::window_size_in_pixels(sdl),
+    ) {
+        (Some((width, _)), Some((pixels, _))) if width > 0 => {
+            (pixels as f32 / width as f32).ceil().max(1.0)
+        }
+        _ => 1.0,
+    };
+    let buttons = paint_buttons(bar, rect, scale, 0, theme());
+    sdl3::wayland_overlay::show(
+        sdl,
+        &sdl3::wayland_overlay::Picture {
+            x: rect.x.round() as i32,
+            y: rect.y.round() as i32,
+            scale: scale as i32,
+            width: buttons.width as usize,
+            height: buttons.height as usize,
+            pixels: &buttons.pixels,
+        },
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn show_in_subsurface(_sdl: sdl3::Window, _rect: Rect, _bar: &Bar) -> bool {
+    false
+}
+
+fn forget_subsurface(sdl: sdl3::Window) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    sdl3::wayland_overlay::forget(sdl);
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let _ = sdl;
+}
+
+/// Hide a window's buttons.
+fn remove_overlay(overlay: &Overlay) {
+    match overlay.popup {
+        Some((popup, _)) => sdl3::video::destroy_window(popup),
+        None => forget_subsurface(overlay.parent as sdl3::Window),
+    }
 }
 
 /// Show each full-size content window's buttons as last painted, once per
 /// pump after the chrome is.
 fn step_overlays() {
-    let wanted: Vec<(usize, usize, Rect, Arc<Pixels>)> = with_chromes(|chromes| {
+    let wanted: Vec<(usize, usize, Rect, Arc<Pixels>, Bar)> = with_chromes(|chromes| {
         chromes
             .iter()
             .filter_map(|(window, chrome)| {
                 let pixels = chrome.overlay.clone()?;
-                Some((*window, chrome.sdl, chrome.titlebar_layout.bounds, pixels))
+                let bar = chrome.titlebar.clone()?;
+                Some((
+                    *window,
+                    chrome.sdl,
+                    chrome.titlebar_layout.bounds,
+                    pixels,
+                    bar,
+                ))
             })
             .collect()
     });
@@ -1517,62 +1617,81 @@ fn step_overlays() {
                 .iter()
                 .any(|(w, sdl, ..)| w == window && *sdl == overlay.parent);
             if !keep {
-                sdl3::video::destroy_window(overlay.popup);
+                remove_overlay(overlay);
             }
             keep
         });
-        for (window, sdl, rect, pixels) in wanted {
+        for (window, sdl, rect, pixels, bar) in wanted {
             let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
             let (width, height) = (rect.width.ceil() as i32, rect.height.ceil() as i32);
             let overlay = match overlays.entry(window) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    // Not focusable: clicking a button leaves the keyboard
-                    // with the window.
-                    let flags = sdl3::video::flags::POPUP_MENU
-                        | sdl3::video::flags::NOT_FOCUSABLE
-                        | sdl3::video::flags::TRANSPARENT
-                        | sdl3::video::flags::HIGH_PIXEL_DENSITY;
                     let parent = sdl as sdl3::Window;
-                    let Some(popup) =
-                        sdl3::video::create_popup_window(parent, x, y, width, height, flags)
-                    else {
-                        crate::window::trace(format_args!(
-                            "the window buttons' popup could not be made: {}",
-                            sdl3::error()
-                        ));
-                        continue;
+                    let popup = match show_in_subsurface(parent, rect, &bar) {
+                        true => None,
+                        false => {
+                            // Not focusable: clicking a button leaves the
+                            // keyboard with the window.
+                            let flags = sdl3::video::flags::POPUP_MENU
+                                | sdl3::video::flags::NOT_FOCUSABLE
+                                | sdl3::video::flags::TRANSPARENT
+                                | sdl3::video::flags::HIGH_PIXEL_DENSITY;
+                            let Some(popup) = sdl3::video::create_popup_window(
+                                parent, x, y, width, height, flags,
+                            ) else {
+                                crate::window::trace(format_args!(
+                                    "the window buttons' popup could not be made: {}",
+                                    sdl3::error()
+                                ));
+                                continue;
+                            };
+                            Some((popup, sdl3::video::window_id(popup)))
+                        }
                     };
                     entry.insert(Overlay {
                         parent: sdl,
                         popup,
-                        id: sdl3::video::window_id(popup),
                         rect,
                         parent_size: sdl3::video::window_size(parent),
-                        generation: 0,
+                        generation: match popup {
+                            Some(_) => 0,
+                            None => pixels.generation,
+                        },
                     })
                 }
             };
-            let parent_size = sdl3::video::window_size(sdl as sdl3::Window);
             let moved = overlay.rect != rect;
+            overlay.rect = rect;
+            let Some((popup, _)) = overlay.popup else {
+                if moved || overlay.generation != pixels.generation {
+                    overlay.generation = pixels.generation;
+                    if !show_in_subsurface(sdl as sdl3::Window, rect, &bar) {
+                        crate::window::trace(format_args!(
+                            "the window buttons' subsurface could not be updated"
+                        ));
+                    }
+                }
+                continue;
+            };
+            let parent_size = sdl3::video::window_size(sdl as sdl3::Window);
             if moved {
-                overlay.rect = rect;
-                sdl3::video::set_window_size(overlay.popup, width, height);
+                sdl3::video::set_window_size(popup, width, height);
             }
             if moved || overlay.parent_size != parent_size {
                 overlay.parent_size = parent_size;
-                sdl3::video::set_window_position(overlay.popup, x, y);
+                sdl3::video::set_window_position(popup, x, y);
             }
             if overlay.generation != pixels.generation {
                 overlay.generation = pixels.generation;
-                paint_overlay(overlay, &pixels);
+                paint_overlay(popup, &pixels);
             }
         }
     });
 }
 
-fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
-    sdl3::video::present_window(overlay.popup, |surface| {
+fn paint_overlay(popup: sdl3::Window, buttons: &Pixels) {
+    sdl3::video::present_window(popup, |surface| {
         let rows = (surface.height.max(0) as usize).min(buttons.height as usize);
         let columns = (surface.width.max(0) as usize).min(buttons.width as usize);
         let length = surface.pitch as usize * surface.height.max(0) as usize;
@@ -1585,7 +1704,7 @@ fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
             let to = row * surface.pitch as usize;
             pixels[to..to + columns * 4].copy_from_slice(&buttons.pixels[from..from + columns * 4]);
         }
-        dump_popup("buttons", overlay.id, surface, pixels);
+        dump_popup("buttons", sdl3::video::window_id(popup), surface, pixels);
         rows > 0 && columns > 0
     });
 }
@@ -1593,10 +1712,11 @@ fn paint_overlay(overlay: &Overlay, buttons: &Pixels) {
 /// Forget the popups an SDL window going away takes with it, as its parent
 /// or as the popup itself; SDL destroys them.
 fn forget_overlays_of(sdl: sdl3::Window) {
+    forget_subsurface(sdl);
     OVERLAYS.with(|overlays| {
-        overlays
-            .borrow_mut()
-            .retain(|_, overlay| overlay.parent != sdl as usize && overlay.popup != sdl)
+        overlays.borrow_mut().retain(|_, overlay| {
+            overlay.parent != sdl as usize && overlay.popup.is_none_or(|(popup, _)| popup != sdl)
+        })
     });
 }
 
@@ -1675,13 +1795,10 @@ pub(crate) fn run_while_open(menu: Id) -> bool {
             .is_some_and(|t| t.levels[0].menu == menu)
     }) {
         // SAFETY: the shared application.
-        unsafe { crate::application::turn(app, EVENT_TRACKING_MODE) };
+        unsafe { crate::application::turn(app, crate::application::EVENT_TRACKING_MODE) };
     }
     CHOSEN.get()
 }
-
-/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks a menu in.
-const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
 
 thread_local! {
     static TRACKING: RefCell<Option<Tracking>> = const { RefCell::new(None) };
@@ -2295,6 +2412,27 @@ mod tests {
         assert_eq!(overlaid_titlebar_height(client, true, false), titlebar);
         let server = Config::parse(Some("server"), Some("titlebar"));
         assert_eq!(overlaid_titlebar_height(server, true, false), 0.0);
+    }
+
+    /// A full-size content window's reveal is a standard titlebar, not the
+    /// guest's buttons overlaid where its frame view moved them.
+    #[test]
+    fn a_full_size_content_windows_reveal_draws_a_standard_titlebar() {
+        let client = Config::parse(None, Some("titlebar"));
+        let mut facts = Facts {
+            titled: true,
+            closable: true,
+            fullscreen: true,
+            shown: true,
+            titlebar_color: Some([0, 0, 0, 0]),
+            full_size: true,
+            ..Facts::default()
+        };
+        reveal_facts(&mut facts);
+        assert!(!overlays_buttons(client, &facts));
+        let (titlebar, _) = rows(client, &facts);
+        assert_eq!(titlebar, theme().titlebar_height);
+        assert_eq!(facts.titlebar_color, None);
     }
 
     /// The reveal slides in and out over `REVEAL_SECONDS`, may turn back

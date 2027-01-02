@@ -14,6 +14,10 @@ pub(super) const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from
         | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
 );
 
+/// The share of a heap's budget, one part in this many, which optional
+/// device copies leave to textures, render targets and swapchain images.
+const OPTIONAL_COPY_RESERVE_DIVISOR: u64 = 4;
+
 /// What a new buffer must hold before anything is written to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fill {
@@ -25,7 +29,7 @@ pub enum Fill {
 }
 
 impl Gpu {
-    pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
+    pub(crate) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             bits & (1 << index) != 0
                 && self.memory.memory_types[*index as usize]
@@ -37,7 +41,7 @@ impl Gpu {
     /// Device-local memory the host cannot see where there is some, which on
     /// a discrete adapter is video memory rather than the small mappable
     /// window into it; otherwise any device-local type, otherwise any.
-    fn private_memory_type(&self, bits: u32) -> Option<u32> {
+    pub(crate) fn private_memory_type(&self, bits: u32) -> Option<u32> {
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         (0..self.memory.memory_type_count)
             .find(|index| {
@@ -266,6 +270,39 @@ impl Gpu {
             .or_else(|| self.memory_type(bits, host))
             .ok_or("no Vulkan memory type is host visible and coherent")?;
         Ok(self.buffers.get_or_init(|| Heap::new(index, true)))
+    }
+
+    /// Whether the private-buffer heap can take `length` more bytes for an
+    /// optional copy and keep [`OPTIONAL_COPY_RESERVE_DIVISOR`] of its budget.
+    ///
+    /// Metal's driver evicts a managed buffer's device copy under pressure; a
+    /// Vulkan allocation cannot be evicted, so a guest holding thousands of
+    /// managed buffers would otherwise fill device memory with copies and
+    /// starve allocations which have no host fallback.
+    pub(crate) fn private_memory_to_spare(&self, length: u64) -> bool {
+        if !self.memory_budget {
+            return true;
+        }
+        let Some(instance) = crate::vulkan::instance() else {
+            return true;
+        };
+        let Some(memory_type) = self
+            .private_buffers
+            .get()
+            .map(Heap::memory_type)
+            .or_else(|| self.private_memory_type(u32::MAX))
+        else {
+            return true;
+        };
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the extension is enabled on this device, and both structures
+        // live across the call.
+        unsafe { instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
+        let limit =
+            budget.heap_budget[heap] - budget.heap_budget[heap] / OPTIONAL_COPY_RESERVE_DIVISOR;
+        budget.heap_usage[heap].saturating_add(length) <= limit
     }
 
     /// The heap private buffers are cut from, of `private_memory_type`.
@@ -566,11 +603,11 @@ impl Gpu {
         let levels = description.levels.max(1);
         let layers = description.layers.max(1);
         // Metal's new textures read as zeros; a reused heap range does not.
-        let reused = memory
-            .as_ref()
-            .and_then(|memory| memory.1)
-            .is_some_and(|(_, allocation)| !allocation.pristine);
-        let zeros = match reused && block_extent(description.format) != (1, 1) {
+        let stale = memory.as_ref().is_some_and(|memory| {
+            let reused = memory.1.is_some_and(|(_, allocation)| !allocation.pristine);
+            reused || !self.fresh_images_are_zero
+        });
+        let zeros = match stale && block_extent(description.format) != (1, 1) {
             true => Some(self.zero_source()?),
             false => None,
         };
@@ -612,7 +649,7 @@ impl Gpu {
                     &[barrier],
                 )
             };
-            if reused {
+            if stale {
                 gpu.zero_image(batch, *image, description, range, zeros);
             }
             Ok(())
@@ -625,6 +662,7 @@ impl Gpu {
             heap,
             placement,
             view,
+            components: view_components(description.components, usage),
             format: description.format,
             aspect: aspect_of(description.format),
             width: description.width.max(1),
@@ -684,12 +722,13 @@ impl Gpu {
         if is_srgb(format) {
             usage &= !vk::ImageUsageFlags::STORAGE;
         }
+        let components = view_components(components, usage);
         let mut view_usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
             .image(source.image)
             .view_type(view_type)
             .format(format)
-            .components(view_components(components, usage))
+            .components(components)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: view_aspect,
                 base_mip_level: levels.start,
@@ -708,6 +747,7 @@ impl Gpu {
             heap: None,
             placement: None,
             view,
+            components,
             format,
             aspect,
             width: source.width,

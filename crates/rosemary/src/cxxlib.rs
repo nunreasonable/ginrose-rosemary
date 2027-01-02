@@ -5,11 +5,14 @@ use machish::error::{Error, Result};
 use machish::exports::ExportTable;
 use machish::image::MachObject;
 use machish::namespace::{DylibRequest, DylibSource, FetchedDylib};
+use machish::report::BindingRecord;
 use machish::spec::arch::{Arm64, X86_64};
+
+use crate::guest::Arch;
 
 /// Which architecture's C++ runtime a link wants.
 ///
-/// The emulated backend is always [`Flavor::Intel`]; the native backend takes the
+/// The emulated backend takes the guest's processor's; the native backend takes the
 /// host's, because the image it is linking is the host's.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Flavor {
@@ -23,6 +26,15 @@ pub const HOST: Flavor = match cfg!(target_arch = "aarch64") {
     true => Flavor::Arm,
     false => Flavor::Intel,
 };
+
+impl From<Arch> for Flavor {
+    fn from(arch: Arch) -> Self {
+        match arch {
+            Arch::X86_64 => Flavor::Intel,
+            Arch::Arm64 => Flavor::Arm,
+        }
+    }
+}
 
 /// Where the runtime's three images live in a MiniDarwin base, as the guest
 /// spells them. There is no other source: a runtime comes from the prefix, or from
@@ -62,7 +74,7 @@ impl Source {
 }
 
 /// MiniDarwin's spelling of `flavor`'s architecture.
-fn arch(flavor: Flavor) -> &'static str {
+pub fn arch(flavor: Flavor) -> &'static str {
     match flavor {
         Flavor::Intel => "x86_64",
         Flavor::Arm => "aarch64",
@@ -415,6 +427,33 @@ fn rebind_to_runtime<M: machish::memory::Regions>(
             // The tag is the *provider's*, and the provider that answered was
             // the host's.
             binding.tag = 0;
+            rebound += 1;
+        }
+        // A host with no such symbol leaves the import missing, and the runtime image
+        // answers it all the same.
+        let missing = std::mem::take(&mut image.missing);
+        for import in missing {
+            let addr = exports
+                .get(&import.symbol)
+                .filter(|_| wanted(&import.symbol))
+                .and_then(|export| export.address(slide));
+            let Some(addr) = addr else {
+                image.missing.push(import);
+                continue;
+            };
+            let addr = addr.wrapping_add(import.addend as u64);
+            memory.write(import.slot_va, &addr.to_le_bytes())?;
+            image.bindings.push(BindingRecord {
+                slot_va: import.slot_va,
+                stub_va: import.stub_va,
+                library: import.library,
+                symbol: import.symbol,
+                resolved: addr,
+                addend: import.addend,
+                kind: import.kind,
+                weak_import: import.weak_import,
+                tag: 0,
+            });
             rebound += 1;
         }
     }

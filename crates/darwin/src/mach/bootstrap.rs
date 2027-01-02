@@ -18,7 +18,7 @@ pub static BOOTSTRAP_PORT: Name = BOOTSTRAP;
 /// Private to this user: a service name is a rendezvous token, and another
 /// user able to write one could answer a lookup with a port of their own.
 fn namespace() -> Option<PathBuf> {
-    server::location::private_runtime_directory("bootstrap").ok()
+    server::location::private_runtime_directory(server::location::SERVICES).ok()
 }
 
 /// The file a service name maps to.
@@ -30,25 +30,56 @@ fn entry(service: &str) -> Option<PathBuf> {
     if service.is_empty() || service.len() > 128 {
         return None;
     }
-    let mut file = String::with_capacity(service.len() * 2);
-    for byte in service.as_bytes() {
-        file.push_str(&format!("{byte:02x}"));
-    }
+    let file: String = service.bytes().map(entry_byte).collect();
     Some(namespace()?.join(file))
 }
 
-/// The address registered for `service`, if one is and its holder is alive.
-fn registered(service: &str) -> Option<Address> {
-    let text = std::fs::read_to_string(entry(service)?).ok()?;
-    let address = u64::from_str_radix(text.trim(), 16).ok()?;
-    wire::is_bound(address).then_some(address)
+/// How a byte of a service's name is written in the name of its [`entry`].
+pub fn entry_byte(byte: u8) -> String {
+    format!("{byte:02x}")
 }
 
-fn record(service: &str, address: Address) -> bool {
-    let Some(path) = entry(service) else {
-        return false;
-    };
-    std::fs::write(path, format!("{address:016x}")).is_ok()
+/// The answer for an entry that could not be used: a sandbox that keeps this
+/// process from the service keeps it from the file.
+fn failure(error: std::io::Error, otherwise: i32) -> i32 {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => BOOTSTRAP_NOT_PRIVILEGED,
+        _ => otherwise,
+    }
+}
+
+/// The address registered for `service`, if one is and its holder is alive,
+/// or why there is none.
+fn registered(service: &str) -> Result<Address, i32> {
+    let path = entry(service).ok_or(BOOTSTRAP_UNKNOWN_SERVICE)?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| failure(error, BOOTSTRAP_UNKNOWN_SERVICE))?;
+    u64::from_str_radix(text.trim(), 16)
+        .ok()
+        .filter(|&address| wire::is_bound(address))
+        .ok_or(BOOTSTRAP_UNKNOWN_SERVICE)
+}
+
+/// Whether a live process has registered `service`.
+pub fn is_registered(service: &str) -> bool {
+    registered(service).is_ok()
+}
+
+/// Answers for a service nobody has registered, if it stands in for one.
+pub type StandIn = fn(&str) -> Option<Address>;
+
+static STAND_IN: std::sync::OnceLock<StandIn> = std::sync::OnceLock::new();
+
+/// Have this process's own lookups ask `stand_in` for a service that is not
+/// registered. Nothing is published, so the real server can still check in.
+pub fn set_stand_in(stand_in: StandIn) {
+    let _ = STAND_IN.set(stand_in);
+}
+
+fn record(service: &str, address: Address) -> Result<(), i32> {
+    let path = entry(service).ok_or(BOOTSTRAP_NO_MEMORY)?;
+    std::fs::write(path, format!("{address:016x}"))
+        .map_err(|error| failure(error, BOOTSTRAP_NO_MEMORY))
 }
 
 /// # Safety
@@ -93,7 +124,7 @@ pub unsafe extern "C" fn bootstrap_check_in(
     if namespace().is_none() {
         return BOOTSTRAP_NO_MEMORY;
     }
-    if registered(&service).is_some() {
+    if registered(&service).is_ok() {
         return BOOTSTRAP_NAME_IN_USE;
     }
 
@@ -107,9 +138,9 @@ pub unsafe extern "C" fn bootstrap_check_in(
     let Some(address) = space::address_of(name) else {
         return KERN_FAILURE;
     };
-    if !record(&service, address) {
+    if let Err(result) = record(&service, address) {
         space::destroy(name);
-        return BOOTSTRAP_NO_MEMORY;
+        return result;
     }
     // SAFETY: the caller's `mach_port_t`.
     unsafe { out.write(name) };
@@ -140,8 +171,17 @@ pub unsafe extern "C" fn bootstrap_look_up(
     let Some(service) = (unsafe { service_name(service) }) else {
         return KERN_INVALID_ARGUMENT;
     };
-    let Some(address) = registered(&service) else {
-        return BOOTSTRAP_UNKNOWN_SERVICE;
+    let address = match registered(&service) {
+        Ok(address) => address,
+        Err(result) => {
+            let stand_in = STAND_IN
+                .get()
+                .filter(|_| result == BOOTSTRAP_UNKNOWN_SERVICE);
+            match stand_in.and_then(|answer| answer(&service)) {
+                Some(address) => address,
+                None => return result,
+            }
+        }
     };
     // SAFETY: the caller's `mach_port_t`.
     unsafe { out.write(space::insert_send(address)) };
@@ -193,12 +233,12 @@ pub unsafe extern "C" fn bootstrap_register(bp: Name, service: *const c_char, po
     let Some(address) = space::address_of(port) else {
         return KERN_INVALID_RIGHT;
     };
-    if registered(&service).is_some_and(|existing| existing != address) {
+    if registered(&service).is_ok_and(|existing| existing != address) {
         return BOOTSTRAP_NAME_IN_USE;
     }
     match record(&service, address) {
-        true => BOOTSTRAP_SUCCESS,
-        false => BOOTSTRAP_NO_MEMORY,
+        Ok(()) => BOOTSTRAP_SUCCESS,
+        Err(result) => result,
     }
 }
 
@@ -293,6 +333,35 @@ mod tests {
         let rc = unsafe { bootstrap_look_up(BOOTSTRAP, service.as_ptr(), &mut port) };
         assert_eq!(rc, BOOTSTRAP_UNKNOWN_SERVICE);
         assert_eq!(port, MACH_PORT_NULL);
+    }
+
+    #[test]
+    fn a_stand_in_answers_only_while_the_service_is_unregistered() {
+        static STANDS_IN: std::sync::OnceLock<(String, Address)> = std::sync::OnceLock::new();
+        let service = unique("com.rosemary.test.standin");
+        let name = service.to_str().unwrap().to_owned();
+        STANDS_IN.set((name, wire::fresh_address())).unwrap();
+        set_stand_in(|asked| {
+            let (service, address) = STANDS_IN.get()?;
+            (asked == service).then_some(*address)
+        });
+        let look_up = || {
+            let mut port = MACH_PORT_NULL;
+            // SAFETY: a NUL-terminated name and a live local for the port.
+            unsafe { bootstrap_look_up(BOOTSTRAP, service.as_ptr(), &mut port) };
+            space::address_of(port)
+        };
+        assert_eq!(look_up(), Some(STANDS_IN.get().unwrap().1));
+
+        let mut server = MACH_PORT_NULL;
+        // SAFETY: as above.
+        let rc = unsafe { bootstrap_check_in(BOOTSTRAP, service.as_ptr(), &mut server) };
+        assert_eq!(rc, BOOTSTRAP_SUCCESS);
+        assert_eq!(look_up(), space::address_of(server));
+
+        space::destroy(server);
+        // SAFETY: withdrawing the registration this test made.
+        unsafe { bootstrap_register(BOOTSTRAP, service.as_ptr(), MACH_PORT_NULL) };
     }
 
     /// The failure a directory of files has and a live server would not: a

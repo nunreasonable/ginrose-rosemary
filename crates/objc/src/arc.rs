@@ -62,12 +62,32 @@ fn inline_count_in<'a>(object: Id, class: &crate::class::Class) -> Option<&'a At
     Some(unsafe { &*((object as *mut u8).add(offset) as *const AtomicUsize) })
 }
 
+/// Where an inline count is put once `-dealloc` is due, so that references
+/// taken and dropped inside it never look like the last one again. Above any
+/// count an immortal object reaches from `usize::MAX / 2`.
+const DEALLOCATING: usize = usize::MAX - usize::MAX / 4;
+
 /// Add a reference to an object counted in `word`.
 #[inline]
 fn retain_inline(object: Id, word: &AtomicUsize) {
     if word.fetch_add(1, Ordering::Relaxed) == usize::MAX && crate::debug::enabled() {
         crate::fail!("objc debug: retain count overflow for {object:p}");
     }
+}
+
+/// Acquire a reference from a non-owning registry. The last release takes the
+/// extra-reference count from zero to `usize::MAX`, then [`DEALLOCATING`].
+///
+/// # Safety
+/// The caller keeps the inline-counted object's storage allocated and its
+/// class stable through this call, even if deallocation has already begun.
+pub unsafe fn try_retain_inline(object: Id) -> bool {
+    inline_count(object).is_some_and(|word| {
+        word.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < DEALLOCATING).then(|| n + 1)
+        })
+        .is_ok()
+    })
 }
 
 /// Drop a reference from an object counted in `word`, saying whether it was
@@ -79,6 +99,7 @@ fn release_inline(word: &AtomicUsize) -> bool {
     }
     // Everything every other owner did happens before the deallocation.
     std::sync::atomic::fence(Ordering::Acquire);
+    word.store(DEALLOCATING, Ordering::Relaxed);
     true
 }
 
@@ -129,11 +150,11 @@ pub fn retain(object: Id) -> Id {
         return object;
     }
     // A block counts its own references, in its `flags` word: see
-    // `crate::block`. Retaining one here would leave the count in the block
-    // untouched and a stack block on the stack.
+    // `crate::block`.
     // SAFETY: a live object, whose first word is the `isa`.
     if unsafe { crate::block::is_block(object) } {
-        return crate::block::copy(object);
+        crate::block::retain(object);
+        return object;
     }
     if let Some(word) = inline_count(object) {
         retain_inline(object, word);
@@ -153,6 +174,16 @@ pub fn retain(object: Id) -> Id {
         *extra += 1;
     }
     object
+}
+
+/// [`retain`], except that a block is copied, for an owner that keeps it past
+/// the frame a stack block lives in.
+pub fn retain_or_copy_block(object: Id) -> Id {
+    // SAFETY: null or a live object; see [`retain`].
+    match unsafe { crate::block::is_block(object) } {
+        true => crate::block::copy(object),
+        false => retain(object),
+    }
 }
 
 /// Pin `object` for the life of the process: no number of releases frees it.
@@ -231,7 +262,10 @@ pub fn retain_count(object: Id) -> usize {
         return (refcount.count)(object);
     }
     if let Some(word) = inline_count(object) {
-        return 1 + word.load(Ordering::Acquire);
+        return match word.load(Ordering::Acquire) {
+            extra if extra >= DEALLOCATING => 0,
+            extra => 1 + extra,
+        };
     }
     1 + counts(object).get(&(object as usize)).copied().unwrap_or(0)
 }
@@ -365,6 +399,11 @@ pub fn autorelease(object: Id) -> Id {
         return object;
     }
     crate::debug::validate(object, "autorelease");
+    // The pool can outlive a stack block's frame, and has nothing to release.
+    // SAFETY: a live object; see [`retain`].
+    if unsafe { crate::block::is_stack_block(object) } {
+        return object;
+    }
     let pushed = POOLS.try_with(|pools| match pools.borrow_mut().last_mut() {
         Some(pool) => pool.objects.push(object),
         None => no_pool(),
@@ -380,6 +419,22 @@ fn no_pool() {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
         eprintln!("rosemary: objc: autorelease with no pool in place; leaking");
+    }
+}
+
+/// A reference held across calls into the program, which may drop its own.
+/// Unlike an autoreleased one it may be taken on an object in its `-dealloc`.
+pub struct Held(Id);
+
+impl Held {
+    pub fn new(object: Id) -> Self {
+        Self(retain(object))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        release(self.0);
     }
 }
 
@@ -461,11 +516,10 @@ fn clear_weak_references(object: Id) {
     {
         return;
     }
-    let Some(slots) = WEAK
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(object as usize))
-    else {
+    // Held until every slot is zeroed: the storage of one whose owner is being
+    // freed on another thread lasts only until `unregister_weak` gets the lock.
+    let mut weak = WEAK.write().unwrap_or_else(|e| e.into_inner());
+    let Some(slots) = weak.remove(&(object as usize)) else {
         return;
     };
     for slot in slots {
@@ -573,13 +627,20 @@ type Associations = HashMap<usize, (usize, bool)>;
 /// that never associates anything skip the table.
 static ANY_ASSOCIATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `OBJC_ASSOCIATION_*`: the low byte's bit 0 retains, and `3` copies.
+/// `objc_AssociationPolicy`.
+pub const OBJC_ASSOCIATION_ASSIGN: usize = 0;
+pub const OBJC_ASSOCIATION_RETAIN_NONATOMIC: usize = 1;
+pub const OBJC_ASSOCIATION_COPY_NONATOMIC: usize = 3;
+pub const OBJC_ASSOCIATION_RETAIN: usize = 0x301;
+pub const OBJC_ASSOCIATION_COPY: usize = 0x303;
+
+/// A policy's low byte: bit 0 retains, and `3` copies.
 const POLICY_RETAIN: usize = 1;
 const POLICY_COPY: usize = 3;
 
 /// [`set_associated_with_policy`] with `OBJC_ASSOCIATION_ASSIGN`.
 pub fn set_associated(object: Id, key: *const c_void, value: Id) {
-    set_associated_with_policy(object, key, value, 0);
+    set_associated_with_policy(object, key, value, OBJC_ASSOCIATION_ASSIGN);
 }
 
 /// `objc_setAssociatedObject`: the table retains or copies `value` as
@@ -724,6 +785,13 @@ mod lifetime_tests {
     static INLINE_FREED: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn inline_dealloc(object: Id, _sel: crate::sel::Sel) {
+        // SAFETY: the inline word lives until finalize, even on the last release.
+        assert!(!unsafe { try_retain_inline(object) });
+        // What posting a notification about the object does.
+        for _ in 0..2 {
+            retain(object);
+            release(object);
+        }
         INLINE_FREED.fetch_add(1, Ordering::SeqCst);
         finalize(object);
     }
@@ -757,7 +825,8 @@ mod lifetime_tests {
         let word = inline_count(object).expect("counted inline");
 
         retain(object);
-        retain(object);
+        // SAFETY: the caller holds the object alive.
+        assert!(unsafe { try_retain_inline(object) });
         assert_eq!(word.load(Ordering::SeqCst), 2);
         assert_eq!(retain_count(object), 3);
         assert!(!counts(object).contains_key(&(object as usize)));

@@ -64,10 +64,7 @@ unsafe extern "C" fn draw_divider_in_rect(receiver: Id, sel: Sel, rect: NSRect) 
     };
     // Sent rather than called, so a subclass's colour is the one drawn.
     // SAFETY: `-dividerColor` is `id (id, SEL)`.
-    let color = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("dividerColor"))
-    };
+    let color = unsafe { objc::msg_send!(receiver, objc::sel::get("dividerColor"); Id) };
     if !color.is_null() {
         // SAFETY: an `NSColor`.
         let (r, g, b, a) = unsafe { crate::color::components(color) };
@@ -90,6 +87,16 @@ unsafe extern "C" fn divider_thickness(receiver: Id, sel: Sel) -> f64 {
 
 unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> u8 {
     1
+}
+
+unsafe extern "C" fn is_subview_collapsed(receiver: Id, _sel: Sel, pane: Id) -> u8 {
+    let size = crate::view::frame_of(pane).size;
+    let extent = if is_vertical(receiver) {
+        size.width
+    } else {
+        size.height
+    };
+    (crate::view::is_hidden_itself(pane) || extent <= 0.0) as u8
 }
 
 fn is_vertical(receiver: Id) -> bool {
@@ -139,16 +146,14 @@ fn panes(receiver: Id) -> Vec<Id> {
 
 fn thickness(receiver: Id) -> f64 {
     // SAFETY: `CGFloat (id, SEL)`, sent so a subclass's width is used.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("dividerThickness"))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get("dividerThickness"); f64) }
 }
 
 fn frame_of(view: Id) -> NSRect {
     // SAFETY: `NSRect (id, SEL)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_returning::<NSRect>());
         f(view, objc::sel::get("frame"))
     }
 }
@@ -375,6 +380,7 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "isFlipped" => yes, c"c16@0:8";
+        "isSubviewCollapsed:" => is_subview_collapsed, c"c24@0:8@16";
         "isVertical" => crate::props::get_bool, c"c16@0:8";
         "setVertical:" => set_vertical, c"v20@0:8c16";
         "dividerThickness" => divider_thickness, c"d16@0:8";

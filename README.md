@@ -11,7 +11,7 @@ macOS apps on non-macOS systems.
 
 It combines two closely related projects:
 
-* a high-level x86-64 emulator built on the [Microlift](https://github.com/microlift/microlift) binary lifter and JIT
+* a high-level x86-64 and AArch64 emulator built on the [Microlift](https://github.com/microlift/microlift) binary lifter and JIT
 * a macOS compatibility layer that reimplements Darwin APIs and Apple frameworks on non-macOS hosts.
 
 Rosemary aims to make macOS software portable across macOS and non-macOS systems while
@@ -23,11 +23,11 @@ The runtime uses [`machish`](crates/machish) to load and link Mach-O images. Its
 framework crates provide cross-platform implementations of APIs such as
 Objective-C, Foundation, AppKit, CoreAudio, and IOKit. Together these pieces let
 the same runtime execute a host-architecture Mach-O directly or recompile an
-x86-64 image through Microlift.
+x86-64 or arm64 image through Microlift.
 
 Rosemary is designed with the following goals in mind:
 
-* Run x86-64 macOS applications through Microlift on supported host
+* Run x86-64 and arm64 macOS applications through Microlift on supported host
   architectures.
 * Run macOS applications on non-macOS hosts by translating Darwin behavior to
   portable Rust, libc, and SDL3 implementations.
@@ -41,9 +41,10 @@ Rosemary currently has two execution backends:
 
 * `native` loads a slice matching the host CPU, links it to the available native
   or reimplemented libraries, and calls it directly.
-* `emulated` recompiles an x86-64 slice through Microlift. On an x86-64 host,
-  native execution is normally selected because recompiling the same instruction
-  set provides no benefit.
+* `emulated` recompiles an x86-64 or arm64 slice through Microlift. Where the
+  host can run a slice itself, native execution is normally selected because
+  recompiling the same instruction set provides no benefit. arm64 emulation is
+  newer, and so far runs command-line programs.
 
 ## Installing
 
@@ -99,6 +100,11 @@ On macOS, install the Xcode command-line tools and SDL3 before building:
 brew install sdl3 pkgconf
 ```
 
+Rosemary for Macs can also be cross-compiled on Linux with
+`nix build .#rosemary-aarch64-darwin` (Apple silicon) or
+`nix build .#rosemary-x86_64-darwin` (Intel), against the Rosemary SDK rather
+than Apple's; see [docs/sdk.md](docs/sdk.md).
+
 On Alpine Linux, install the following dependencies first:
 
 ```sh
@@ -136,6 +142,9 @@ In particular, some code paths are not updated to use our `starnix` abstraction,
 and may result in inconsistencies, and web views (`WKWebView`) are not available
 yet, since the WebKit compositor is built on Linux's smithay. Bug reports are
 welcome, they are generally a sign of unportable code.
+
+Rosemary can be cross-compiled for Windows with `cargo xwin`, and runs there or
+under Wine with some limitations; see [docs/windows.md](docs/windows.md).
 
 Development from a macOS host can also use the configured Debian container:
 

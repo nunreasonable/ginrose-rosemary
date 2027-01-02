@@ -2049,7 +2049,11 @@ fn backing_store_with_gpu_overlay_uses_direct_wsi_without_extra_composite() {
     store.pixels.fill(42);
     let overlays = [appkit::backing::GpuOverlay {
         view: 0,
-        picture: real_gbm_picture_with_pixels(160, 120, |_, _| [0, 0, 255, 255]),
+        picture: appkit::backing::GpuPicture::Dmabuf(real_gbm_picture_with_pixels(
+            160,
+            120,
+            |_, _| [0, 0, 255, 255],
+        )),
         rect: appkit::backing::Rect {
             x: 0,
             y: 0,
@@ -2192,7 +2196,7 @@ fn failed_dma_blend_defers_or_requests_cpu_without_accepting_raw_store() {
     }
     let picture = real_gbm_picture_with_pixels(80, 64, |_, _| [0, 0, 255, 255]);
     let overlays = [appkit::backing::GpuOverlay {
-        picture: Arc::clone(&picture),
+        picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(&picture)),
         view: 0x3157,
         rect: appkit::backing::Rect {
             x: 0,
@@ -2316,7 +2320,7 @@ fn failed_dma_blend_defers_or_requests_cpu_without_accepting_raw_store() {
     let valid_picture = real_gbm_picture_with_pixels(80, 64, |_, _| [255, 0, 0, 255]);
     let independent = [appkit::backing::GpuOverlay {
         view: 0x3158,
-        picture: Arc::clone(&valid_picture),
+        picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(&valid_picture)),
         rect: overlays[0].rect,
     }];
     assert!(!appkit::backing::dmabuf_producer_refused(
@@ -2363,7 +2367,7 @@ fn ninth_dma_overlay_cannot_be_accepted_without_its_last_pixel() {
     let mut overlays = (0..8)
         .map(|view| appkit::backing::GpuOverlay {
             view,
-            picture: Arc::clone(&red),
+            picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(&red)),
             rect: appkit::backing::Rect {
                 x: 0,
                 y: 0,
@@ -2395,7 +2399,7 @@ fn ninth_dma_overlay_cannot_be_accepted_without_its_last_pixel() {
     );
     overlays.push(appkit::backing::GpuOverlay {
         view: 8,
-        picture: blue,
+        picture: appkit::backing::GpuPicture::Dmabuf(blue),
         rect: overlays[0].rect,
     });
     let old_pixel = read_scene_pixel(old.gpu, old.image.image, 80, 64, 40, 30);
@@ -2516,6 +2520,36 @@ fn retained_backing_source_uses_direct_wsi_and_releases_after_gpu_copy() {
         "GPU fence failed to release backing store"
     );
     assert!(!state.composite_dirty);
+    drop(state);
+    drop(lease);
+    sdl3::video::destroy_window(window);
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn retiring_a_completed_direct_copy_releases_its_source() {
+    if isolate_vulkan_graphical_test("retiring_a_completed_direct_copy_releases_its_source") {
+        return;
+    }
+    let Some((window, gpu, mut state, image, frame)) = v10_fifo_fixture() else {
+        return;
+    };
+    let lease = BackingImageLease::new(gpu, image);
+    state.layers.push(8);
+    state.queue_direct(
+        8,
+        &frame,
+        PresentSource::from(&lease.image),
+        &mut SourceOwner(None),
+        Some(Arc::clone(&lease)),
+    );
+    state.flush_composite(window).expect("direct WSI copy");
+    let slot = state.direct.as_ref().unwrap().submitted_slot.unwrap();
+    gpu.wait(state.frames[slot].done).expect("copy complete");
+
+    // No further submission or drawable request should be needed.
+    state.retire_direct();
+    assert_eq!(Arc::strong_count(&lease), 1);
     drop(state);
     drop(lease);
     sdl3::video::destroy_window(window);
@@ -3102,6 +3136,47 @@ fn native_gpu_escrow_never_reads_busy_frame_or_unsupported_format() {
     sdl3::video::destroy_window(window);
 }
 
+#[test]
+fn uploaded_pixels_blend_over_prior_gpu_draws_in_order() {
+    use appkit::backing::{GpuOverlay, GpuPicture, Rect};
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none() {
+        return;
+    }
+    let gpu = crate::vulkan::adapters().unwrap()[0].gpu().unwrap();
+    let image = || {
+        gpu.create_image(&crate::overlay::target_description(2, 1))
+            .unwrap()
+    };
+    let store = image();
+    let target = image();
+    let layer = |view, width, bgra: [u8; 4]| GpuOverlay {
+        view,
+        rect: Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: 1,
+        },
+        picture: GpuPicture::Pixels(Arc::new(bgra.repeat(width as usize))),
+    };
+    let layers = [layer(1, 2, [0, 0, 255, 255]), layer(2, 1, [128, 0, 0, 128])];
+    let refused = crate::overlay::blend_with_store_init_owned(
+        gpu,
+        &store,
+        &target,
+        &layers,
+        Some(crate::overlay::StoreInit::Transparent),
+        true,
+        (),
+    )
+    .unwrap();
+    assert!(refused.is_empty());
+    let pixels = read_scene_image(gpu, target.image, 2, 1);
+    gpu.destroy_image(target);
+    gpu.destroy_image(store);
+    assert_eq!(pixels, [127, 0, 128, 255, 255, 0, 0, 255]);
+}
+
 /// Read a window accumulator only after the staging queue has completed.
 /// This inspects raw RGBA8 compositor texels, not a WSI screenshot.
 #[cfg(not(target_os = "macos"))]
@@ -3113,6 +3188,11 @@ fn read_scene_pixel(
     x: u32,
     y: u32,
 ) -> Vec<u8> {
+    let offset = (y as usize * width as usize + x as usize) * 4;
+    read_scene_image(gpu, image, width, height)[offset..offset + 4].to_vec()
+}
+
+fn read_scene_image(gpu: &'static Gpu, image: vk::Image, width: u32, height: u32) -> Vec<u8> {
     let buffer = gpu
         .create_buffer(u64::from(width) * u64::from(height) * 4)
         .expect("GPU readback staging");
@@ -3161,10 +3241,10 @@ fn read_scene_pixel(
         );
     })
     .expect("GPU readback");
-    let offset = (y as usize * width as usize + x as usize) * 4;
-    let pixel = unsafe { std::slice::from_raw_parts(buffer.contents.add(offset), 4).to_vec() };
+    let length = width as usize * height as usize * 4;
+    let pixels = unsafe { std::slice::from_raw_parts(buffer.contents, length).to_vec() };
     gpu.destroy_buffer(buffer);
-    pixel
+    pixels
 }
 
 #[test]
@@ -6082,7 +6162,7 @@ fn independent_translucent_native_scene_respects_metal_order_and_motion() {
     })
     .unwrap();
     let metal_id = 900usize;
-    let native_id = (1usize << (usize::BITS - 1)) | 1234;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 1234;
     let native_frame = appkit::view::Frame {
         x: 40,
         y: 35,
@@ -8015,7 +8095,7 @@ fn twelve_retained_native_replacements_commit_with_old_generations_pinned() {
         let y = 6 + (n / 4) * 31;
         let red = ScenePlacement {
             opacity_groups: Vec::new(),
-            id: (1usize << (usize::BITS - 1)) | (n as usize + 0x400),
+            id: appkit::backing::NATIVE_SOURCE_BIT | (n as usize + 0x400),
             frame: DirectFrame::from_frame(&appkit::view::Frame {
                 x: x as i32,
                 y: y as i32,
@@ -8161,7 +8241,7 @@ fn twelve_transaction_pinned_gpu_generations_count_toward_scene_budget() {
     // successful arithmetic budget check.
     let placement = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0x201,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0x201,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 16,
             y: 14,
@@ -8239,7 +8319,7 @@ fn native_overlay_joins_last_direct_wsi_image_without_new_metal_drawable() {
     };
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 992,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 992,
         frame: DirectFrame::from_frame(&child_frame),
         opacity: 1.0,
         opaque: false,
@@ -8302,7 +8382,7 @@ fn rounded_native_opaque_overlay_preserves_metal_corners() {
     })
     .expect("static green metal source");
     let metal_layer = 0x313;
-    let native_layer = (1usize << (usize::BITS - 1)) | 0x314;
+    let native_layer = appkit::backing::NATIVE_SOURCE_BIT | 0x314;
     let bottom = test_opaque_metal_placement(metal_layer, DirectFrame::from_frame(&whole));
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -8367,6 +8447,7 @@ fn large_native_dma_source_requires_no_event_thread_pixel_allocation() {
         fourcc: 0,
         modifier: 0,
         planes: vec![],
+        surface: None,
     });
     let admitted = native_scene_source(
         None,
@@ -8396,11 +8477,11 @@ fn real_gbm_picture_with_pixels(
     };
     // Pick the exact render node used by the presenter, not a buffer owned by
     // another physical GPU which would fail cross-device import.
-    use std::os::fd::FromRawFd;
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fd::FromRawFd;
+    use libc::os::fs::MetadataExt;
     let node = ["/dev/dri/renderD128", "/dev/dri/renderD129"]
         .into_iter()
-        .find(|path| std::fs::metadata(path).is_ok_and(|meta| meta.rdev() == importer.device))
+        .find(|path| libc::os::fs::metadata(path).is_ok_and(|meta| meta.rdev() == importer.device))
         .expect("no matching DRM render node for the Vulkan importer");
     // Resolve GBM dynamically to keep portable builds independent of the
     // distribution's libgbm development package.
@@ -8444,13 +8525,19 @@ fn real_gbm_picture_with_pixels(
         assert!(!device.is_null(), "GBM device creation failed");
         // Linear AR24 is the portable format for this pixel oracle. No CPU
         // zeroed 6K image is ever handed to AppKit or the Metal worker.
-        let bo = create_bo(device, width, height, u32::from_le_bytes(*b"AR24"), 16);
+        let bo = create_bo(
+            device,
+            width,
+            height,
+            appkit::backing::DRM_FORMAT_ARGB8888,
+            16,
+        );
         assert!(!bo.is_null(), "GBM rejected 6K linear AR24");
         let modifier = bo_modifier(bo);
         assert!(
             importer
                 .formats
-                .contains(&(u32::from_le_bytes(*b"AR24"), modifier)),
+                .contains(&(appkit::backing::DRM_FORMAT_ARGB8888, modifier)),
             "Vulkan importer does not support GBM modifier {modifier:#x}"
         );
         let mut stride = 0u32;
@@ -8484,13 +8571,14 @@ fn real_gbm_picture_with_pixels(
         Arc::new(appkit::backing::Dmabuf {
             width,
             height,
-            fourcc: u32::from_le_bytes(*b"AR24"),
+            fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
             modifier,
             planes: vec![appkit::backing::DmabufPlane {
-                fd: std::os::fd::OwnedFd::from_raw_fd(exported),
+                fd: libc::os::fd::OwnedFd::from_raw_fd(exported),
                 offset: 0,
                 stride,
             }],
+            surface: None,
         })
     }
 }
@@ -8597,12 +8685,7 @@ fn six_k_mixed_cpu_and_translucent_gbm_dma_preserves_native_background() {
                     bytes: Arc::new([255, 0, 0, 255].repeat(tw as usize * th as usize)),
                     revision: 7 + count as u64,
                     dmabuf: Some(Arc::clone(&picture)),
-                    dma_sample: Some(scene::DmaSample {
-                        full_width: WIDTH,
-                        full_height: HEIGHT,
-                        crop_x: x,
-                        crop_y: y,
-                    }),
+                    dma_sample: Some(scene::DmaSample::new(&picture, (WIDTH, HEIGHT), (x, y))),
                 }),
             };
             assert!(tile.native.as_ref().unwrap().bytes.len() <= 64 * 1024 * 1024);
@@ -8912,7 +8995,7 @@ fn many_offscreen_six_k_dma_views_stage_in_bounded_visible_gpu_budget() {
     for n in 0..12usize {
         let placement = ScenePlacement {
             opacity_groups: Vec::new(),
-            id: (1usize << (usize::BITS - 1)) | (n + 0x6010),
+            id: appkit::backing::NATIVE_SOURCE_BIT | (n + 0x6010),
             frame: DirectFrame::from_frame(&full),
             opacity: 1.0,
             opaque: false,
@@ -9003,7 +9086,7 @@ fn oversized_external_dma_buff_composes_actual_source_pixels() {
         })
         .expect("clear static Metal background");
         let metal_id = 0x6b1usize;
-        let native_id = (1usize << (usize::BITS - 1)) | 0x6b2;
+        let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0x6b2;
         let bottom = test_opaque_metal_placement(metal_id, DirectFrame::from_frame(&whole));
         let huge_frame = appkit::view::Frame {
             x: 40,
@@ -9072,7 +9155,7 @@ fn oversized_external_dma_buff_composes_actual_source_pixels() {
 #[test]
 #[cfg(target_os = "linux")]
 fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
-    use std::os::fd::FromRawFd;
+    use libc::os::fd::FromRawFd;
     let fd = unsafe {
         libc::memfd_create(
             c"rosemary-linear-crop".as_ptr(),
@@ -9107,7 +9190,7 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
     );
     let scene = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 123,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 123,
         frame: DirectFrame {
             window: 1,
             x: -512,
@@ -9130,13 +9213,14 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
             dmabuf: Some(Arc::new(appkit::backing::Dmabuf {
                 width: 1024,
                 height: 1024,
-                fourcc: u32::from_le_bytes(*b"AR24"),
+                fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
                 modifier: 0,
                 planes: vec![appkit::backing::DmabufPlane {
-                    fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+                    fd: unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
                     offset: 0,
                     stride: 4096,
                 }],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9166,12 +9250,11 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
     cropped.frame.height = 32;
     let source = cropped.native.as_mut().unwrap();
     source.bytes = Arc::new([0u8, 255, 0, 255].repeat(32 * 32));
-    source.dma_sample = Some(scene::DmaSample {
-        full_width: 1024,
-        full_height: 1024,
-        crop_x: 512,
-        crop_y: 512,
-    });
+    source.dma_sample = Some(scene::DmaSample::new(
+        source.dmabuf.as_ref().unwrap(),
+        (1024, 1024),
+        (512, 512),
+    ));
     let recovered = linear_dmabuf_cpu_fallback(&cropped)
         .expect("cropped source with producer's original far-offset DMA image");
     let pixels = &recovered.native.as_ref().unwrap().bytes;
@@ -9190,9 +9273,10 @@ fn linear_dma_fallback_maps_only_far_visible_rows_and_keeps_texel_offsets() {
     clone.dmabuf = Some(Arc::new(appkit::backing::Dmabuf {
         width: 1024,
         height: 1024,
-        fourcc: u32::from_le_bytes(*b"AR24"),
+        fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 123,
         planes: vec![],
+        surface: None,
     }));
     assert!(linear_dmabuf_cpu_fallback(&unsupported).is_none());
     drop(original);
@@ -9209,7 +9293,7 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
     ) {
         return;
     }
-    use std::os::fd::FromRawFd;
+    use libc::os::fd::FromRawFd;
     let Some((window, gpu, mut state, metal, whole)) = v10_fifo_fixture() else {
         return;
     };
@@ -9253,13 +9337,14 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
     let picture = Arc::new(appkit::backing::Dmabuf {
         width,
         height,
-        fourcc: u32::from_le_bytes(*b"AR24"),
+        fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 0,
         planes: vec![appkit::backing::DmabufPlane {
-            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            fd: unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
             offset: 0,
             stride,
         }],
+        surface: None,
     });
     let native_frame = appkit::view::Frame {
         x: 40,
@@ -9268,7 +9353,7 @@ fn rejected_linear_dma_without_prior_native_image_stays_in_final_pixels() {
         height,
         ..whole
     };
-    let id = (1usize << (usize::BITS - 1)) | 0xa017usize;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xa017usize;
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -9370,7 +9455,7 @@ fn refused_native_dma_buff_does_not_block_later_cpu_scene() {
     })
     .unwrap();
     let id = 7077usize;
-    let native_id = (1usize << (usize::BITS - 1)) | 7078;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 7078;
     let bottom = test_opaque_metal_placement(id, DirectFrame::from_frame(&whole));
     state.layers.push(id);
     state.synchronize_scene(window as usize, std::slice::from_ref(&bottom));
@@ -9406,6 +9491,7 @@ fn refused_native_dma_buff_does_not_block_later_cpu_scene() {
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9681,7 +9767,7 @@ fn exercise_direct_first_native_rejection(busy_restore: bool) {
         height: 24,
         ..whole
     };
-    let missing_id = (1usize << (usize::BITS - 1)) | 0x55bbu64 as usize;
+    let missing_id = appkit::backing::NATIVE_SOURCE_BIT | 0x55bbu64 as usize;
     let missing = ScenePlacement {
         opacity_groups: Vec::new(),
         id: missing_id,
@@ -9702,6 +9788,7 @@ fn exercise_direct_first_native_rejection(busy_restore: bool) {
                 fourcc: 0,
                 modifier: u64::MAX,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9711,7 +9798,7 @@ fn exercise_direct_first_native_rejection(busy_restore: bool) {
         // A previously absent stage writes the accumulator before rejecting B.
         proposal.push(ScenePlacement {
             opacity_groups: Vec::new(),
-            id: (1usize << (usize::BITS - 1)) | 0x55aa,
+            id: appkit::backing::NATIVE_SOURCE_BIT | 0x55aa,
             frame: DirectFrame::from_frame(&appkit::view::Frame {
                 x: 70,
                 y: 45,
@@ -9903,7 +9990,7 @@ fn unreadable_dma_rejection_keeps_last_complete_scene_until_cpu_replacement() {
         height: 24,
         ..whole
     };
-    let native_id = (1usize << (usize::BITS - 1)) | 0x809123usize;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0x809123usize;
     let bottom = test_opaque_metal_placement(metal_id, DirectFrame::from_frame(&whole));
     let unknown = ScenePlacement {
         opacity_groups: Vec::new(),
@@ -9925,6 +10012,7 @@ fn unreadable_dma_rejection_keeps_last_complete_scene_until_cpu_replacement() {
                 fourcc: 0,
                 modifier: u64::MAX,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -9932,7 +10020,7 @@ fn unreadable_dma_rejection_keeps_last_complete_scene_until_cpu_replacement() {
     // A has already been displayed at revision 9. Stage its revision 10
     // replacement before an unreadable newly introduced B. The batch must
     // restore the prior GPU allocation AND final framebuffer, not only order.
-    let earlier_id = (1usize << (usize::BITS - 1)) | 0x809124usize;
+    let earlier_id = appkit::backing::NATIVE_SOURCE_BIT | 0x809124usize;
     let earlier_frame = appkit::view::Frame {
         x: 75,
         y: 50,
@@ -10180,7 +10268,7 @@ fn guest_metal_present_cannot_commit_unadmitted_native_geometry_before_dma_refus
     };
     let old = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xb011,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xb011,
         frame: DirectFrame::from_frame(&old_frame),
         opacity: 1.0,
         opaque: false,
@@ -10252,6 +10340,7 @@ fn guest_metal_present_cannot_commit_unadmitted_native_geometry_before_dma_refus
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -10362,7 +10451,7 @@ fn pinned_scene_generation_budget_defers_dma_and_recovers_after_retirement() {
     };
     let placement = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xb015,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xb015,
         frame: DirectFrame::from_frame(&view),
         opacity: 1.0,
         opaque: false,
@@ -10657,7 +10746,7 @@ fn moving_static_large_dma_source_changes_retained_gpu_pixels() {
     let Some((window, gpu, mut state, metal, whole)) = v10_fifo_fixture() else {
         return;
     };
-    let id = (1usize << (usize::BITS - 1)) | 0x9911;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0x9911;
     let make = |crop_x| ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -10673,12 +10762,11 @@ fn moving_static_large_dma_source_changes_retained_gpu_pixels() {
             bytes: Arc::new(Vec::new()),
             revision: 42,
             dmabuf: Some(Arc::clone(&picture)),
-            dma_sample: Some(scene::DmaSample {
-                full_width: 6016,
-                full_height: 3384,
-                crop_x,
-                crop_y: 3200,
-            }),
+            dma_sample: Some(scene::DmaSample::new(
+                &picture,
+                (6016, 3384),
+                (crop_x, 3200),
+            )),
         }),
     };
     let first = make(5800);
@@ -10774,13 +10862,13 @@ fn replacing_obsolete_native_gpu_generations_makes_forward_progress() {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &old_desc)
             .expect("old 64MiB accepted image");
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xc100 | n,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xc100 | n,
             DirectFrame::from_frame(&whole),
             lease,
         );
     }
     assert!(state.scene_gpu_bytes() >= 512 * 1024 * 1024);
-    let new_id = (1usize << (usize::BITS - 1)) | 0xc200;
+    let new_id = appkit::backing::NATIVE_SOURCE_BIT | 0xc200;
     let replacement = ScenePlacement {
         opacity_groups: Vec::new(),
         id: new_id,
@@ -10888,7 +10976,7 @@ fn same_native_id_near_scene_budget_replaces_real_dma_pixels() {
         components: vk::ComponentMapping::default(),
     };
     let ids: Vec<_> = (0..28usize)
-        .map(|n| (1usize << (usize::BITS - 1)) | 0xca00 | n)
+        .map(|n| appkit::backing::NATIVE_SOURCE_BIT | 0xca00 | n)
         .collect();
     for id in &ids {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc)
@@ -11024,7 +11112,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
         old.push(Arc::clone(&lease));
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xdd00 | n,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xdd00 | n,
             DirectFrame::from_frame(&whole),
             lease,
         );
@@ -11049,7 +11137,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
     assert!(!window_gpu_capacity_available(window as usize, incoming));
     let pending = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xee00,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xee00,
         frame: DirectFrame {
             window: window as usize,
             x: 0,
@@ -11075,6 +11163,7 @@ fn atomic_scene_replacement_peak_reports_nonprogressing_physical_pressure() {
                 fourcc: 0,
                 modifier: 0,
                 planes: vec![],
+                surface: None,
             })),
             dma_sample: None,
         }),
@@ -11123,7 +11212,7 @@ fn temporary_window_gpu_budget_pressure_defers_native_without_hard_refusal() {
     };
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0x91ab,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0x91ab,
         frame: DirectFrame::from_frame(&view),
         opacity: 1.0,
         opaque: false,
@@ -11220,7 +11309,7 @@ fn large_cpu_native_views_crop_to_visible_window_and_keep_wsi_progress() {
     };
     let mut scene = vec![base.clone()];
     for index in 0..6usize {
-        let id = (1usize << (usize::BITS - 1)) | (0x41000 + index);
+        let id = appkit::backing::NATIVE_SOURCE_BIT | (0x41000 + index);
         scene.push(ScenePlacement {
             opacity_groups: Vec::new(),
             id,
@@ -11509,7 +11598,7 @@ fn oversized_cpu_native_view_keeps_foreground_in_final_vulkan_framebuffer() {
     })
     .unwrap();
     let metal_id = 0x6d01usize;
-    let native_id = (1usize << (usize::BITS - 1)) | (native_view as usize);
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | (native_view as usize);
     let bottom = test_opaque_metal_placement(metal_id, DirectFrame::from_frame(&whole));
     let native_frame = appkit::view::Frame {
         x: 35,
@@ -11606,7 +11695,7 @@ fn rectangular_intermediate_ca_clip_does_not_erase_lower_metal_pixels() {
     })
     .unwrap();
     let metal_id = 0x6c01usize;
-    let native_id = (1usize << (usize::BITS - 1)) | 0x6c02;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0x6c02;
     let frame = appkit::view::Frame {
         x: 10,
         y: 10,
@@ -13855,6 +13944,9 @@ fn a_layer_on_a_guests_own_window_is_presented_through_a_swapchain() {
             crate::present::PresentAttempt::Readback => {
                 panic!("the converted window incorrectly selected CPU fallback")
             }
+            crate::present::PresentAttempt::Scheduled(_) => {
+                panic!("a drawable with no minimum duration was held back")
+            }
         }
     }
     flush_if_composed(sdl);
@@ -15375,33 +15467,18 @@ fn converted_fifo_staging_failure_never_uses_cpu_fallback_or_dirties_first_layer
         window as usize
     ));
 
-    // The terminal error must also wake a clean, parked FIFO worker so it
-    // can retire instead of retaining the window indefinitely.
-    ensure_layer_compositor_worker(window as usize, &entry);
+    // Running out of memory leaves the device usable: a guest which frees
+    // memory must see its window presented again.
     {
         let mut state = entry.state.lock().unwrap();
         state.injected_stage_vk_error = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
     }
     assert_eq!(
         present_nonblocking(gpu, child_layer, &frame, &source, &[]),
-        Ok(Some(true)),
-        "terminal FIFO error must not be routed to unusable SDL readback"
+        Ok(None),
+        "out-of-memory staging must keep the drawable for a retry"
     );
-    assert_eq!(entry.present_failure.load(Ordering::Acquire), 2);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !entry
-        .worker
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|h| h.is_finished())
-    {
-        assert!(
-            Instant::now() < deadline,
-            "terminal staging left FIFO worker asleep"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    assert_eq!(entry.present_failure.load(Ordering::Acquire), 0);
     forget_window(window);
     drop(entry);
     sdl3::video::destroy_window(window);
@@ -15536,7 +15613,7 @@ fn native_scene_rollback_metadata_survives_gpu_escrow() {
         cmd_test_clear_color(d, cb, old.image.image, [0.0, 1.0, 0.0, 1.0]);
     })
     .unwrap();
-    let id = (1usize << (usize::BITS - 1)) | 0xec01;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xec01;
     state.seed_accepted_native_for_budget_test(id, DirectFrame::from_frame(&whole), old);
     let layer = state.scene_layers.pop().unwrap();
     let old_revision = layer.native_revision;
@@ -15600,7 +15677,7 @@ fn atomic_768mib_native_rollback_escrow_reclaims_real_gpu_images() {
     for n in 0..28usize {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xfb00 | n,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xfb00 | n,
             DirectFrame::from_frame(&whole),
             lease,
         );
@@ -15705,7 +15782,7 @@ fn native_atomic_escrow_defers_busy_scene_reader_without_refusal() {
         components: vk::ComponentMapping::default(),
     };
     let accepted = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
-    let id = (1usize << (usize::BITS - 1)) | 0xab01;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xab01;
     state.seed_accepted_native_for_budget_test(id, DirectFrame::from_frame(&whole), accepted);
     let mut rollback = state
         .scene_layers
@@ -15799,7 +15876,7 @@ fn atomic_native_replacement_commits_after_768mib_gpu_peak() {
     for index in 0..28usize {
         let lease = BackingImageLease::create_for_window(gpu, window as usize, &desc).unwrap();
         state.seed_accepted_native_for_budget_test(
-            (1usize << (usize::BITS - 1)) | 0xfe00 | index,
+            appkit::backing::NATIVE_SOURCE_BIT | 0xfe00 | index,
             DirectFrame::from_frame(&full),
             lease,
         );
@@ -15907,7 +15984,7 @@ fn rejected_linear_dma_worker_commits_original_publication() {
     if isolate_vulkan_graphical_test("rejected_linear_dma_worker_commits_original_publication") {
         return;
     }
-    use std::os::fd::FromRawFd;
+    use libc::os::fd::FromRawFd;
     let retirement = AwaitTestWindowRetirements;
     let gpu = crate::vulkan::adapters()
         .unwrap()
@@ -15969,15 +16046,16 @@ fn rejected_linear_dma_worker_commits_original_publication() {
     let picture = Arc::new(appkit::backing::Dmabuf {
         width,
         height,
-        fourcc: u32::from_le_bytes(*b"AR24"),
+        fourcc: appkit::backing::DRM_FORMAT_ARGB8888,
         modifier: 0,
         planes: vec![appkit::backing::DmabufPlane {
-            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            fd: unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) },
             offset: 0,
             stride,
         }],
+        surface: None,
     });
-    let id = (1usize << (usize::BITS - 1)) | 0xa021usize;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xa021usize;
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -16088,7 +16166,7 @@ fn native_upload_failed_fence_wait_retains_gpu_resources_until_completion() {
     let baseline = before.held.load(Ordering::Acquire);
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xd21,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xd21,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 5,
             y: 6,
@@ -16163,7 +16241,7 @@ fn native_dma_failed_fence_wait_keeps_descriptor_and_import_alive() {
     let available_passes = crate::overlay::available_passes_for_test(gpu);
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xd22,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xd22,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 5,
             y: 6,
@@ -16359,7 +16437,7 @@ fn native_cpu_producer_damage_reuses_only_exact_gpu_base_and_rolls_back_on_faile
         return;
     };
     let picture = real_gbm_picture_with_pixels(32, 32, |_, _| [0, 0, 0, 0]);
-    let id = (1usize << (usize::BITS - 1)) | 0xac41;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xac41;
     let frame = DirectFrame::from_frame(&appkit::view::Frame {
         x: 5,
         y: 6,
@@ -16556,7 +16634,7 @@ fn extra_native_window_crop_invalidates_damage_before_mixed_dma_gpu_upload() {
     let mut pixels = [200u8, 0, 0, 255].repeat(30 * 16);
     let mut placement = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xabce,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xabce,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: -5,
             y: 10,
@@ -16671,7 +16749,7 @@ fn transient_native_dma_import_retries_new_gpu_only_producer_without_window_blac
     };
     let first = real_gbm_picture_with_pixels(32, 32, |_, _| [0, 0, 255, 255]);
     let second = real_gbm_picture_with_pixels(32, 32, |_, _| [40, 60, 80, 255]);
-    let id = (1usize << (usize::BITS - 1)) | 0xdab1;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xdab1;
     let mut source = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -16916,7 +16994,7 @@ fn compositor_worker_retries_same_dma_revision_after_temporary_import_failure() 
         .unwrap()
         .clone();
     let picture = real_gbm_picture_with_pixels(32, 32, |_, _| [15, 45, 175, 255]);
-    let native_id = (1usize << (usize::BITS - 1)) | 0xda44;
+    let native_id = appkit::backing::NATIVE_SOURCE_BIT | 0xda44;
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
         id: native_id,
@@ -17016,7 +17094,7 @@ fn cached_unsupported_dma_uses_cpu_fallback_on_metadata_only_scene_change() {
     };
     let picture = real_gbm_picture_with_pixels(22, 18, |_, _| [9, 81, 202, 255]);
     assert_eq!(picture.modifier, 0, "CPU fallback fixture must be linear");
-    let id = (1usize << (usize::BITS - 1)) | 0xda45;
+    let id = appkit::backing::NATIVE_SOURCE_BIT | 0xda45;
     let mut placement = ScenePlacement {
         opacity_groups: Vec::new(),
         id,
@@ -17162,10 +17240,11 @@ fn unsupported_device_modifier_is_hard_refusal_not_endless_dma_retry() {
                 stride: p.stride,
             })
             .collect(),
+        surface: None,
     });
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xdaf0,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xdaf0,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 8,
             y: 8,
@@ -17243,10 +17322,11 @@ fn invalid_supported_dma_plane_layout_is_not_retried() {
                 stride: 0,
             })
             .collect(),
+        surface: None,
     });
     let native = ScenePlacement {
         opacity_groups: Vec::new(),
-        id: (1usize << (usize::BITS - 1)) | 0xda91,
+        id: appkit::backing::NATIVE_SOURCE_BIT | 0xda91,
         frame: DirectFrame::from_frame(&appkit::view::Frame {
             x: 8,
             y: 8,
@@ -18274,7 +18354,7 @@ fn metadata_only_animation_over_static_metal_recomposition_benchmark() {
             };
             placements.push(ScenePlacement {
                 opacity_groups: Vec::new(),
-                id: (1usize << (usize::BITS - 1)) | (0x6f00 + i),
+                id: appkit::backing::NATIVE_SOURCE_BIT | (0x6f00 + i),
                 frame: DirectFrame::from_frame(&at),
                 opacity: 1.,
                 opaque: false,
@@ -18346,5 +18426,1017 @@ fn metadata_only_animation_over_static_metal_recomposition_benchmark() {
         drop(state);
         gpu.destroy_image(metal);
         sdl3::video::destroy_window(window);
+    }
+}
+
+/// The window store a test presenter was last handed, and the first one, which
+/// it kept from the GPU so that every view in it was drawn on the CPU.
+static TEST_STORES: std::sync::Mutex<(Option<Vec<u8>>, Option<Vec<u8>>)> =
+    std::sync::Mutex::new((None, None));
+
+fn record_store_then_present(
+    window: sdl3::Window,
+    store: &appkit::backing::Store,
+    holes: &[appkit::backing::Hole],
+    overlays: &[appkit::backing::GpuOverlay],
+) -> appkit::backing::PresentOutcome {
+    let mut stores = TEST_STORES.lock().unwrap();
+    stores.1 = Some(store.pixels.clone());
+    if stores.0.is_none() {
+        stores.0 = Some(store.pixels.clone());
+        return appkit::backing::PresentOutcome::Deferred;
+    }
+    drop(stores);
+    crate::present::present_store(window, store, holes, overlays)
+}
+
+/// How a surface test's layer shows its contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceLook {
+    Plain,
+    Translucent,
+    /// Contents opaque, so their alpha is ignored.
+    Opaque,
+    /// An RGBA surface.
+    Rgba,
+    /// Under its own and its parent view's rounded masks.
+    Rounded,
+    /// Over the layer's own rounded, translucent background.
+    Background,
+    /// Drawn larger, smaller, and at fractional edges (~1.33x).
+    Enlarged,
+    Reduced,
+    Fractional,
+}
+
+/// Whether this host can hand a surface's memory to the GPU, which alone
+/// scales surface contents.
+fn host_shares_surface_memory() -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/udmabuf")
+            .is_ok()
+}
+
+/// A window whose layer shows an IOSurface, between a blue view below and a
+/// translucent red view above it, presented through the Vulkan swapchain.
+struct SurfaceScene {
+    look: SurfaceLook,
+    window: objc::object::Id,
+    surface_view: objc::object::Id,
+    surface_layer: objc::object::Id,
+    surface: corefoundation::base::CFTypeRef,
+    sdl: sdl3::Window,
+    gpu: &'static Gpu,
+    entry: Arc<WindowSwapchain>,
+    /// The first store, which drew every view on the CPU.
+    cpu: Vec<u8>,
+    deadline: Instant,
+    pool: *mut std::ffi::c_void,
+    _retire_guard: AwaitTestWindowRetirements,
+}
+
+fn send<A>(receiver: objc::object::Id, selector: &str, argument: A) {
+    // SAFETY: each caller sends a selector whose prototype is `(id, SEL, A)`.
+    unsafe {
+        let send: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel, A) =
+            std::mem::transmute(objc::msg::entry());
+        send(receiver, objc::sel::get(selector), argument)
+    }
+}
+
+impl SurfaceScene {
+    const WINDOW_W: usize = 120;
+    const WINDOW_H: usize = 90;
+    const WIDTH: usize = 40;
+    const HEIGHT: usize = 30;
+
+    fn pixel(image: &[u8], x: usize, y: usize) -> &[u8] {
+        &image[(y * Self::WINDOW_W + x) * 4..][..4]
+    }
+
+    fn new(with_metal: bool, look: SurfaceLook) -> Self {
+        let _retire_guard = AwaitTestWindowRetirements;
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        use foundation::geometry::{NSPoint, NSRect, NSSize};
+        use objc::object::Id;
+        let rect = |x, y, width, height| NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        };
+        let window = objc::object::create_instance(
+            objc::class::lookup(c"NSWindow").unwrap(),
+            appkit::window::INSTANCE_SIZE,
+        );
+        let initialize: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect, usize, usize, u8) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        assert_eq!(
+            unsafe {
+                initialize(
+                    window,
+                    objc::sel::get("initWithContentRect:styleMask:backing:defer:"),
+                    rect(0., 0., Self::WINDOW_W as f64, Self::WINDOW_H as f64),
+                    0,
+                    0,
+                    0,
+                )
+            },
+            window
+        );
+        let make_view = |frame: NSRect| {
+            let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+            let init: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect) -> Id =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            unsafe { init(view, objc::sel::get("initWithFrame:"), frame) }
+        };
+        let make_layer = |class: &std::ffi::CStr| {
+            let make: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            unsafe {
+                make(
+                    objc::class::lookup(class).unwrap() as *const _ as Id,
+                    objc::sel::get("layer"),
+                )
+            }
+        };
+        let backed = |frame: NSRect, color: Option<[f64; 4]>| {
+            let view = make_view(frame);
+            let layer = make_layer(c"CALayer");
+            send(view, "setLayer:", layer);
+            if let Some(color) = color {
+                Self::set_layer_background(layer, color);
+            }
+            (view, layer)
+        };
+        let content = make_view(rect(0., 0., Self::WINDOW_W as f64, Self::WINDOW_H as f64));
+        let (below, _) = backed(rect(10., 10., 60., 50.), Some([0., 0., 1., 1.]));
+        // Over the surface's opaque, translucent and clear columns alike.
+        let (above, _) = backed(rect(30., 30., 40., 30.), Some([1., 0., 0., 0.5]));
+        let (surface_view, surface_layer, holder) = if look == SurfaceLook::Rounded {
+            let (parent, parent_layer) = backed(rect(20., 20., 40., 30.), None);
+            let (surface_view, surface_layer) = backed(rect(0., 0., 40., 30.), None);
+            send(parent, "addSubview:", surface_view);
+            for layer in [parent_layer, surface_layer] {
+                send(layer, "setMasksToBounds:", 1u8);
+                send(layer, "setCornerRadius:", 10f64);
+            }
+            (surface_view, surface_layer, parent)
+        } else {
+            let (x, y, width, height) = match look {
+                SurfaceLook::Enlarged => (20., 20., 52., 39.),
+                SurfaceLook::Reduced => (20., 20., 28., 21.),
+                SurfaceLook::Fractional => (20.3, 20.4, 53.3, 39.9),
+                _ => (20., 20., 40., 30.),
+            };
+            let (surface_view, surface_layer) = backed(rect(x, y, width, height), None);
+            (surface_view, surface_layer, surface_view)
+        };
+        send(window, "setContentView:", content);
+        send(content, "addSubview:", below);
+        send(content, "addSubview:", holder);
+        send(content, "addSubview:", above);
+        match look {
+            SurfaceLook::Opaque => send(surface_layer, "setContentsOpaque:", 1u8),
+            SurfaceLook::Background => {
+                Self::set_layer_background(surface_layer, [0., 1., 0., 0.75]);
+                send(surface_layer, "setCornerRadius:", 6f64);
+            }
+            SurfaceLook::Translucent => send(surface_layer, "setOpacity:", 0.6f32),
+            _ => {}
+        }
+        if with_metal {
+            let metal_view = make_view(rect(95., 60., 20., 20.));
+            send(metal_view, "setLayer:", make_layer(c"CAMetalLayer"));
+            send(content, "addSubview:", metal_view);
+        }
+        let number = |value: i64| {
+            corefoundation::collections::new_number(corefoundation::collections::Number::Integer(
+                value,
+            ))
+        };
+        let key = |name: &str| {
+            corefoundation::base::interned_name(name) as usize as corefoundation::base::CFTypeRef
+        };
+        let properties = corefoundation::collections::new_dictionary(
+            &[
+                (key("IOSurfaceWidth"), number(Self::WIDTH as i64)),
+                (key("IOSurfaceHeight"), number(Self::HEIGHT as i64)),
+                (key("IOSurfaceBytesPerElement"), number(4)),
+                (
+                    key("IOSurfacePixelFormat"),
+                    number(i64::from(match look {
+                        SurfaceLook::Rgba => iosurface::PIXEL_FORMAT_RGBA,
+                        _ => iosurface::PIXEL_FORMAT_BGRA,
+                    })),
+                ),
+            ],
+            corefoundation::callbacks::Policy::from_key_callbacks(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        let surface = unsafe { iosurface::IOSurfaceCreate(properties) };
+        assert!(!surface.is_null());
+        Self::paint_surface(surface, &Self::picture_of(look, 10));
+        send(surface_layer, "setContents:", surface as Id);
+        send::<Id>(window, "orderFront:", std::ptr::null_mut());
+        *TEST_STORES.lock().unwrap() = (None, None);
+        appkit::backing::set_presenter(record_store_then_present);
+        let sdl = unsafe { appkit::window::sdl_window(window) };
+        let gpu = crate::vulkan::adapters()
+            .unwrap()
+            .first()
+            .unwrap()
+            .gpu()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let entry = loop {
+            appkit::event::pump(std::ptr::null_mut());
+            if let Some(entry) = SWAPCHAINS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|all| all.get(&(sdl as usize)).cloned())
+            {
+                break entry;
+            }
+            assert!(Instant::now() < deadline, "swapchain never initialized");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let cpu = TEST_STORES.lock().unwrap().0.clone().unwrap();
+        ensure_layer_compositor_worker(sdl as usize, &entry);
+        Self {
+            look,
+            window,
+            surface_view,
+            surface_layer,
+            surface,
+            sdl,
+            gpu,
+            entry,
+            cpu,
+            deadline,
+            pool,
+            _retire_guard,
+        }
+    }
+
+    /// Opaque, translucent and clear columns, premultiplied. Scaled, every
+    /// opaque pixel differs, to tell which one each window pixel shows.
+    fn picture_of(look: SurfaceLook, shade: u8) -> Vec<u8> {
+        let (width, height) = (Self::WIDTH, Self::HEIGHT);
+        let scaled = matches!(
+            look,
+            SurfaceLook::Enlarged | SurfaceLook::Reduced | SurfaceLook::Fractional
+        );
+        (0..width * height)
+            .flat_map(|at| match at % width * 3 / width {
+                0 if scaled => [shade, (at % width * 9 + at / width * 4) as u8, 40, 255],
+                0 => [shade, 200, 40, 255],
+                1 => [0, shade / 2, 60, 128],
+                _ => [0, 0, 0, 0],
+            })
+            .collect()
+    }
+
+    fn picture(&self, shade: u8) -> Vec<u8> {
+        Self::picture_of(self.look, shade)
+    }
+
+    fn paint_surface(surface: corefoundation::base::CFTypeRef, pixels: &[u8]) {
+        let (width, height) = (Self::WIDTH, Self::HEIGHT);
+        unsafe {
+            assert_eq!(
+                iosurface::IOSurfaceLock(surface, 0, std::ptr::null_mut()),
+                0
+            );
+            let base = iosurface::IOSurfaceGetBaseAddress(surface) as *mut u8;
+            let stride = iosurface::IOSurfaceGetBytesPerRow(surface);
+            for row in 0..height {
+                std::ptr::copy_nonoverlapping(
+                    pixels[row * width * 4..].as_ptr(),
+                    base.add(row * stride),
+                    width * 4,
+                );
+            }
+            assert_eq!(
+                iosurface::IOSurfaceUnlock(surface, 0, std::ptr::null_mut()),
+                0
+            );
+        }
+    }
+
+    fn paint(&self, pixels: &[u8]) {
+        Self::paint_surface(self.surface, pixels);
+    }
+
+    fn publish(&self, pixels: &[u8]) {
+        self.paint(pixels);
+        send(
+            self.surface_layer,
+            "setContents:",
+            self.surface as objc::object::Id,
+        );
+    }
+
+    fn set_layer_background(layer: objc::object::Id, [r, g, b, a]: [f64; 4]) {
+        let color = unsafe { appkit::cgcontext::CGColorCreateGenericRGB(r, g, b, a) };
+        send(layer, "setBackgroundColor:", color as objc::object::Id);
+    }
+
+    fn order(&self, selector: &str) {
+        send::<objc::object::Id>(self.window, selector, std::ptr::null_mut());
+    }
+
+    fn pump_a_while(&self) {
+        for _ in 0..40 {
+            appkit::event::pump(std::ptr::null_mut());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Asserts the window presents another image once `action` has run.
+    fn presents_after(&self, action: impl FnOnce()) {
+        let presented = || self.entry.state.lock().unwrap().presented_images;
+        self.pump_a_while();
+        let before = presented();
+        action();
+        self.pump_a_while();
+        assert!(presented() > before);
+    }
+
+    /// The window's composite, in the store's BGRA order.
+    fn composite(&self, state: &mut Swapchain) -> Vec<u8> {
+        state.idle();
+        let composite = state.composite.as_ref().unwrap();
+        let mut shown = read_scene_image(
+            self.gpu,
+            composite.image,
+            Self::WINDOW_W as u32,
+            Self::WINDOW_H as u32,
+        );
+        // The store is BGRA; the compositor's target may be RGBA.
+        match composite.format {
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {}
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+                for pixel in shown.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+            }
+            other => panic!("unexpected compositor format {other:?}"),
+        }
+        shown
+    }
+
+    /// Waits for the GPU to show the surface's last picture and the store to
+    /// leave the surface out, until the window's image stops changing as the
+    /// store's upload catches up; answers the GPU's whole window, and the store.
+    fn settle(&mut self) -> (Vec<u8>, Vec<u8>) {
+        self.settle_as(host_shares_surface_memory())
+    }
+
+    fn settle_as(&mut self, dmabuf: bool) -> (Vec<u8>, Vec<u8>) {
+        let surface_id = self.surface_view as usize | appkit::backing::NATIVE_SOURCE_BIT;
+        let mut last: Option<Vec<u8>> = None;
+        let mut steady = 0;
+        loop {
+            appkit::event::pump(std::ptr::null_mut());
+            let published = appkit::view::metal_scene(self.sdl).unwrap_or_default();
+            let item = published
+                .iter()
+                .find(|item| item.layer == surface_id && item.native_dmabuf.is_some() == dmabuf);
+            let store = TEST_STORES.lock().unwrap().1.clone().unwrap();
+            // Left by the store: the blue view below shows at the surface's
+            // opaque top-left pixel.
+            let left_out = Self::pixel(&store, 21, 40) == [255, 0, 0, 255];
+            {
+                let mut state = self.entry.state.lock().unwrap();
+                let shown = item.is_some_and(|item| {
+                    state.scene_layers.iter().any(|layer| {
+                        layer.id == surface_id
+                            && layer.ready
+                            && layer.native_published_revision == Some(item.native_revision)
+                    })
+                });
+                if shown
+                    && left_out
+                    && self.entry.pending_scene.lock().unwrap().is_none()
+                    && state.composite.is_some()
+                    && !state.scene_restore_pending
+                {
+                    assert!(item.unwrap().is_surface());
+                    let shown = self.composite(&mut state);
+                    steady = if last.as_ref() == Some(&shown) {
+                        steady + 1
+                    } else {
+                        0
+                    };
+                    last = Some(shown.clone());
+                    if steady == 5 {
+                        break (shown, store);
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < self.deadline,
+                "surface contents never reached the GPU scene"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn finish(self) {
+        appkit::backing::set_presenter(crate::present::present_store);
+        TEST_WINDOW_RETIRED.store(0, Ordering::Release);
+        forget_window(self.sdl);
+        drop(self.entry);
+        sdl3::video::destroy_window(self.sdl);
+        let teardown_deadline = Instant::now() + Duration::from_secs(5);
+        while TEST_WINDOW_RETIRED.load(Ordering::Acquire) != self.sdl as usize {
+            assert!(
+                Instant::now() < teardown_deadline,
+                "retired WSI workers must stop"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        sdl3::video::vulkan::service_surface_requests();
+        unsafe { corefoundation::api::CFRelease(self.surface) };
+        objc::arc::pool_pop(self.pool);
+    }
+}
+
+/// A layer whose contents are an IOSurface is shown by the GPU scene, under
+/// a translucent view stacked above it, exactly as the CPU composited it.
+fn surface_contents_composite_like_the_cpu(with_metal: bool, look: SurfaceLook) {
+    let mut scene = SurfaceScene::new(with_metal, look);
+    // The surface's corners, which the scene rounds and the CPU does not.
+    let rounded_corner = |at: usize| {
+        let (x, y) = (at % SurfaceScene::WINDOW_W, at / SurfaceScene::WINDOW_W);
+        look == SurfaceLook::Rounded
+            && ((20..30).contains(&x) || (50..60).contains(&x))
+            && ((40..50).contains(&y) || (60..70).contains(&y))
+    };
+    let (first, _) = scene.settle();
+    for (at, (g, c)) in first
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(scene.cpu.as_chunks::<4>().0)
+        .enumerate()
+        .filter(|(at, _)| !rounded_corner(*at))
+    {
+        assert!(
+            g.iter().zip(c).all(|(g, c)| g.abs_diff(*c) <= 1),
+            "pixel ({}, {}): GPU {g:?}, CPU {c:?}",
+            at % SurfaceScene::WINDOW_W,
+            at / SurfaceScene::WINDOW_W
+        );
+    }
+    if look == SurfaceLook::Rounded {
+        // The view below shows at the corner as it does just left of it.
+        assert_eq!(
+            SurfaceScene::pixel(&first, 20, 40),
+            SurfaceScene::pixel(&first, 19, 40)
+        );
+    }
+    if look == SurfaceLook::Background {
+        // A new background shows through the surface's clear column.
+        SurfaceScene::set_layer_background(scene.surface_layer, [1., 1., 0., 1.]);
+        let (shown, _) = scene.settle();
+        assert_eq!(SurfaceScene::pixel(&shown, 48, 65), [0, 255, 255, 255]);
+    }
+    scene.finish();
+}
+
+/// Whether this process runs the named surface test itself: not when it ran
+/// it in a child, nor without Vulkan or, if it needs it, shared surface memory.
+fn runs_surface_test(name: &str, needs_shared_memory: bool) -> bool {
+    std::env::var_os("ROSEMARY_TEST_VULKAN").is_some()
+        && (!needs_shared_memory || host_shares_surface_memory())
+        && !isolate_vulkan_graphical_test(name)
+}
+
+macro_rules! surface_tests {
+    ($($name:ident($needs_shared_memory:expr) $body:block)*) => {$(
+        #[test]
+        #[cfg(not(target_os = "macos"))]
+        fn $name() {
+            if runs_surface_test(stringify!($name), $needs_shared_memory) $body
+        }
+    )*};
+}
+
+surface_tests! {
+    surface_row_change_reaches_the_gpu_alone(false) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        let (first, _) = scene.settle();
+        let rows = SurfaceScene::WIDTH * 4 * 3;
+        let mut changed = scene.picture(10);
+        changed[..rows].copy_from_slice(&scene.picture(250)[..rows]);
+        scene.publish(&changed);
+        let (shown, store) = scene.settle();
+        // The surface's top three rows land on window rows 40 to 42.
+        for (at, (now, before)) in shown
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(first.as_chunks::<4>().0)
+            .enumerate()
+        {
+            let (x, y) = (at % SurfaceScene::WINDOW_W, at / SurfaceScene::WINDOW_W);
+            if !(40..43).contains(&y) {
+                assert_eq!(now, before, "pixel ({x}, {y}) changed");
+            } else if (20..30).contains(&x) {
+                assert_eq!(*now, [250, 200, 40, 255], "pixel ({x}, {y}) did not");
+            }
+        }
+        // The store no longer draws the surface; the GPU does.
+        assert_ne!(
+            SurfaceScene::pixel(&store, 21, 40),
+            SurfaceScene::pixel(&shown, 21, 40)
+        );
+        scene.finish();
+    }
+
+    surface_repainted_in_place_reaches_the_gpu(false) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        // Its contents left as they were.
+        scene.paint(&scene.picture(170));
+        let (repainted, _) = scene.settle();
+        assert_eq!(SurfaceScene::pixel(&repainted, 21, 40), [170, 200, 40, 255]);
+        scene.finish();
+    }
+
+    window_asked_to_present_again_presents_with_a_cached_underlay(false) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        scene.presents_after(|| appkit::backing::present_again(scene.sdl));
+        scene.finish();
+    }
+
+    window_ordered_out_and_back_presents_again(false) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        scene.order("orderOut:");
+        scene.presents_after(|| scene.order("orderFront:"));
+        scene.finish();
+    }
+
+    surface_published_off_the_screen_shows_once_back(false) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        scene.order("orderOut:");
+        scene.pump_a_while();
+        scene.publish(&scene.picture(90));
+        scene.pump_a_while();
+        scene.order("orderFront:");
+        let (again, store) = scene.settle();
+        assert_eq!(SurfaceScene::pixel(&again, 21, 40), [90, 200, 40, 255]);
+        assert_ne!(SurfaceScene::pixel(&store, 21, 40), [90, 200, 40, 255]);
+        scene.finish();
+    }
+
+    window_exposed_by_the_host_presents_again(false) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        // The host's own event, which no request reliably draws: a compositor may
+        // ignore one to minimize and restore.
+        scene.presents_after(|| {
+            assert!(sdl3::video::push_window_event_for_test(
+                sdl3::video::event_type::WINDOW_EXPOSED,
+                scene.sdl
+            ))
+        });
+        scene.finish();
+    }
+
+    surface_turned_opaque_is_copied_from_memory_imported_once(true) {
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        scene.settle();
+        let imports = crate::overlay::memory_imports_for_test();
+        send(scene.surface_layer, "setContentsOpaque:", 1u8);
+        let (shown, _) = scene.settle();
+        // The surface's translucent column, its alpha now ignored.
+        assert_eq!(SurfaceScene::pixel(&shown, 40, 65), [0, 5, 60, 255]);
+        assert_eq!(crate::overlay::memory_imports_for_test(), imports);
+        scene.finish();
+    }
+
+    refused_surface_import_shows_a_cpu_copy_of_the_surface(true) {
+        // Before the swapchain stages the surface for the first time.
+        crate::overlay::fail_next_unsupported_dma_import_for_test();
+        let mut scene = SurfaceScene::new(false, SurfaceLook::Plain);
+        // The surface's memory is no longer offered; the CPU's copy of it is.
+        let (shown, _) = scene.settle_as(false);
+        assert_eq!(
+            SurfaceScene::pixel(&shown, 21, 40),
+            SurfaceScene::pixel(&scene.cpu, 21, 40)
+        );
+        scene.finish();
+    }
+
+    surface_contents_under_metal_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(true, SurfaceLook::Plain); }
+    surface_contents_without_metal_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Plain); }
+    translucent_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Translucent); }
+    opaque_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Opaque); }
+    rgba_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rgba); }
+    rounded_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Rounded); }
+    background_surface_contents_composite_like_the_cpu(false) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Background); }
+    enlarged_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Enlarged); }
+    reduced_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Reduced); }
+    fractional_scaled_surface_contents_composite_like_the_cpu(true) { surface_contents_composite_like_the_cpu(false, SurfaceLook::Fractional); }
+}
+
+/// A window with an OpenGL panel in part of it, presented through the Vulkan
+/// swapchain.
+#[cfg(target_os = "linux")]
+struct GlPanel {
+    window: objc::object::Id,
+    panel: objc::object::Id,
+    context: objc::object::Id,
+    sdl: sdl3::Window,
+    gpu: &'static Gpu,
+}
+
+#[cfg(target_os = "linux")]
+impl GlPanel {
+    const WINDOW: (usize, usize) = (120, 90);
+    const RED: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [255, 0, 0, 255];
+    const SCISSOR_TEST: u32 = 0x0C11;
+    const COLOR_BUFFER_BIT: u32 = 0x4000;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> foundation::geometry::NSRect {
+        foundation::geometry::NSRect {
+            origin: foundation::geometry::NSPoint { x, y },
+            size: foundation::geometry::NSSize { width, height },
+        }
+    }
+
+    /// `None` where GL does not draw with the GPU that presents.
+    fn new(attributes: &[u32]) -> Option<Self> {
+        let scene = Self::open(attributes)?;
+        let shares = crate::overlay::importer().is_some_and(|gpu| {
+            sdl3::video::egl::render_node() == Some(gpu.device)
+                || Self::driver() == Some(gpu.driver.driver)
+        });
+        if !shares {
+            eprintln!("skipped: GL does not draw with the presenter's GPU");
+        }
+        shares.then_some(scene)
+    }
+
+    fn open(attributes: &[u32]) -> Option<Self> {
+        use foundation::geometry::NSRect;
+        use objc::object::Id;
+        crate::bootstrap();
+        let make = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+        };
+        let get = objc::sel::get;
+        let entry = objc::msg::entry();
+        // SAFETY: each selector is sent with its own prototype.
+        let (window, content, panel, context) = unsafe {
+            let window: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect, usize, usize, u8) -> Id =
+                std::mem::transmute(entry);
+            let view: unsafe extern "C" fn(Id, objc::sel::Sel, NSRect) -> Id =
+                std::mem::transmute(entry);
+            let format: unsafe extern "C" fn(Id, objc::sel::Sel, *const u32) -> Id =
+                std::mem::transmute(entry);
+            let context: unsafe extern "C" fn(Id, objc::sel::Sel, Id, Id) -> Id =
+                std::mem::transmute(entry);
+            let whole = Self::rect(0., 0., Self::WINDOW.0 as f64, Self::WINDOW.1 as f64);
+            let format = format(
+                make(c"NSOpenGLPixelFormat"),
+                get("initWithAttributes:"),
+                attributes.as_ptr(),
+            );
+            (
+                window(
+                    make(c"NSWindow"),
+                    get("initWithContentRect:styleMask:backing:defer:"),
+                    whole,
+                    0,
+                    0,
+                    0,
+                ),
+                view(make(c"NSView"), get("initWithFrame:"), whole),
+                view(
+                    make(c"NSView"),
+                    get("initWithFrame:"),
+                    Self::rect(20., 10., 60., 40.),
+                ),
+                context(
+                    make(c"NSOpenGLContext"),
+                    get("initWithFormat:shareContext:"),
+                    format,
+                    std::ptr::null_mut(),
+                ),
+            )
+        };
+        send(window, "setContentView:", content);
+        send(content, "addSubview:", panel);
+        send(context, "setView:", panel);
+        send::<Id>(window, "orderFront:", std::ptr::null_mut());
+        // SAFETY: a window AppKit made.
+        let sdl = unsafe { appkit::window::sdl_window(window) };
+        let gpu = crate::vulkan::adapters().unwrap().first()?.gpu().unwrap();
+        let scene = Self {
+            window,
+            panel,
+            context,
+            sdl,
+            gpu,
+        };
+        scene.make_current();
+        Some(scene)
+    }
+
+    /// `GL_DRIVER_UUID_EXT`, which GLX has in place of a render node.
+    fn driver() -> Option<[u8; 16]> {
+        const DRIVER_UUID: u32 = 0x9598;
+        sdl3::video::gl_extension_supported(c"GL_EXT_memory_object_fd").then(|| {
+            let get: unsafe extern "C" fn(u32, *mut u8) = Self::gl(c"glGetUnsignedBytevEXT");
+            let mut id = [0; 16];
+            // SAFETY: a current context with the extension, and room for it.
+            unsafe { get(DRIVER_UUID, id.as_mut_ptr()) };
+            id
+        })
+    }
+
+    fn message(&self, selector: &str) {
+        // SAFETY: each selector sent takes no arguments.
+        unsafe {
+            let send: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel) =
+                std::mem::transmute(objc::msg::entry());
+            send(self.context, objc::sel::get(selector));
+        }
+    }
+
+    fn make_current(&self) {
+        self.message("makeCurrentContext");
+    }
+
+    fn gl<T>(name: &std::ffi::CStr) -> T {
+        let found = sdl3::video::gl_proc_address(name).expect("a GL entry point");
+        // SAFETY: the caller names the prototype GL declares for it.
+        unsafe { std::mem::transmute_copy(&found) }
+    }
+
+    /// Draw `color`, B, G, R, A and half transparent, under a green bottom
+    /// left corner of 10 by 10 pixels, leaving the scissor test on.
+    fn draw(&self, color: [u8; 4]) {
+        let toggle_on: unsafe extern "C" fn(u32) = Self::gl(c"glEnable");
+        let toggle_off: unsafe extern "C" fn(u32) = Self::gl(c"glDisable");
+        let clear_color: unsafe extern "C" fn(f32, f32, f32, f32) = Self::gl(c"glClearColor");
+        let clear: unsafe extern "C" fn(u32) = Self::gl(c"glClear");
+        let scissor: unsafe extern "C" fn(i32, i32, i32, i32) = Self::gl(c"glScissor");
+        let [b, g, r, _] = color.map(|channel| f32::from(channel) / 255.);
+        // SAFETY: a current context, and entry points of its GL.
+        unsafe {
+            toggle_off(Self::SCISSOR_TEST);
+            clear_color(r, g, b, 0.5);
+            clear(Self::COLOR_BUFFER_BIT);
+            toggle_on(Self::SCISSOR_TEST);
+            scissor(0, 0, 10, 10);
+            clear_color(0., 1., 0., 1.);
+            clear(Self::COLOR_BUFFER_BIT);
+        }
+    }
+
+    /// Flush frames of `color` until the GPU has blended one from a dma-buf,
+    /// and answer the window it made: B, G, R, A, top row first.
+    fn shown(&self, color: [u8; 4], at: (usize, usize)) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let before = crate::present::accepted_dma_blends_for_test();
+        loop {
+            self.draw(color);
+            self.message("flushBuffer");
+            appkit::event::pump(std::ptr::null_mut());
+            if crate::present::accepted_dma_blends_for_test() > before
+                && let Some(blended) = crate::present::backing_store_blended_for_test(self.sdl)
+            {
+                let image = &blended.image;
+                assert_eq!((image.width as usize, image.height as usize), Self::WINDOW);
+                let mut pixels = read_scene_image(self.gpu, image.image, image.width, image.height);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                if Self::pixel(&pixels, at) == color {
+                    return pixels;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no OpenGL frame reached the GPU's composite"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn pixel(image: &[u8], (x, y): (usize, usize)) -> [u8; 4] {
+        image[(y * Self::WINDOW.0 + x) * 4..][..4]
+            .try_into()
+            .unwrap()
+    }
+
+    /// The panel starts as x 20 to 80 and, from the top, y 40 to 80.
+    fn check(&self) {
+        let red = self.shown(Self::RED, (21, 41));
+        assert_eq!(Self::pixel(&red, (78, 78)), Self::RED, "drawn opaque");
+        assert_eq!(Self::pixel(&red, (21, 78)), Self::GREEN, "bottom left");
+        assert_eq!(Self::pixel(&red, (21, 68)), Self::RED, "above the corner");
+        for outside in [(19, 60), (81, 60), (50, 39), (50, 81)] {
+            let shown = Self::pixel(&red, outside);
+            assert!(shown != Self::RED && shown != Self::GREEN, "{outside:?}");
+        }
+        // More frames than the pool holds, so each buffer is drawn into again.
+        for color in [Self::BLUE, Self::RED, Self::BLUE, Self::RED, Self::BLUE] {
+            self.shown(color, (21, 41));
+        }
+        // SAFETY: a current context, and entry points of its GL.
+        unsafe {
+            let error: unsafe extern "C" fn() -> u32 = Self::gl(c"glGetError");
+            let enabled: unsafe extern "C" fn(u32) -> u8 = Self::gl(c"glIsEnabled");
+            assert_eq!(error(), 0, "presenting left the guest a GL error");
+            assert_eq!(enabled(Self::SCISSOR_TEST), 1, "the guest's scissor test");
+        }
+        // Grown, the view gets a new surface while its context is current.
+        send(self.panel, "setFrame:", Self::rect(20., 10., 90., 70.));
+        self.message("update");
+        let grown = self.shown(Self::RED, (108, 12));
+        assert_eq!(Self::pixel(&grown, (21, 78)), Self::GREEN);
+        send::<objc::object::Id>(self.window, "orderOut:", std::ptr::null_mut());
+    }
+}
+
+/// `NSOpenGLPFADoubleBuffer`, and `NSOpenGLPFASampleBuffers` and
+/// `NSOpenGLPFASamples` with their values.
+#[cfg(target_os = "linux")]
+const GL_DOUBLE_BUFFERED: [u32; 2] = [5, 0];
+#[cfg(target_os = "linux")]
+const GL_MULTISAMPLED: [u32; 6] = [5, 55, 1, 56, 4, 0];
+
+#[test]
+#[cfg(target_os = "linux")]
+fn opengl_panel_is_composited_on_the_gpu() {
+    if runs_surface_test("opengl_panel_is_composited_on_the_gpu", false)
+        && let Some(panel) = GlPanel::new(&GL_DOUBLE_BUFFERED)
+    {
+        panel.check();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn multisampled_opengl_panel_is_composited_on_the_gpu() {
+    if runs_surface_test("multisampled_opengl_panel_is_composited_on_the_gpu", false)
+        && let Some(panel) = GlPanel::new(&GL_MULTISAMPLED)
+    {
+        panel.check();
+    }
+}
+
+/// Nothing waits for the GPU to finish a frame before its window is presented,
+/// so one still being drawn must not show as what its buffer held before.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_opengl_frame_shows_whole_while_the_gpu_is_busy() {
+    /// Enough layers over the view to keep any GPU drawing past the flush.
+    const LAYERS: usize = 100_000;
+    /// More than the pool holds, so that a buffer's last frame is another's.
+    const FRAMES: u8 = 12;
+    if !runs_surface_test("an_opengl_frame_shows_whole_while_the_gpu_is_busy", false) {
+        return;
+    }
+    let Some(panel) = GlPanel::new(&GL_DOUBLE_BUFFERED) else {
+        return;
+    };
+    let toggle_on: unsafe extern "C" fn(u32) = GlPanel::gl(c"glEnable");
+    let toggle_off: unsafe extern "C" fn(u32) = GlPanel::gl(c"glDisable");
+    let blend: unsafe extern "C" fn(u32, u32) = GlPanel::gl(c"glBlendFunc");
+    let paint: unsafe extern "C" fn(f32, f32, f32, f32) = GlPanel::gl(c"glColor4f");
+    let cover: unsafe extern "C" fn(f32, f32, f32, f32) = GlPanel::gl(c"glRectf");
+    const BLEND: u32 = 0x0BE2;
+    const ONE: u32 = 1;
+    const ZERO: u32 = 0;
+    // Until the presenter has the window, frames are read back.
+    panel.shown(GlPanel::GREEN, (21, 41));
+    let mut last = GlPanel::GREEN;
+    for frame in 0..FRAMES {
+        let color = [frame * 20, 0, 255 - frame * 20, 255];
+        let [b, g, r, _] = color.map(|channel| f32::from(channel) / 255.);
+        // SAFETY: a current legacy context, and entry points of its GL.
+        unsafe {
+            toggle_off(GlPanel::SCISSOR_TEST);
+            toggle_on(BLEND);
+            blend(ONE, ONE);
+            paint(0., 1. / 255., 0., 0.);
+            for _ in 0..LAYERS {
+                cover(-1., -1., 1., 1.);
+            }
+            blend(ONE, ZERO);
+            paint(r, g, b, 0.5);
+            cover(-1., -1., 1., 1.);
+        }
+        panel.message("flushBuffer");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            appkit::event::pump(std::ptr::null_mut());
+            if let Some(blended) = crate::present::backing_store_blended_for_test(panel.sdl) {
+                let image = &blended.image;
+                let mut pixels =
+                    read_scene_image(panel.gpu, image.image, image.width, image.height);
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel.swap(0, 2);
+                }
+                let corners =
+                    [(21, 41), (78, 41), (21, 78), (78, 78)].map(|at| GlPanel::pixel(&pixels, at));
+                assert!(
+                    corners.iter().all(|corner| *corner == corners[0]),
+                    "{corners:?}"
+                );
+                if corners[0] == color {
+                    break;
+                }
+                assert!(
+                    corners[0] == last,
+                    "frame {frame} showed {:?}, neither {color:?} nor {last:?}",
+                    corners[0]
+                );
+            }
+            assert!(Instant::now() < deadline, "frame {frame} never showed");
+        }
+        last = color;
+    }
+}
+
+/// Where Vulkan has only a software renderer the window is OpenGL's, until
+/// there is something in it that only Vulkan draws.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_metal_layer_takes_over_a_window_shown_with_opengl() {
+    use objc::object::Id;
+    if std::env::var_os("ROSEMARY_TEST_VULKAN").is_none()
+        || !sdl3::isolated::run_here_with_env(&[("VK_LOADER_DRIVERS_SELECT", "*lvp*")])
+    {
+        return;
+    }
+    let software = crate::vulkan::adapters().is_ok_and(|all| all.iter().all(|a| a.software));
+    let Some(panel) = software
+        .then(|| GlPanel::open(&GL_DOUBLE_BUFFERED))
+        .flatten()
+    else {
+        eprintln!("skipped: no software Vulkan");
+        return;
+    };
+    // SAFETY: a window AppKit made.
+    let shown_by_opengl = || {
+        let sdl = unsafe { appkit::window::sdl_window(panel.window) };
+        sdl3::video::window_flags(sdl) & sdl3::video::flags::OPENGL != 0
+    };
+    let flush = |color| {
+        panel.draw(color);
+        panel.message("flushBuffer");
+        appkit::event::pump(std::ptr::null_mut());
+    };
+    flush(GlPanel::RED);
+    assert!(shown_by_opengl());
+
+    let make = |class: &std::ffi::CStr| {
+        objc::object::create_instance(objc::class::lookup(class).unwrap(), 0)
+    };
+    let view = make(c"NSView");
+    send(view, "setFrame:", GlPanel::rect(90., 10., 20., 20.));
+    send(view, "setLayer:", make(c"CAMetalLayer"));
+    let content: Id = crate::present::send_id(panel.window, "contentView");
+    send(content, "addSubview:", view);
+
+    // The frame flushed before stays, and the next ones come.
+    for color in [GlPanel::RED, GlPanel::BLUE] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if color != GlPanel::RED {
+            flush(color);
+        }
+        loop {
+            appkit::event::pump(std::ptr::null_mut());
+            // SAFETY: as above; the window was made again.
+            let sdl = unsafe { appkit::window::sdl_window(panel.window) };
+            let image = crate::present::backing_store_image_for_test(sdl).map(|(image, _)| image);
+            if let Some(image) = image {
+                let image = &image.image;
+                let pixels = read_scene_image(panel.gpu, image.image, image.width, image.height);
+                if GlPanel::pixel(&pixels, (30, 50)) == color {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "no {color:?} in Vulkan's store");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!shown_by_opengl());
     }
 }

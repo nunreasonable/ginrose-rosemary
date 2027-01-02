@@ -1,8 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::OnceLock;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 /// CoreFoundation, from whichever one this process is using.
 ///
 /// Not `dlsym`: under `ROSEMARY_OBJC=builtin` the strings this module reads are
@@ -10,16 +8,28 @@ use microlift::arch::x86_64::context::RegisterContext;
 /// `CFStringGetCString` would be a foreign structure read as a native one. The
 /// frameworks register themselves with `darwin`, which is what makes one lookup
 /// answer for both. See [`crate::frameworks`].
+///
+/// Found addresses are kept: a guest logging every frame formats objects
+/// every frame, and each lookup walks export tries. A miss is asked again,
+/// since the framework may load later.
 fn dlsym(name: &str) -> Option<*mut c_void> {
-    crate::frameworks::symbol(name)
-        .or_else(|| crate::host::symbol(name))
-        .map(|addr| addr as usize as *mut c_void)
+    static FOUND: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = match found.iter().find(|(n, _)| n == name) {
+        Some(&(_, addr)) => addr,
+        None => {
+            let addr = crate::frameworks::symbol(name).or_else(|| crate::host::symbol(name))?;
+            found.push((name.to_owned(), addr));
+            addr
+        }
+    };
+    Some(addr as usize as *mut c_void)
 }
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 use crate::objc::send::{Id, class, responds, sel, send0, send1};
 
 use super::printf::{VarArgs, render};
-use super::set_int_return;
 
 /// `kCFStringEncodingUTF8`. A constant rather than an import: it is part of the
 /// CoreFoundation *interface*, and one that has never changed.
@@ -32,11 +42,11 @@ const UTF8: u32 = 0x0800_0100;
 const MAX_TEXT: usize = 64 * 1024;
 
 /// Service `NSLog`.
-pub fn nslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    let Some(out) = render_format(symbol, ctx, &*mem, ctx.rdi, 1)? else {
+pub fn nslog(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let Some(out) = render_format(symbol, ctx, &*mem, ctx.arg(0), 1)? else {
         // A null or unreadable format is the guest's error to have, and the
         // host's `NSLog` treats one as nothing to print.
-        set_int_return(ctx, 0);
+        ctx.set_int_ret(0);
         return Ok(());
     };
     emit(&out);
@@ -52,13 +62,13 @@ pub fn nslog(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory)
 /// than one.
 pub fn run_alert_panel(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     // Five named parameters, and the format is the second. Everything after
     // `otherButton` is the variadic tail the format consumes.
-    let out = render_format(symbol, ctx, &*mem, ctx.rsi, 5)?.unwrap_or_default();
-    let title = cf_string_bytes(ctx.rdi).unwrap_or_default();
+    let out = render_format(symbol, ctx, &*mem, ctx.arg(1), 5)?.unwrap_or_default();
+    let title = cf_string_bytes(ctx.arg(0)).unwrap_or_default();
     eprintln!(
         "rosemary: guest alert: {}: {}",
         String::from_utf8_lossy(&title),
@@ -66,14 +76,14 @@ pub fn run_alert_panel(
     );
 
     if crate::frameworks::using_builtin() {
-        let [default, alternate, other] = [ctx.rdx, ctx.rcx, ctx.r8].map(cf_string_bytes);
-        ctx.rax = appkit::alert::run_alert_panel(
+        let [default, alternate, other] = [ctx.arg(2), ctx.arg(3), ctx.arg(4)].map(cf_string_bytes);
+        ctx.set_ret(appkit::alert::run_alert_panel(
             &title,
             &out,
             default.as_deref(),
             alternate.as_deref(),
             other.as_deref(),
-        ) as u64;
+        ) as u64);
         return Ok(());
     }
 
@@ -84,7 +94,7 @@ pub fn run_alert_panel(
         // Nothing to show it with, so nobody answered: the guest's caller sees
         // the alternate button rather than the default, because a panel this
         // runtime never displayed cannot be reported as one the user agreed to.
-        ctx.rax = NS_ALERT_ALTERNATE_RETURN;
+        ctx.set_ret(NS_ALERT_ALTERNATE_RETURN);
         return Ok(());
     };
     // SAFETY: `symbol` resolved in an AppKit this process has loaded - the
@@ -96,13 +106,13 @@ pub fn run_alert_panel(
     let n = unsafe {
         let f: unsafe extern "C" fn(u64, u64, u64, u64, u64) -> i64 =
             core::mem::transmute(host as usize);
-        f(ctx.rdi, message, ctx.rdx, ctx.rcx, ctx.r8)
+        f(ctx.arg(0), message, ctx.arg(2), ctx.arg(3), ctx.arg(4))
     };
     // Which button the panel came back with is part of the diagnostic.
     eprintln!("rosemary: guest alert: answered {n}");
     // `NSInteger` is sixty-four bits wide, so the whole of `rax` carries it
-    // rather than [`super::set_int_return`]'s `int`.
-    ctx.rax = n as u64;
+    // rather than [`GuestContext::set_int_ret`]'s `int`.
+    ctx.set_ret(n as u64);
     Ok(())
 }
 
@@ -120,7 +130,7 @@ const NS_ALERT_ALTERNATE_RETURN: u64 = 0;
 /// stops a program.
 pub fn render_format(
     symbol: &str,
-    ctx: &RegisterContext,
+    ctx: &dyn GuestContext,
     mem: &dyn GuestMemory,
     fmt_obj: u64,
     fixed_int: usize,
@@ -131,6 +141,31 @@ pub fn render_format(
     let describe = |obj: u64| description_bytes(obj).unwrap_or_default();
     let mut args = VarArgs::with_objects(symbol, ctx, mem, fixed_int, &describe);
     render(&fmt, &mut args).map(Some)
+}
+
+/// Service `CFStringCreateWithFormat(allocator, formatOptions, format, ...)`.
+///
+/// FIXME (ACCURACY): the options' locale is not consulted, as `NSLog`'s is not.
+pub fn cfstring_create_with_format(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let allocator = ctx.arg(0);
+    let text = render_format(symbol, ctx, &*mem, ctx.arg(2), 3)?;
+    ctx.set_ret(match (text, dlsym("CFStringCreateWithBytes")) {
+        (Some(text), Some(create)) => {
+            // SAFETY: CoreFoundation's own, called with its declared signature;
+            // it copies the bytes.
+            unsafe {
+                let f: unsafe extern "C" fn(u64, *const u8, isize, u32, u8) -> u64 =
+                    core::mem::transmute(create);
+                f(allocator, text.as_ptr(), text.len() as isize, UTF8, 0)
+            }
+        }
+        _ => 0,
+    });
+    Ok(())
 }
 
 /// `bytes` as an autoreleased `NSString`, with every `%` doubled.

@@ -1,7 +1,7 @@
 """Reader for Rosemary AOT cache files (`*.rmc`), independent of Binary Ninja.
 
 Each file is one Microlift image (`src/image/file.rs`, `MLIMAGE2`) whose embedder section holds
-Rosemary's data (`crates/rosemary/src/aot/file.rs`, `RMAOTv3`). An image's cache can span several
+Rosemary's data (`crates/rosemary/src/aot/file.rs`, `RMAOTv4`). An image's cache can span several
 files, `<image-sha256>.<part>.rmc`; each part stands alone.
 
 Only the header and the tables after the code are read up front. Region records are split into
@@ -16,8 +16,9 @@ from enum import IntEnum
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 IMAGE_MAGIC = b"MLIMAGE2"
-IMAGE_FORMAT_VERSION = 2
-CACHE_MAGIC = b"RMAOTv3\0"
+IMAGE_FORMAT_V7 = 7
+IMAGE_FORMAT_V8 = 8
+CACHE_MAGIC = b"RMAOTv4\0"
 
 # Microlift `image::file`.
 PAGE = 16 * 1024
@@ -58,27 +59,41 @@ class HostSymbolKind(IntEnum):
 class LinkSiteKind(IntEnum):
     STATIC_EDGE = 0
     CALL_RETURN = 1
+    # Not a link: cell 0 is the region's superseded flag, set once a newer region replaces it.
+    SUPERSEDE = 2
 
 
 class DecisionKind(IntEnum):
     NOT_IMPORT = 0
     SLOW = 1
     FAST = 2
+    # Legacy: a bridge whose effects were not recorded.
     BRIDGE = 3
+    CONFIGURED_BRIDGE = 4
 
 
-class Tier(IntEnum):
-    FINAL = 0
-    PROVISIONAL = 1
+class FaultNodeKind(IntEnum):
+    INT = 0
+    VECTOR = 1
+    FRAME = 2
+    CONST = 3
+    OP = 4
 
 
-_SHARED_GUEST_SLIDE = 0
+# Microlift `core::fault` limits.
+MAX_FAULT_FIELDS = 64
+FAULT_OP_COUNT = 18
+
+
+_SHARED_GUEST_ADDRESS = 0
 _SHARED_TEXT = 4
 
 
 @dataclass(frozen=True)
-class GuestSlide:
-    pass
+class GuestAddress:
+    """The image's slide plus `va`, a lift-time guest VA; 0 is the slide itself."""
+
+    va: int
 
 
 @dataclass(frozen=True)
@@ -96,7 +111,7 @@ class TextEntry:
     offset: int
 
 
-SharedEntry = Union[GuestSlide, HostSymbol, TextEntry]
+SharedEntry = Union[GuestAddress, HostSymbol, TextEntry]
 
 
 @dataclass(frozen=True)
@@ -105,28 +120,36 @@ class ImportDecision:
     provider: str = ""
     name: str = ""
     abi: str = ""
+    # How a configured bridge marshals its arguments.
+    layout: str = ""
 
     def describe(self) -> str:
         if self.kind == DecisionKind.FAST:
             return f"fast {self.provider}!{self.name} ({self.abi})"
         if self.kind == DecisionKind.BRIDGE:
             return f"bridge {self.name}"
+        if self.kind == DecisionKind.CONFIGURED_BRIDGE:
+            return f"bridge {self.name} ({self.layout})"
         return self.kind.name.lower().replace("_", " ")
 
 
 @dataclass
 class RegionMeta:
     """What a region was lifted from, in lift-time VAs. `map` holds (start, end, guest_va) host
-    runs, offsets relative to the body."""
+    runs, offsets relative to the body. `direct_entries`, when present, pairs each resume point
+    with the part compiled for it, an offset in the region's code."""
 
     lift_base: int
     shared: List[int] = field(default_factory=list)
     resume_points: List[int] = field(default_factory=list)
+    direct_entries: List[int] = field(default_factory=list)
     covered: List[Tuple[int, int]] = field(default_factory=list)
     data_dependencies: List[Tuple[int, int]] = field(default_factory=list)
     link_sites: List[Tuple[int, LinkSiteKind]] = field(default_factory=list)
     import_decisions: List[Tuple[int, ImportDecision]] = field(default_factory=list)
     map: List[Tuple[int, int, int]] = field(default_factory=list)
+    # (host offset relative to the body, lift-time guest VA) pairs.
+    fault_sites: List[Tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -155,6 +178,7 @@ _HEADER_WORDS = (
 
 @dataclass(frozen=True)
 class Header:
+    version: int
     isa_fingerprint: int
     config_fingerprint: int
     text_offset: int
@@ -173,13 +197,15 @@ class Header:
         if data[:8] != IMAGE_MAGIC:
             raise FormatError("not a microlift image")
         version = int.from_bytes(data[8:12], "little")
-        if version != IMAGE_FORMAT_VERSION:
-            raise FormatError(f"image format version {version}, this plugin reads {IMAGE_FORMAT_VERSION}")
+        if version not in (IMAGE_FORMAT_V7, IMAGE_FORMAT_V8):
+            raise FormatError(
+                f"image format version {version}, this plugin reads {IMAGE_FORMAT_V7} and {IMAGE_FORMAT_V8}"
+            )
         words = _u64s(data[16 : 16 + 8 * (len(_HEADER_WORDS) + 2 * len(_SECTIONS))])
         fields = dict(zip(_HEADER_WORDS, words))
         rest = words[len(_HEADER_WORDS) :]
         sections = {name: Section(rest[2 * i], rest[2 * i + 1]) for i, name in enumerate(_SECTIONS)}
-        return Header(sections=sections, **fields)
+        return Header(version=version, sections=sections, **fields)
 
     def validate(self, file_len: int) -> None:
         inside = lambda offset, length: offset + length <= file_len
@@ -204,7 +230,6 @@ class Embedded:
 
     lift_slide: int
     profiled: int
-    tier: Tier
     source: str
 
     @staticmethod
@@ -212,16 +237,14 @@ class Embedded:
         if data[: len(CACHE_MAGIC)] != CACHE_MAGIC:
             raise FormatError("not a Rosemary cache file")
         at = len(CACHE_MAGIC)
-        if len(data) < at + 17:
+        if len(data) < at + 16:
             raise FormatError("truncated Rosemary data")
         lift_slide, profiled = _u64s(data[at : at + 16])
-        if data[at + 16] not in (Tier.FINAL, Tier.PROVISIONAL):
-            raise FormatError("unknown tier")
         try:
-            source = data[at + 17 :].decode("utf-8")
+            source = data[at + 16 :].decode("utf-8")
         except UnicodeDecodeError as e:
             raise FormatError("source path is not UTF-8") from e
-        return Embedded(lift_slide, profiled, Tier(data[at + 16]), source)
+        return Embedded(lift_slide, profiled, source)
 
 
 def _u64s(data: bytes) -> array:
@@ -265,6 +288,8 @@ class _Varints:
             if shift >= 64:
                 raise FormatError("integer too long")
             byte = data[at]
+            if shift == 63 and byte > 1:
+                raise FormatError("integer too large")
             value |= (byte & 0x7F) << shift
             if byte < 0x80:
                 self.at = at + 1
@@ -375,8 +400,8 @@ class Image:
         out: List[SharedEntry] = []
         for _ in range(self.header.shared_count):
             tag = r.byte()
-            if tag == _SHARED_GUEST_SLIDE:
-                out.append(GuestSlide())
+            if tag == _SHARED_GUEST_ADDRESS:
+                out.append(GuestAddress(r.get()))
             elif tag == HostSymbolKind.FUNCTION:
                 signature = r.str()
                 out.append(HostSymbol(HostSymbolKind.FUNCTION, r.str(), r.str(), signature))
@@ -405,6 +430,8 @@ class Image:
                     decision = ImportDecision(DecisionKind.FAST, r.str(), r.str(), r.str())
                 elif tag == DecisionKind.BRIDGE:
                     decision = ImportDecision(DecisionKind.BRIDGE, name=r.str())
+                elif tag == DecisionKind.CONFIGURED_BRIDGE:
+                    decision = ImportDecision(DecisionKind.CONFIGURED_BRIDGE, name=r.str(), layout=r.str())
                 elif tag in (DecisionKind.NOT_IMPORT, DecisionKind.SLOW):
                     decision = ImportDecision(DecisionKind(tag))
                 else:
@@ -450,6 +477,8 @@ class Image:
             r.get()
         for _ in range(r.count()):
             r.signed()
+        for _ in range(r.count()):
+            r.get()
         return _ranges(r, self.records.lift_base[index])
 
     def meta(self, index: int) -> RegionMeta:
@@ -465,12 +494,20 @@ class Image:
         for _ in range(r.count()):
             previous = (previous + r.signed()) & U64_MASK
             meta.resume_points.append(previous)
+        code_len = self.records.code_len[index]
+        for _ in range(r.count()):
+            entry = r.get()
+            if entry >= code_len:
+                raise FormatError("a direct entry outside its region's code")
+            meta.direct_entries.append(entry)
+        if meta.direct_entries and len(meta.direct_entries) != len(meta.resume_points):
+            raise FormatError("a region's direct entries disagree with its resume points")
         meta.covered = _ranges(r, base)
         meta.data_dependencies = _ranges(r, base)
         for _ in range(r.count()):
             target = (base + r.signed()) & U64_MASK
             kind = r.byte()
-            if kind not in (LinkSiteKind.STATIC_EDGE, LinkSiteKind.CALL_RETURN):
+            if kind not in LinkSiteKind.__members__.values():
                 raise FormatError("unknown link site kind")
             meta.link_sites.append((target, LinkSiteKind(kind)))
         sites = self.sites
@@ -479,13 +516,20 @@ class Image:
             if site >= len(sites):
                 raise FormatError("a region names no import site")
             meta.import_decisions.append(sites[site])
+        # A run is its length with a bit saying a gap precedes it, then its guest VA as a step
+        # from the previous run's.
         end = 0
+        guest_va = base
         for _ in range(r.count()):
-            start = end + r.signed()
-            end = start + r.get()
+            packed = r.get()
+            start = end + (r.signed() if packed & 1 else 0)
+            end = start + (packed >> 1)
             if start < 0 or end > 0xFFFF_FFFF:
                 raise FormatError("bad map range")
-            meta.map.append((start, end, (base + r.signed()) & U64_MASK))
+            guest_va = (guest_va + r.signed()) & U64_MASK
+            meta.map.append((start, end, guest_va))
+        if self.header.version == IMAGE_FORMAT_V8:
+            meta.fault_sites = _fault_sites(r, base, code_len - self.records.link_target[index])
         if not r.done():
             raise FormatError("trailing bytes in a region's metadata")
         if self.records.has_cells(index) == (not meta.link_sites):
@@ -539,6 +583,55 @@ def _ranges(r: _Varints, base: int) -> List[Tuple[int, int]]:
     return out
 
 
+def _fault_sites(r: _Varints, base: int, body_len: int) -> List[Tuple[int, int]]:
+    """Read Microlift's fault states, retaining the instruction locations for annotation."""
+    field_count = r.count()
+    if field_count > MAX_FAULT_FIELDS:
+        raise FormatError("too many fault fields")
+    field_offset = 0
+    for _ in range(field_count):
+        field_offset += r.signed()
+        r.byte()  # field width
+        if not 0 <= field_offset <= 0xFFFF_FFFF:
+            raise FormatError("bad fault field offset")
+
+    node_count = r.count()
+    for index in range(node_count):
+        tag = r.byte()
+        if tag in (FaultNodeKind.INT, FaultNodeKind.VECTOR):
+            r.byte()
+        elif tag == FaultNodeKind.FRAME:
+            if not -(1 << 31) <= r.signed() < (1 << 31):
+                raise FormatError("bad fault frame offset")
+        elif tag == FaultNodeKind.CONST:
+            r.get()
+        elif tag == FaultNodeKind.OP:
+            if r.byte() >= FAULT_OP_COUNT:
+                raise FormatError("unknown fault operation")
+            r.byte()  # result width
+            r.byte()  # source width or lane
+            for _ in range(2):
+                if not 1 <= r.get() <= index:
+                    raise FormatError("bad fault operand")
+        else:
+            raise FormatError("unknown fault node")
+
+    sites = []
+    offset, guest_va = 0, base
+    for _ in range(r.count()):
+        offset += r.get()
+        if offset >= body_len:
+            raise FormatError("fault site outside its region's code")
+        guest_va = (guest_va + r.signed()) & U64_MASK
+        for _ in range(r.count()):
+            if r.byte() >= field_count:
+                raise FormatError("a fault change names no field")
+            if r.get() >= node_count + 2:  # 0 = context, 1 = unknown, then node indices
+                raise FormatError("a fault change names no node")
+        sites.append((offset, guest_va))
+    return sites
+
+
 def is_cache_file(read: ReadAt, file_len: int) -> bool:
     """A Microlift image carrying Rosemary's data, judged from its header alone."""
     if read(0, len(IMAGE_MAGIC)) != IMAGE_MAGIC:
@@ -575,7 +668,7 @@ if __name__ == "__main__":
         image = open_path(path)
         opened = time.perf_counter() - started
         h, e = image.header, image.embedded
-        print(f"{path}: {e.source}, lift slide {e.lift_slide:#x}, {e.tier.name.lower()} tier, profiled {e.profiled}")
+        print(f"{path}: {e.source}, lift slide {e.lift_slide:#x}, profiled {e.profiled}")
         print(
             f"  isa {h.isa_fingerprint:016x} config {h.config_fingerprint:016x} arch~{image.guess_arch()} "
             f"text {h.text_len:#x} bss {h.bss_len:#x} shared {h.shared_count} regions {h.region_count} "

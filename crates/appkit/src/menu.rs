@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::ptr;
 
 use foundation::geometry::NSPoint;
 use objc::object::Id;
@@ -63,6 +64,7 @@ pub struct MenuItem {
     /// here are matched by character, with no keyboard-layout remapping to
     /// turn off.
     no_key_equivalent_localization: usize,
+    no_key_equivalent_mirroring: usize,
 }
 
 pub const MENU_INSTANCE_SIZE: usize = size_of::<Menu>();
@@ -109,9 +111,11 @@ unsafe extern "C" fn set_menu_title(receiver: Id, _sel: Sel, title: Id) {
     menu.title = objc::arc::retain(title);
 }
 
+/// `-itemArray`: the items now, which a caller may go through while it takes
+/// them out of the menu.
 unsafe extern "C" fn menu_items(receiver: Id, _sel: Sel) -> Id {
-    items_of(receiver);
-    menu_of(receiver).items
+    let items: Vec<Id> = items_of(receiver).values.iter().map(|i| *i as Id).collect();
+    crate::collection::array(&items)
 }
 
 /// `-setItemArray:`, and the `NSMenuItems` key a nib carries.
@@ -172,6 +176,24 @@ fn detach(receiver: Id, at: usize) {
     list.policy.release(value);
 }
 
+/// The item of `menu` that sends `action` to `target`, or null.
+pub(crate) fn item_sending(menu: Id, action: Sel, target: Id) -> Id {
+    if !is_menu(menu) {
+        return std::ptr::null_mut();
+    }
+    items_of(menu)
+        .values
+        .iter()
+        .map(|value| *value as Id)
+        .find(|item| {
+            is_menu_item(*item) && {
+                let item = item_of(*item);
+                item.action == action && item.target == target
+            }
+        })
+        .unwrap_or(std::ptr::null_mut())
+}
+
 unsafe extern "C" fn remove_item(receiver: Id, sel: Sel, item: Id) {
     // SAFETY: `-indexOfItem:` is `NSInteger (id, SEL, id)`.
     let at = unsafe { index_of_item(receiver, sel, item) };
@@ -193,12 +215,48 @@ unsafe extern "C" fn remove_all_items(receiver: Id, _sel: Sel) {
     }
 }
 
-unsafe extern "C" fn index_of_item(receiver: Id, _sel: Sel, item: Id) -> isize {
-    let list = items_of(receiver);
-    list.values
+/// The index of this menu's first item that `wanted` accepts, or -1.
+fn index_where(receiver: Id, wanted: impl Fn(&MenuItem) -> bool) -> isize {
+    items_of(receiver)
+        .values
         .iter()
-        .position(|v| *v == item as *const c_void)
+        .position(|item| wanted(item_of(*item as Id)))
         .map_or(-1, |at| at as isize)
+}
+
+unsafe extern "C" fn index_of_item(receiver: Id, _sel: Sel, item: Id) -> isize {
+    index_where(receiver, |i| ptr::eq(i, item as *const MenuItem))
+}
+
+unsafe extern "C" fn index_of_item_with_tag(receiver: Id, _sel: Sel, tag: isize) -> isize {
+    index_where(receiver, |i| i.tag == tag)
+}
+
+unsafe extern "C" fn index_of_item_with_submenu(receiver: Id, _sel: Sel, submenu: Id) -> isize {
+    index_where(receiver, |i| i.submenu == submenu)
+}
+
+/// `-indexOfItemWithTarget:andAction:`, where a null action is any action.
+unsafe extern "C" fn index_of_item_with_target(
+    receiver: Id,
+    _sel: Sel,
+    target: Id,
+    action: Sel,
+) -> isize {
+    index_where(receiver, |i| {
+        i.target == target && (action.is_null() || i.action == action)
+    })
+}
+
+unsafe extern "C" fn index_of_item_with_represented(receiver: Id, _sel: Sel, object: Id) -> isize {
+    let is_equal = objc::sel::get("isEqual:");
+    index_where(receiver, |i| {
+        i.represented == object
+            || !object.is_null()
+                && !i.represented.is_null()
+                // SAFETY: `BOOL (id, SEL, id)` on two live objects.
+                && unsafe { objc::msg_send!(i.represented, is_equal, object => Id; u8) } != 0
+    })
 }
 
 /// `-itemWithTag:`, searching this menu and then its submenus.
@@ -247,9 +305,7 @@ unsafe extern "C" fn index_of_item_with_title(receiver: Id, sel: Sel, title: Id)
     // SAFETY: `-itemWithTitle:` is `id (id, SEL, id)`.
     let found = unsafe { item_with_title(receiver, sel, title) };
     match found.is_null() {
-        // `NSNotFound` is `NSIntegerMax` and not -1, which is the value a
-        // caller compares against.
-        true => isize::MAX,
+        true => -1,
         // SAFETY: `-indexOfItem:` is `NSInteger (id, SEL, id)`, and `found` is
         // an item of this menu.
         false => unsafe { index_of_item(receiver, sel, found) },
@@ -315,10 +371,7 @@ unsafe extern "C" fn set_attributed_title(receiver: Id, sel: Sel, title: Id) {
     let string = match title.is_null() {
         true => title,
         // SAFETY: `NSString * (id, SEL)` on an attributed string.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(title, objc::sel::get("string"))
-        },
+        false => unsafe { objc::msg_send!(title, objc::sel::get("string"); Id) },
     };
     // SAFETY: as `-setTitle:`.
     unsafe { set_item_title(receiver, objc::sel::get("setTitle:"), string) };
@@ -539,6 +592,18 @@ unsafe extern "C" fn set_allows_automatic_key_equivalent_localization(
     item_of(receiver).no_key_equivalent_localization = (allows == 0) as usize;
 }
 
+unsafe extern "C" fn allows_automatic_key_equivalent_mirroring(receiver: Id, _sel: Sel) -> u8 {
+    (item_of(receiver).no_key_equivalent_mirroring == 0) as u8
+}
+
+unsafe extern "C" fn set_allows_automatic_key_equivalent_mirroring(
+    receiver: Id,
+    _sel: Sel,
+    allows: u8,
+) {
+    item_of(receiver).no_key_equivalent_mirroring = (allows == 0) as usize;
+}
+
 /// The requests that describe how a menu *looks*, which nothing here draws.
 /// `+[NSMenuItem separatorItem]`, the divider in a menu.
 ///
@@ -550,6 +615,27 @@ unsafe extern "C" fn separator_item(_class: Id, _sel: Sel) -> Id {
     let object = objc::object::create_instance(class, 0);
     item_of(object).separator = 1;
     objc::arc::autorelease(object)
+}
+
+/// `+[NSMenuItem sectionHeaderWithTitle:]`: a title over the items below it,
+/// which cannot be chosen.
+unsafe extern "C" fn section_header(class: Id, _sel: Sel, title: Id) -> Id {
+    // SAFETY: a class object, and the prototypes of the methods sent.
+    unsafe {
+        let item = objc::msg_send!(class, objc::sel::get("alloc"); Id);
+        let item = objc::msg_send!(item, objc::sel::get("init"); Id);
+        objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ());
+        objc::msg_send!(item, objc::sel::get("setEnabled:"), 0u8 => u8; ());
+        crate::props::set_integer_of(item, SECTION_HEADER, 1);
+        objc::arc::autorelease(item)
+    }
+}
+
+/// The property that marks an item [`section_header`] made.
+const SECTION_HEADER: &str = "sectionHeader";
+
+unsafe extern "C" fn is_section_header(receiver: Id, _sel: Sel) -> u8 {
+    (crate::props::integer(receiver, SECTION_HEADER) != 0) as u8
 }
 
 unsafe extern "C" fn is_separator_item(receiver: Id, _sel: Sel) -> u8 {
@@ -598,19 +684,6 @@ unsafe extern "C" fn set_item_view(receiver: Id, _sel: Sel, view: Id) {
     let item = item_of(receiver);
     objc::arc::release(item.view);
     item.view = objc::arc::retain(view);
-}
-
-/// `-indexOfItemWithSubmenu:`, `-indexOfItem:` asked the other way round.
-///
-/// How a caller finds where a submenu was attached so it can replace or remove it
-/// - `-1` for a submenu this menu does not hold, which is the convention every
-/// `indexOf` on `NSMenu` uses.
-unsafe extern "C" fn index_of_item_with_submenu(receiver: Id, _sel: Sel, submenu: Id) -> isize {
-    items_of(receiver)
-        .values
-        .iter()
-        .position(|value| item_of(*value as Id).submenu == submenu)
-        .map_or(-1, |at| at as isize)
 }
 
 unsafe extern "C" fn autoenables_items(receiver: Id, _sel: Sel) -> u8 {
@@ -698,8 +771,15 @@ unsafe extern "C" fn perform_key_equivalent(receiver: Id, _sel: Sel, event: Id) 
     // SAFETY: an `NSString`.
     let characters =
         String::from_utf8_lossy(&unsafe { foundation::string::bytes(characters) }).into_owned();
-    let Some(item) = find_key_equivalent(receiver, &characters, modifiers, 0) else {
-        return 0;
+    let item = match find_key_equivalent(receiver, event, &characters, modifiers, 0) {
+        Some(Equivalent::Item(item)) => item,
+        // A nil action is the delegate taking the key itself, as Qt does for a
+        // shortcut the focused widget wants.
+        Some(Equivalent::Delegated(menu, target, action)) => {
+            send_action(action, target, menu);
+            return 1;
+        }
+        None => return 0,
     };
     if !is_item_enabled(item) {
         return 0;
@@ -808,7 +888,8 @@ unsafe extern "C" fn pop_up_context_menu(_class: Id, _sel: Sel, menu: Id, event:
     };
     // SAFETY: `-locationInWindow` is `NSPoint (id, SEL)` on an event.
     let point = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = std::mem::transmute(objc::msg::entry());
+        let f: unsafe extern "C" fn(Id, Sel) -> NSPoint =
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         f(event, objc::sel::get("locationInWindow"))
     };
     track_at(menu, window, point);
@@ -834,7 +915,7 @@ unsafe extern "C" fn pop_up_positioning_item(
             // SAFETY: `-convertPointFromScreen:` is `NSPoint (id, SEL, NSPoint)`.
             let point = unsafe {
                 let f: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint =
-                    std::mem::transmute(objc::msg::entry());
+                    std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
                 f(window, objc::sel::get("convertPointFromScreen:"), location)
             };
             (window, point)
@@ -843,7 +924,7 @@ unsafe extern "C" fn pop_up_positioning_item(
         // `NSPoint (id, SEL, NSPoint, NSView *)`.
         false => unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
             let point = f(
                 view,
                 objc::sel::get("convertPoint:toView:"),
@@ -854,6 +935,70 @@ unsafe extern "C" fn pop_up_positioning_item(
         },
     };
     u8::from(track_at(receiver, window, point))
+}
+
+/// `-[NSMenu copyWithZone:]`: a menu of copies of the items, which no item
+/// has for its submenu yet.
+unsafe extern "C" fn copy_menu(receiver: Id, _sel: Sel, zone: *mut c_void) -> Id {
+    // SAFETY: a live menu.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return ptr::null_mut();
+    };
+    let copy = objc::object::create_instance(class, 0);
+    let (from, to) = (menu_of(receiver), menu_of(copy));
+    to.title = objc::arc::retain(from.title);
+    to.delegate = from.delegate;
+    to.no_autoenable = from.no_autoenable;
+    let direction = "userInterfaceLayoutDirection";
+    let value = crate::props::integer(receiver, direction);
+    crate::props::set_integer_of(copy, direction, value);
+    for item in items_of(receiver).values.clone() {
+        // SAFETY: an item, whose subclass may copy itself another way.
+        unsafe {
+            let item = objc::msg_send!(
+                item as Id, objc::sel::get("copyWithZone:"), zone => *mut c_void; Id
+            );
+            add_item(copy, objc::sel::get("addItem:"), item);
+            objc::arc::release(item);
+        }
+    }
+    copy
+}
+
+/// `-[NSMenuItem copyWithZone:]`: the item in no menu, with its submenu copied.
+unsafe extern "C" fn copy_item(receiver: Id, _sel: Sel, zone: *mut c_void) -> Id {
+    // SAFETY: a live item.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return ptr::null_mut();
+    };
+    let copy = objc::object::create_instance(class, 0);
+    let from = item_of(receiver);
+    *item_of(copy) = MenuItem {
+        title: objc::arc::retain(from.title),
+        submenu: ptr::null_mut(),
+        key_equivalent: objc::arc::retain(from.key_equivalent),
+        menu: ptr::null_mut(),
+        tool_tip: objc::arc::retain(from.tool_tip),
+        image: objc::arc::retain(from.image),
+        view: objc::arc::retain(from.view),
+        represented: objc::arc::retain(from.represented),
+        ..*from
+    };
+    let attributed = crate::props::object(receiver, "attributedTitle");
+    // SAFETY: the copy and its original, both live.
+    unsafe {
+        if !attributed.is_null() {
+            crate::props::set_copied(copy, objc::sel::get("setAttributedTitle:"), attributed);
+        }
+        if !from.submenu.is_null() {
+            let submenu = objc::msg_send!(
+                from.submenu, objc::sel::get("copyWithZone:"), zone => *mut c_void; Id
+            );
+            set_item_submenu(copy, objc::sel::get("setSubmenu:"), submenu);
+            objc::arc::release(submenu);
+        }
+    }
+    copy
 }
 
 pub(crate) fn install() {
@@ -867,6 +1012,7 @@ pub(crate) fn install() {
         "initWithTitle:" => init_with_title, c"@24@0:8@16";
         "popUpMenuPositioningItem:atLocation:inView:" => pop_up_positioning_item,
             c"c48@0:8@16{CGPoint=dd}24@40";
+        "copyWithZone:" => copy_menu, c"@24@0:8^v16";
         "title" => menu_title, c"@16@0:8";
         "setTitle:" => set_menu_title, c"v24@0:8@16";
         "itemArray" => menu_items, c"@16@0:8";
@@ -882,6 +1028,10 @@ pub(crate) fn install() {
         "removeItemAtIndex:" => remove_item_at_index, c"v24@0:8q16";
         "removeAllItems" => remove_all_items, c"v16@0:8";
         "indexOfItem:" => index_of_item, c"q24@0:8@16";
+        "indexOfItemWithTag:" => index_of_item_with_tag, c"q24@0:8q16";
+        "indexOfItemWithSubmenu:" => index_of_item_with_submenu, c"q24@0:8@16";
+        "indexOfItemWithTarget:andAction:" => index_of_item_with_target, c"q32@0:8@16:24";
+        "indexOfItemWithRepresentedObject:" => index_of_item_with_represented, c"q24@0:8@16";
         "itemWithTag:" => item_with_tag, c"@24@0:8q16";
         "itemWithTitle:" => item_with_title, c"@24@0:8@16";
         "indexOfItemWithTitle:" => index_of_item_with_title, c"q24@0:8@16";
@@ -904,7 +1054,6 @@ pub(crate) fn install() {
         "performKeyEquivalent:" => perform_key_equivalent, c"c24@0:8@16";
         "performActionForItemAtIndex:" => perform_action_for_item_at_index, c"v24@0:8q16";
         "setSubmenu:forItem:" => ignored_object, c"v32@0:8@16@24";
-        "indexOfItemWithSubmenu:" => index_of_item_with_submenu, c"q24@0:8@16";
         "font" => menu_font, c"@16@0:8";
         "setFont:" => crate::props::set_retained, c"v24@0:8@16";
     });
@@ -912,6 +1061,7 @@ pub(crate) fn install() {
     let item = objc::class::lookup(c"NSMenuItem").expect("declared before its methods");
     class_methods!(item, {
         "separatorItem" => separator_item, c"@16@0:8";
+        "sectionHeaderWithTitle:" => section_header, c"@24@0:8@16";
         "usesUserKeyEquivalents" => uses_user_key_equivalents, c"c16@0:8";
         "setUsesUserKeyEquivalents:" => set_uses_user_key_equivalents, c"v20@0:8c16";
     });
@@ -960,11 +1110,17 @@ pub(crate) fn install() {
             c"c16@0:8";
         "setAllowsAutomaticKeyEquivalentLocalization:"
             => set_allows_automatic_key_equivalent_localization, c"v20@0:8c16";
+        "allowsAutomaticKeyEquivalentMirroring" => allows_automatic_key_equivalent_mirroring,
+            c"c16@0:8";
+        "setAllowsAutomaticKeyEquivalentMirroring:"
+            => set_allows_automatic_key_equivalent_mirroring, c"v20@0:8c16";
         "setKeyEquivalentModifierMask:" => set_key_equivalent_modifier_mask, c"v24@0:8Q16";
         "keyEquivalentModifierMask" => key_equivalent_modifier_mask, c"Q16@0:8";
         "userKeyEquivalent" => user_key_equivalent, c"@16@0:8";
         "userKeyEquivalentModifierMask" => user_key_equivalent_modifier_mask, c"Q16@0:8";
+        "copyWithZone:" => copy_item, c"@24@0:8^v16";
         "isSeparatorItem" => is_separator_item, c"c16@0:8";
+        "isSectionHeader" => is_section_header, c"c16@0:8";
         "hasSubmenu" => has_submenu, c"c16@0:8";
         "toolTip" => item_tool_tip, c"@16@0:8";
         "setToolTip:" => set_item_tool_tip, c"v24@0:8@16";
@@ -973,6 +1129,7 @@ pub(crate) fn install() {
         "view" => item_view, c"@16@0:8";
         "setView:" => set_item_view, c"v24@0:8@16";
         "setOnStateImage:" => ignored_object, c"v24@0:8@16";
+        "setOffStateImage:" => ignored_object, c"v24@0:8@16";
         "setMixedStateImage:" => ignored_object, c"v24@0:8@16";
         "setRepresentedObject:" => set_represented_object, c"v24@0:8@16";
         "representedObject" => represented_object, c"@16@0:8";
@@ -990,10 +1147,7 @@ pub(crate) fn main_menu() -> Id {
         return app;
     }
     // SAFETY: `-mainMenu` is `id (id, SEL)` on the application.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(app, objc::sel::get("mainMenu"))
-    }
+    unsafe { objc::msg_send!(app, objc::sel::get("mainMenu"); Id) }
 }
 
 fn is_menu_item(object: Id) -> bool {
@@ -1151,8 +1305,7 @@ fn tell_delegate(menu: Id, selector: &str) {
     }
     // SAFETY: each delegate message here is `void (id, SEL, NSMenu *)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(delegate, sel, menu);
+        objc::msg_send!(delegate, sel, menu => Id; ());
     }
 }
 
@@ -1193,26 +1346,31 @@ pub(crate) fn perform(item: Id) {
         menu,
         std::ptr::null_mut(),
     );
-    let app = crate::application::shared();
-    if !app.is_null() {
-        // SAFETY: `-sendAction:to:from:` is `BOOL (id, SEL, SEL, id, id)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Sel, Id, Id) -> u8 =
-                std::mem::transmute(objc::msg::entry());
-            f(
-                app,
-                objc::sel::get("sendAction:to:from:"),
-                action,
-                target,
-                item,
-            );
-        }
-    }
+    send_action(action, target, item);
     foundation::notification::post(
         "NSMenuDidSendActionNotification",
         menu,
         std::ptr::null_mut(),
     );
+}
+
+fn send_action(action: Sel, target: Id, sender: Id) {
+    let app = crate::application::shared();
+    if action.is_null() || app.is_null() {
+        return;
+    }
+    // SAFETY: `-sendAction:to:from:` is `BOOL (id, SEL, SEL, id, id)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Sel, Id, Id) -> u8 =
+            std::mem::transmute(objc::msg::entry());
+        f(
+            app,
+            objc::sel::get("sendAction:to:from:"),
+            action,
+            target,
+            sender,
+        );
+    }
 }
 
 // The item AppKit adds for full screen, which a program's own menus never
@@ -1225,10 +1383,7 @@ static FULL_SCREEN_MENU: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// `id (id, SEL)`, for the handful of getters read here.
 fn send_id(receiver: Id, selector: &str) -> Id {
     // SAFETY: every selector passed here is a getter of that shape.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 /// Whether any item under `menu` already sends `action`.
@@ -1256,6 +1411,11 @@ fn view_menu(root: Id) -> Id {
 /// `NSFullScreenMenuItemEverywhere` set to NO is the user's way of keeping
 /// AppKit's item out; unset means AppKit adds it.
 fn full_screen_item_refused() -> bool {
+    default_is_no("NSFullScreenMenuItemEverywhere")
+}
+
+/// Whether the user default `key` is set, and to NO.
+pub(crate) fn default_is_no(key: &str) -> bool {
     let Some(class) = objc::class::lookup(c"NSUserDefaults") else {
         return false;
     };
@@ -1263,7 +1423,7 @@ fn full_screen_item_refused() -> bool {
     if defaults.is_null() {
         return false;
     }
-    let key = foundation::string::from_str("NSFullScreenMenuItemEverywhere");
+    let key = foundation::string::from_str(key);
     // SAFETY: `-objectForKey:` is `id (id, SEL, id)` and `-boolForKey:` is
     // `BOOL (id, SEL, id)`.
     let (set, on) = unsafe {
@@ -1391,15 +1551,50 @@ pub(crate) fn matches_key_equivalent(
     same_key && modifiers & EQUIVALENT_MODIFIERS == required
 }
 
+enum Equivalent {
+    Item(Id),
+    /// The menu whose delegate named a target and action for the key.
+    Delegated(Id, Id, Sel),
+}
+
+/// `-menuHasKeyEquivalent:forEvent:target:action:`, asked before the menu's
+/// own items. NO leaves the search to the items; Qt relies on that.
+fn delegated_key_equivalent(menu: Id, event: Id) -> Option<Equivalent> {
+    let delegate = menu_of(menu).delegate;
+    let sel = objc::sel::get("menuHasKeyEquivalent:forEvent:target:action:");
+    if delegate.is_null() || !implements(delegate, sel) {
+        return None;
+    }
+    let mut target: Id = std::ptr::null_mut();
+    let mut action: Sel = std::ptr::null();
+    // SAFETY: `BOOL (id, SEL, NSMenu *, NSEvent *, id *, SEL *)`.
+    let has = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id, *mut Sel) -> u8 =
+            std::mem::transmute(objc::msg::entry());
+        f(delegate, sel, menu, event, &raw mut target, &raw mut action)
+    };
+    (has != 0).then_some(Equivalent::Delegated(menu, target, action))
+}
+
 /// The first item, depth first, whose key equivalent is this key press.
-fn find_key_equivalent(menu: Id, characters: &str, modifiers: u64, depth: usize) -> Option<Id> {
+fn find_key_equivalent(
+    menu: Id,
+    event: Id,
+    characters: &str,
+    modifiers: u64,
+    depth: usize,
+) -> Option<Equivalent> {
     if depth > 16 {
         return None;
+    }
+    if let Some(delegated) = delegated_key_equivalent(menu, event) {
+        return Some(delegated);
     }
     for item in shown_items(menu) {
         let body = item_of(item);
         if !body.submenu.is_null() {
-            if let Some(found) = find_key_equivalent(body.submenu, characters, modifiers, depth + 1)
+            if let Some(found) =
+                find_key_equivalent(body.submenu, event, characters, modifiers, depth + 1)
             {
                 return Some(found);
             }
@@ -1407,7 +1602,7 @@ fn find_key_equivalent(menu: Id, characters: &str, modifiers: u64, depth: usize)
         }
         let key = string_of(body.key_equivalent);
         if matches_key_equivalent(&key, body.modifier_mask as u64, characters, modifiers) {
-            return Some(item);
+            return Some(Equivalent::Item(item));
         }
     }
     None
@@ -1440,6 +1635,70 @@ mod tests {
         // SAFETY: `-setTag:` is `void (id, SEL, NSInteger)`.
         unsafe { set_item_tag(object, objc::sel::get("setTag:"), tag) };
         object
+    }
+
+    #[test]
+    fn an_item_a_menu_has_not_got_is_at_minus_one() {
+        crate::bootstrap();
+        let new = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).expect("declared"), 0)
+        };
+        let (menu, first, second) = (new(c"NSMenu"), new(c"NSMenuItem"), new(c"NSMenuItem"));
+        item_of(second).tag = 7;
+        let sel = objc::sel::get("indexOfItemWithTag:");
+        // SAFETY: a menu and items made here.
+        unsafe {
+            add_item(menu, objc::sel::get("addItem:"), first);
+            add_item(menu, objc::sel::get("addItem:"), second);
+            assert_eq!(index_of_item_with_tag(menu, sel, 7), 1);
+            assert_eq!(index_of_item_with_tag(menu, sel, 8), -1);
+            let title = foundation::string::from_str("absent");
+            assert_eq!(index_of_item_with_title(menu, sel, title), -1);
+        }
+    }
+
+    #[test]
+    fn the_item_array_outlives_the_items_leaving_the_menu() {
+        crate::bootstrap();
+        let new = |class: &std::ffi::CStr| {
+            objc::object::create_instance(objc::class::lookup(class).expect("declared"), 0)
+        };
+        let menu = new(c"NSMenu");
+        // SAFETY: a menu and items made here, sent methods they have.
+        unsafe {
+            for _ in 0..3 {
+                add_item(menu, objc::sel::get("addItem:"), new(c"NSMenuItem"));
+            }
+            let items = menu_items(menu, objc::sel::get("itemArray"));
+            remove_all_items(menu, objc::sel::get("removeAllItems"));
+            assert_eq!(number_of_items(menu, objc::sel::get("numberOfItems")), 0);
+            assert_eq!(crate::collection::elements(items).len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_copied_menu_has_items_and_submenus_of_its_own() {
+        crate::bootstrap();
+        // SAFETY: menus and items made here, sent methods they have.
+        unsafe {
+            let new = |class: &std::ffi::CStr| {
+                objc::object::create_instance(objc::class::lookup(class).expect("declared"), 0)
+            };
+            let (menu, item, submenu) = (new(c"NSMenu"), new(c"NSMenuItem"), new(c"NSMenu"));
+            item_of(item).tag = 7;
+            set_item_submenu(item, objc::sel::get("setSubmenu:"), submenu);
+            add_item(menu, objc::sel::get("addItem:"), item);
+
+            let copy = copy_menu(menu, objc::sel::get("copyWithZone:"), ptr::null_mut());
+            let copied = item_at_index(copy, objc::sel::get("itemAtIndex:"), 0);
+            assert_ne!(copied, item);
+            assert_eq!(item_of(copied).tag, 7);
+            assert_eq!(item_of(copied).menu, copy);
+            assert_ne!(item_of(copied).submenu, submenu);
+            assert_eq!(menu_of(item_of(copied).submenu).supermenu, copied);
+            assert_eq!(menu_of(submenu).supermenu, item);
+            assert_eq!(item_of(item).menu, menu);
+        }
     }
 
     #[test]
@@ -1516,8 +1775,7 @@ mod tests {
         let class = objc::class::ptr(objc::class::lookup(c"NSApplication").expect("NSApplication"));
         // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(class as Id, objc::sel::get("sharedApplication"));
+            objc::msg_send!(class as Id, objc::sel::get("sharedApplication"); Id);
         }
         let target_class = objc::class::allocate_pair(
             objc::class::lookup(c"NSObject"),
@@ -1587,6 +1845,79 @@ mod tests {
         unsafe { set_autoenables_items(file, objc::sel::get("setAutoenablesItems:"), 0) };
         assert!(is_item_enabled(save_item));
         ALLOWED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    static PASTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn paste(_receiver: Id, _sel: Sel, _sender: Id) {
+        PASTES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// As Qt answers for a shortcut the focused widget wants: taken, no action.
+    unsafe extern "C" fn take_key(_: Id, _: Sel, _: Id, _: Id, _: *mut Id, _: *mut Sel) -> u8 {
+        1
+    }
+
+    #[test]
+    fn a_delegate_that_takes_a_key_equivalent_keeps_the_item_from_firing() {
+        crate::bootstrap();
+        let app = objc::class::ptr(objc::class::lookup(c"NSApplication").expect("NSApplication"));
+        let class = objc::class::allocate_pair(
+            objc::class::lookup(c"NSObject"),
+            c"RosemaryTestKeyTaker",
+            0,
+        )
+        .expect("a class of this name is not declared elsewhere");
+        class.add_method(
+            objc::sel::get("rosemaryTestPaste:"),
+            paste as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        class.add_method(
+            objc::sel::get("menuHasKeyEquivalent:forEvent:target:action:"),
+            take_key as objc::class::Imp,
+            c"c48@0:8@16@24^@32^:40",
+        );
+        objc::class::register_pair(class);
+        let taker = objc::object::create_instance(class, 0);
+        let root = menu("Main");
+        let paste_item = item(4);
+        // SAFETY: each prototype is the one its selector declares.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            f(app as Id, objc::sel::get("sharedApplication"));
+            init_plain_item(paste_item, objc::sel::get("init"));
+            set_item_action(
+                paste_item,
+                objc::sel::get("setAction:"),
+                objc::sel::get("rosemaryTestPaste:"),
+            );
+            set_item_target(paste_item, objc::sel::get("setTarget:"), taker);
+            set_key_equivalent(
+                paste_item,
+                objc::sel::get("setKeyEquivalent:"),
+                foundation::string::from_str("v"),
+            );
+            add_item(root, objc::sel::get("addItem:"), paste_item);
+        }
+        let press = || {
+            let event = crate::nsevent::make(crate::nsevent::Fields {
+                kind: crate::nsevent::kind::KEY_DOWN,
+                modifiers: crate::keymap::flags::COMMAND,
+                characters: objc::arc::autorelease(foundation::string::from_str("v")),
+                ..crate::nsevent::Fields::default()
+            });
+            // SAFETY: `-performKeyEquivalent:` is `BOOL (id, SEL, NSEvent *)`.
+            unsafe { perform_key_equivalent(root, objc::sel::get("performKeyEquivalent:"), event) }
+        };
+        let order = std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(press(), 1);
+        assert_eq!(PASTES.load(order), 1);
+
+        // SAFETY: `-setDelegate:` is `void (id, SEL, id)`.
+        unsafe { set_menu_delegate(root, objc::sel::get("setDelegate:"), taker) };
+        assert_eq!(press(), 1);
+        assert_eq!(PASTES.load(order), 1);
     }
 
     /// An item nothing can take the action of is disabled, as AppKit greys

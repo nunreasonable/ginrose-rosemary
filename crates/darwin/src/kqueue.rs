@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{c_int, c_void};
@@ -11,11 +11,21 @@ use static_init::dynamic;
 use crate::mach::space::{self, Name};
 use crate::mach::wire::Receiver;
 
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    windows,
+    target_os = "freebsd",
+    target_os = "macos"
+))]
 mod sources;
-/// Only Linux and the BSDs have the host objects these filters are built on,
+/// Only these have the host objects these filters are built on,
 /// so elsewhere they stay refused.
-#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "freebsd",
+    target_os = "macos"
+)))]
 mod sources {
     use super::Kevent;
     use std::ffi::c_int;
@@ -75,18 +85,33 @@ const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
 /// Answered by `sources`, which only Linux and the BSDs have.
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    not(any(
+        target_os = "linux",
+        windows,
+        target_os = "freebsd",
+        target_os = "macos"
+    )),
     allow(dead_code)
 )]
 const EVFILT_VNODE: i16 = -4;
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    not(any(
+        target_os = "linux",
+        windows,
+        target_os = "freebsd",
+        target_os = "macos"
+    )),
     allow(dead_code)
 )]
 const EVFILT_PROC: i16 = -5;
 const EVFILT_SIGNAL: i16 = -6;
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")),
+    not(any(
+        target_os = "linux",
+        windows,
+        target_os = "freebsd",
+        target_os = "macos"
+    )),
     allow(dead_code)
 )]
 const EVFILT_TIMER: i16 = -7;
@@ -110,9 +135,9 @@ const NOTE_TRIGGER: u32 = 0x0100_0000;
 
 /// The `EVFILT_SOCK` conditions, from `<sys/event.h>`. Only a host whose
 /// backend observes them reads the ones `kevent` itself does not.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 const NOTE_READCLOSED: u32 = 0x0000_0002;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 const NOTE_WRITECLOSED: u32 = 0x0000_0004;
 const NOTE_CONNECTED: u32 = 0x0000_0800;
 const NOTE_DISCONNECTED: u32 = 0x0000_1000;
@@ -341,7 +366,12 @@ trait ReadinessBackend: Sized {
 
 /// The portable reconstruction of a readiness set. It remains the complete
 /// implementation on hosts with neither epoll nor a Darwin kqueue.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 struct PollBackend {
     /// Private rather than the guest's descriptor: a duplicate keeps the queue
     /// alive after the guest closes the number it was created under.
@@ -350,7 +380,12 @@ struct PollBackend {
     levels: Mutex<HashMap<c_int, i16>>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 impl Drop for PollBackend {
     fn drop(&mut self) {
         forget_waker(self.wake);
@@ -358,7 +393,12 @@ impl Drop for PollBackend {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 impl ReadinessBackend for PollBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -455,7 +495,7 @@ impl ReadinessBackend for PollBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 struct EpollBackend {
     epoll: c_int,
     /// A second epoll holding the `EPOLLET` entries, itself watched by
@@ -468,7 +508,7 @@ struct EpollBackend {
     poll_only: Mutex<HashMap<c_int, i16>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Drop for EpollBackend {
     fn drop(&mut self) {
         // This is the private wakeup descriptor, never the guest-visible
@@ -481,7 +521,7 @@ impl Drop for EpollBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl EpollBackend {
     const WAKE_TOKEN: u64 = u64::MAX;
     /// The token `edge` itself is registered in `epoll` under.
@@ -541,7 +581,7 @@ impl EpollBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl ReadinessBackend for EpollBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -743,7 +783,7 @@ impl ReadinessBackend for EpollBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl EpollBackend {
     fn wait_epoll(
         &self,
@@ -799,7 +839,7 @@ impl EpollBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn epoll_revents(events: u32) -> i16 {
     ((events & libc::EPOLLIN as u32 != 0) as i16 * libc::POLLIN)
         | ((events & libc::EPOLLOUT as u32 != 0) as i16 * libc::POLLOUT)
@@ -1199,11 +1239,16 @@ impl ReadinessBackend for KqueueBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 type SelectedBackend = EpollBackend;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 type SelectedBackend = KqueueBackend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 type SelectedBackend = PollBackend;
 
 fn queues() -> &'static Mutex<HashMap<c_int, Arc<Mutex<Queue<SelectedBackend>>>>> {
@@ -2340,7 +2385,12 @@ mod tests {
         assert_eq!(got[0].data, 5, "five bytes are waiting");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "freebsd"
+    ))]
     #[test]
     fn queue_descriptor_is_readable_when_a_watched_descriptor_is_ready() {
         let queue = kqueue();
@@ -2391,10 +2441,15 @@ mod tests {
     }
 
     /// epoll refuses regular files, so Linux answers them with `poll`.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "freebsd"
+    ))]
     #[test]
     fn a_regular_file_is_reported_readable() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
 
         let queue = kqueue();
         let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/src/kqueue.rs"))
@@ -2584,6 +2639,21 @@ mod tests {
         (n, got[0])
     }
 
+    /// Sends this process `host`, delivered before this returns.
+    fn send_self(host: c_int) {
+        // A macOS queue sees what is sent to the process, never to one thread.
+        // Elsewhere the handler does the counting, and only a signal to this
+        // thread is sure to have run it by now.
+        // SAFETY: the caller has made sure the signal is harmless.
+        unsafe {
+            if cfg!(target_os = "macos") {
+                libc::kill(libc::getpid(), host);
+            } else {
+                libc::pthread_kill(libc::pthread_self(), host);
+            }
+        }
+    }
+
     /// A signal whose default action is to do nothing is still reported, with
     /// the number of deliveries since the last report.
     #[test]
@@ -2599,11 +2669,8 @@ mod tests {
         };
         assert_eq!(collect(queue, Some(&add)).0, 0, "nothing delivered yet");
         let host = crate::signal::signal_to_host(SIGWINCH).expect("a host signal");
-        // SAFETY: a signal this process takes by default as a no-op.
-        unsafe {
-            libc::pthread_kill(libc::pthread_self(), host);
-            libc::pthread_kill(libc::pthread_self(), host);
-        }
+        send_self(host);
+        send_self(host);
         let (n, event) = collect(queue, None);
         assert_eq!(n, 1);
         assert_eq!(event.ident, SIGWINCH as usize);
@@ -2631,8 +2698,7 @@ mod tests {
             ..Kevent::default()
         };
         assert_eq!(collect(queue, Some(&change)).0, 0);
-        // SAFETY: ignored, so this returns.
-        unsafe { libc::pthread_kill(libc::pthread_self(), host) };
+        send_self(host);
         let (n, event) = collect(queue, None);
         assert_eq!((n, event.data), (1, 1));
 
@@ -2653,8 +2719,8 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     #[test]
     fn a_signal_event_reports_a_signal_blocked_in_every_thread() {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        use std::os::unix::process::CommandExt;
+        use libc::os::fd::{FromRawFd, OwnedFd};
+        use libc::os::process::CommandExt;
         let host =
             crate::signal::signal_to_host(crate::signal::signum::SIGHUP).expect("a host signal");
         let (report_read, report_write) = pipe();
@@ -2729,6 +2795,7 @@ mod tests {
 
     /// `SIGCHLD`, which is what `opend` watches: a child exiting is reported.
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn a_signal_event_reports_a_child_exiting() {
         use crate::signal::signum::SIGCHLD;
         let queue = kqueue();
@@ -2770,22 +2837,25 @@ mod tests {
     const STOPS: isize = 2;
 
     /// Marks the process running [`stop_watcher_child`].
+    #[cfg(not(windows))]
     const STOP_WATCHER: &str = "ROSEMARY_KQUEUE_TEST_STOP_WATCHER";
 
     /// Where [`stop_watcher_child`] reports: stderr, which the test harness
     /// leaves alone when nothing fails.
+    #[cfg(not(windows))]
     const STOP_WATCHER_REPORT: c_int = libc::STDERR_FILENO;
 
     /// A watched stop signal still stops the process, and the watch survives
     /// the stop: a job-control shell sees every ^Z, not only the first.
+    #[cfg(not(windows))]
     #[test]
     #[cfg_attr(
         target_os = "freebsd",
         ignore = "FreeBSD discards stop signals without job control; run from a job-control shell"
     )]
     fn a_signal_event_sees_every_stop_of_a_default_stop_signal() {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        use std::os::unix::process::CommandExt;
+        use libc::os::fd::{FromRawFd, OwnedFd};
+        use libc::os::process::CommandExt;
         let host =
             crate::signal::signal_to_host(crate::signal::signum::SIGTSTP).expect("a host signal");
         let (report_read, report_write) = pipe();
@@ -2823,6 +2893,7 @@ mod tests {
 
     /// The watcher for the test above, in a process of its own: it reports
     /// once ready and once per event, and exits with the number of stops seen.
+    #[cfg(not(windows))]
     #[test]
     fn stop_watcher_child() {
         if std::env::var_os(STOP_WATCHER).is_none() {
@@ -3219,12 +3290,12 @@ mod tests {
 
     /// Netty's registration: the peer's half of a connection closing, which
     /// is reported once per condition even without `EV_CLEAR`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_socket_event_reports_each_closing_condition_once() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         const NOTE_CONNRESET: u32 = 0x1;
-        let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (local, peer) = libc::os::net::UnixStream::pair().unwrap();
         let queue = kqueue();
         let add = Kevent {
             ident: local.as_raw_fd() as usize,
@@ -3257,7 +3328,7 @@ mod tests {
 
     /// Netty registers a client socket before it connects; this host reports
     /// such a socket hung up, and Darwin reports nothing.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_socket_that_never_connected_is_not_disconnected() {
         // SAFETY: a TCP socket of this test's own making.
@@ -3602,10 +3673,10 @@ mod tests {
 
     /// epoll refuses edges on a regular file, and the refused `EV_CLEAR`
     /// must not take the level registration it would have replaced with it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_refused_change_leaves_the_registration_it_would_replace() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
 
         let queue = Descriptor(kqueue());
         let file = std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/src/kqueue.rs"))
@@ -3774,7 +3845,20 @@ mod tests {
             ext: [0, 500],
             ..Kevent64::default()
         };
-        assert_eq!(kevent64_one(queue.0, &[timer], 0).0, 0);
+        // No room for an event: the timer may well have fired already.
+        // SAFETY: one change and no events.
+        let n = unsafe {
+            kevent64(
+                queue.0,
+                &raw const timer,
+                1,
+                std::ptr::null_mut(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(n, 0);
         let limit = libc::timespec {
             tv_sec: 2,
             tv_nsec: 0,
@@ -3793,10 +3877,9 @@ mod tests {
             )
         };
         assert_eq!(n, 1);
-        assert_eq!(
-            (event.ident, event.filter, event.data),
-            (2, EVFILT_TIMER, 1)
-        );
+        assert_eq!((event.ident, event.filter), (2, EVFILT_TIMER));
+        // Darwin counts every interval that passed before the event was read.
+        assert!(event.data >= 1);
         let remove = Kevent64 {
             flags: EV_DELETE,
             ..timer

@@ -14,7 +14,7 @@ pub(super) unsafe extern "C" fn set_purgeable_state(_receiver: Id, _sel: Sel, _s
 
 unsafe extern "C" fn buffer_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a buffer of this crate's.
-    crate::device_of_gpu(unsafe { object::body::<Buffer>(receiver) }.gpu)
+    crate::device_of_gpu(unsafe { object::body_ref::<Buffer>(receiver) }.gpu)
 }
 
 unsafe extern "C" fn texture_device(receiver: Id, _sel: Sel) -> Id {
@@ -24,12 +24,12 @@ unsafe extern "C" fn texture_device(receiver: Id, _sel: Sel) -> Id {
 
 pub(super) unsafe extern "C" fn buffer_allocated_size(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.inner.length
+    unsafe { object::body_ref::<Buffer>(receiver) }.inner.length
 }
 
 pub(super) unsafe extern "C" fn buffer_resource_options(receiver: Id, _sel: Sel) -> u64 {
     // SAFETY: a buffer of this crate's.
-    unsafe { object::body::<Buffer>(receiver) }.options
+    unsafe { object::body_ref::<Buffer>(receiver) }.options
 }
 
 pub(super) unsafe extern "C" fn texture_allocated_size(receiver: Id, _sel: Sel) -> u64 {
@@ -79,7 +79,8 @@ pub(super) fn install_texture(class: &'static objc::class::Class) {
         "parentTexture" => crate::nil, c"@16@0:8";
         "rootResource" => crate::nil, c"@16@0:8";
         "buffer" => crate::nil, c"@16@0:8";
-        "iosurface" => crate::nil, c"^{__IOSurface=}16@0:8";
+        "iosurface" => surface::texture_surface, c"^{__IOSurface=}16@0:8";
+        "iosurfacePlane" => surface::texture_surface_plane, c"Q16@0:8";
         "parentRelativeLevel" => crate::zero, c"Q16@0:8";
         "parentRelativeSlice" => crate::zero, c"Q16@0:8";
     });

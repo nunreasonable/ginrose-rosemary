@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 mod capture;
 mod converter;
@@ -28,7 +28,7 @@ pub fn trace(what: std::fmt::Arguments<'_>, status: i32) {
     trace::say(what, status);
 }
 
-use stream::{Format, sdl_spec};
+use stream::{Format, Stream, sdl_spec};
 
 /// `AudioComponentDescription`, which is five four-byte fields.
 #[repr(C)]
@@ -177,7 +177,9 @@ pub struct Unit {
     /// `kAudioUnitProperty_SetRenderCallback` gave them.
     callback: Option<render::Callback>,
     /// SDL's stream, once `AudioUnitInitialize` has opened the device.
-    stream: sdl3::AudioStream,
+    stream: Option<Arc<Stream>>,
+    /// Detached streams still held by a callback or another stop.
+    draining: Vec<Weak<Stream>>,
     running: bool,
     /// Frames pulled so far, which is the `mSampleTime` a guest integrates.
     rendered: u64,
@@ -199,16 +201,15 @@ pub struct Unit {
     /// `kAudioOutputUnitProperty_SetInputCallback`.
     pub(crate) input_callback: Option<render::Callback>,
     /// The recording stream, and the last slice it recorded.
-    pub(crate) capture: sdl3::AudioStream,
+    pub(crate) capture: Option<Arc<Stream>>,
     pub(crate) captured: Vec<u8>,
     pub(crate) recorded: u64,
     /// Buffers for an element 1 render whose list brought none.
     pub(crate) lent: Vec<u8>,
 }
 
-// SAFETY: `stream` is SDL's own handle, used only through `sdl3::audio`, and the
-// callback is a host-callable pointer this runtime was handed. Both are behind
-// the mutex below.
+// SAFETY: the callback is a host-callable pointer this runtime was handed, and
+// is behind the mutex below.
 unsafe impl Send for Unit {}
 
 /// Every instance handed out, by the handle the guest holds - the address of
@@ -313,7 +314,8 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         phase: 0.0,
         format: Format::default(),
         callback: None,
-        stream: std::ptr::null_mut(),
+        stream: None,
+        draining: Vec::new(),
         running: false,
         rendered: 0,
         playback: true,
@@ -321,7 +323,7 @@ pub unsafe extern "C" fn AudioComponentInstanceNew(
         device: hal::OUTPUT_DEVICE,
         capture_format: None,
         input_callback: None,
-        capture: std::ptr::null_mut(),
+        capture: None,
         captured: Vec::new(),
         recorded: 0,
         lent: Vec::new(),
@@ -352,26 +354,31 @@ pub unsafe extern "C" fn AudioComponentInstanceDispose(handle: *mut c_void) -> i
         return foreign::status(c"AudioComponentInstanceDispose", handle)
             .unwrap_or(INVALID_COMPONENT);
     };
-    // SAFETY: `close` owns the streams and leaves none behind.
-    unsafe { close(&unit) };
+    pause_streams(&unit, true);
     SUCCESS
 }
 
-/// Close both of a unit's streams. The recording stream is destroyed after the
-/// lock is released, as [`capture::destroy`] requires.
-///
-/// # Safety
-///
-/// As [`stream::close`].
-unsafe fn close(unit: &Mutex<Unit>) {
-    let capture = {
+/// SDL waits for callbacks that take the unit lock. Pause outside it, keeping
+/// detached streams visible to concurrent callers until the callbacks return.
+fn pause_streams(unit: &Mutex<Unit>, close: bool) {
+    let (streams, draining) = {
         let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the caller's obligation.
-        unsafe { stream::close(&mut unit) };
-        std::mem::replace(&mut unit.capture, std::ptr::null_mut())
+        unit.running = false;
+        let draining: Vec<_> = unit.draining.iter().filter_map(Weak::upgrade).collect();
+        let streams = if close {
+            let streams = [unit.stream.take(), unit.capture.take()];
+            unit.draining.retain(|stream| stream.strong_count() != 0);
+            unit.draining
+                .extend(streams.iter().flatten().map(Arc::downgrade));
+            streams
+        } else {
+            [unit.stream.clone(), unit.capture.clone()]
+        };
+        (streams, draining)
     };
-    // SAFETY: taken out of the unit, with its lock released.
-    unsafe { capture::destroy(capture) };
+    for stream in streams.into_iter().flatten().chain(draining) {
+        stream.pause();
+    }
 }
 
 /// `OSStatus AudioUnitInitialize(AudioUnit)`: open the device.
@@ -389,7 +396,7 @@ pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
     if unit.kind != Kind::Output {
         return SUCCESS;
     }
-    if !unit.stream.is_null() || !unit.capture.is_null() {
+    if unit.stream.is_some() || unit.capture.is_some() {
         return SUCCESS;
     }
     if !unit.playback {
@@ -415,6 +422,12 @@ pub unsafe extern "C" fn AudioUnitInitialize(handle: *mut c_void) -> i32 {
     );
     if status == SUCCESS && unit.recording {
         status = capture::open(&mut unit, handle);
+        if status != SUCCESS {
+            // A retry must reopen both streams. Destroy SDL streams outside the lock.
+            let playback = unit.stream.take();
+            drop(unit);
+            drop(playback);
+        }
     }
     status
 }
@@ -424,8 +437,7 @@ pub unsafe extern "C" fn AudioUnitUninitialize(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioUnitUninitialize", handle).unwrap_or(INVALID_COMPONENT);
     };
-    // SAFETY: as `AudioComponentInstanceDispose`.
-    unsafe { close(&unit) };
+    pause_streams(&unit, true);
     SUCCESS
 }
 
@@ -442,15 +454,15 @@ pub unsafe extern "C" fn AudioOutputUnitStart(handle: *mut c_void) -> i32 {
         unit.running = true;
         return SUCCESS;
     }
-    if unit.stream.is_null() && unit.capture.is_null() {
+    if unit.stream.is_none() && unit.capture.is_none() {
         return UNINITIALIZED;
     }
     unit.running = true;
-    for stream in [unit.stream, unit.capture] {
-        if !stream.is_null() {
-            // SAFETY: a stream this crate opened.
-            unsafe { sdl3::audio::resume(stream) };
-        }
+    let streams = [unit.stream.clone(), unit.capture.clone()];
+    // Outside the lock, for the reason `pause_streams` gives.
+    drop(unit);
+    for stream in streams.into_iter().flatten() {
+        stream.resume();
     }
     trace::say(format_args!("start"), SUCCESS);
     SUCCESS
@@ -461,20 +473,7 @@ pub unsafe extern "C" fn AudioOutputUnitStop(handle: *mut c_void) -> i32 {
     let Some(unit) = unit_for(handle) else {
         return foreign::status(c"AudioOutputUnitStop", handle).unwrap_or(INVALID_COMPONENT);
     };
-    let capture = {
-        let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-        if !unit.stream.is_null() {
-            // SAFETY: a stream this crate opened.
-            unsafe { sdl3::audio::pause(unit.stream) };
-        }
-        unit.running = false;
-        unit.capture
-    };
-    // Outside the lock, for the reason `close` gives.
-    if !capture.is_null() {
-        // SAFETY: a stream this crate opened.
-        unsafe { sdl3::audio::pause(capture) };
-    }
+    pause_streams(&unit, false);
     SUCCESS
 }
 
@@ -483,22 +482,10 @@ pub unsafe extern "C" fn AudioOutputUnitStop(handle: *mut c_void) -> i32 {
 /// It must be the *same* clock `mach_absolute_time` is, because a program
 /// compares an `AudioTimeStamp`'s `mHostTime` against one it read from Mach -
 /// scheduling a sound "half a second from now" is exactly that subtraction.
-/// `darwin::mach` answers `CLOCK_MONOTONIC` nanoseconds off Darwin and reports
-/// a 1/1 timebase, so this reads the same clock and
-/// [`AudioConvertHostTimeToNanos`] is the identity.
+/// Its timebase is reported as 1/1, so [`AudioConvertHostTimeToNanos`] is the
+/// identity.
 pub(crate) fn host_time() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `clock_gettime` writes the `timespec` it is given and nothing
-    // else.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-        return 0;
-    }
-    (now.tv_sec as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(now.tv_nsec as u64)
+    darwin::mach::absolute_time_nanos()
 }
 
 /// `UInt64 AudioGetCurrentHostTime(void)`
@@ -553,7 +540,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         // SAFETY: the caller's obligation, as this function's.
         return unsafe { render::render_into_list(handle as usize, format, frames as usize, list) };
     }
-    if bus == capture::ELEMENT && !unit.capture.is_null() {
+    if bus == capture::ELEMENT && unit.capture.is_some() {
         // SAFETY: the caller's obligation, as this function's.
         return unsafe { capture::render(&mut unit, frames, list) };
     }
@@ -564,13 +551,7 @@ pub unsafe extern "C" fn AudioUnitRender(
         return UNINITIALIZED;
     };
     let now = match timestamp.is_null() {
-        true => render::TimeStamp {
-            sample_time: unit.rendered as f64,
-            host_time: host_time(),
-            rate_scalar: 1.0,
-            flags: 1 | 2,
-            ..render::TimeStamp::default()
-        },
+        true => render::TimeStamp::now(unit.rendered as f64),
         false => unsafe { *timestamp },
     };
     let mut action = 0u32;
@@ -848,12 +829,18 @@ exports::exports! {
         "AudioHardwareUnload" => hal::AudioHardwareUnload,
         "AudioHardwareGetPropertyInfo" => hal::AudioHardwareGetPropertyInfo,
         "AudioHardwareGetProperty" => hal::AudioHardwareGetProperty,
+        "AudioHardwareRemovePropertyListener" => hal::AudioHardwareRemovePropertyListener,
         "AudioHardwareAddPropertyListener" => hal::AudioHardwareAddPropertyListener,
         "AudioDeviceGetPropertyInfo" => hal::AudioDeviceGetPropertyInfo,
         "AudioDeviceGetProperty" => hal::AudioDeviceGetProperty,
         "AudioDeviceSetProperty" => hal::AudioDeviceSetProperty,
         "AudioDeviceCreateIOProcID" => hal::AudioDeviceCreateIOProcID,
         "AudioDeviceDestroyIOProcID" => hal::AudioDeviceDestroyIOProcID,
+        "AudioDeviceDuck" => hal::AudioDeviceDuck,
+        "AudioHardwareCreateAggregateDevice" => hal::AudioHardwareCreateAggregateDevice,
+        "AudioHardwareDestroyAggregateDevice" => hal::AudioHardwareDestroyAggregateDevice,
+        "AudioHardwareCreateProcessTap" => hal::AudioHardwareCreateProcessTap,
+        "AudioHardwareDestroyProcessTap" => hal::AudioHardwareDestroyProcessTap,
         "AudioDeviceStart" => hal::AudioDeviceStart,
         "AudioDeviceStop" => hal::AudioDeviceStop,
         "AudioConverterNew" => converter::AudioConverterNew,

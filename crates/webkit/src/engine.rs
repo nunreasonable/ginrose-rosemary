@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -6,6 +8,7 @@ use objc::object::Id;
 
 use crate::compositor::{Composition, Compositor};
 use crate::gtk::{self, Api, Ptr};
+pub use crate::guest::{responds, string, text_of, tracing, warn_once};
 
 pub struct Engine {
     pub api: &'static Api,
@@ -134,6 +137,184 @@ fn start() -> Result<Engine, String> {
     })
 }
 
+/// WebKit and GTK can both probe graphics drivers on a small app fiber.
+pub(crate) fn with_large_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
+    // musl lacks the ucontext functions needed to switch stacks.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if !pthread_stack_has_room() {
+        return with_stack(f);
+    }
+    Ok(f())
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// Match the host main thread's usual stack allowance.
+const HOST_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct StackMapping {
+    base: *mut libc::c_void,
+    len: usize,
+    stack: *mut libc::c_void,
+    stack_len: usize,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl StackMapping {
+    fn new() -> std::io::Result<Self> {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let guard = page as usize;
+        let stack_len = HOST_STACK_SIZE.next_multiple_of(guard);
+        let len = guard + stack_len;
+        // SAFETY: an anonymous reservation owned by this value.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the stack is the writable part of our reservation.
+        // The lower page remains guarded.
+        let stack = unsafe { base.cast::<u8>().add(guard).cast() };
+        if unsafe { libc::mprotect(stack, stack_len, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::munmap(base, len) };
+            return Err(error);
+        }
+        Ok(Self {
+            base,
+            len,
+            stack,
+            stack_len,
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for StackMapping {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the mapping.
+        unsafe { libc::munmap(self.base, self.len) };
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct StackTask {
+    invoke: unsafe fn(*mut libc::c_void),
+    context: *mut libc::c_void,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+thread_local! {
+    static STACK_TASK: Cell<*mut StackTask> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" fn run_stack_task() {
+    let task = STACK_TASK.with(Cell::get);
+    if task.is_null() {
+        std::process::abort();
+    }
+    // SAFETY: `with_stack` publishes a live task until this context returns.
+    unsafe { ((*task).invoke)((*task).context) };
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct StackCall<'a, T> {
+    f: Option<Box<dyn FnOnce() -> T + 'a>>,
+    result: std::mem::MaybeUninit<Result<T, Box<dyn std::any::Any + Send>>>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn invoke_stack_call<T>(context: *mut libc::c_void) {
+    // SAFETY: `context` points to the live `StackCall` in `with_stack`.
+    let call = unsafe { &mut *context.cast::<StackCall<'_, T>>() };
+    let f = call.f.take().expect("stack task runs once");
+    call.result
+        .write(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn with_stack<T>(f: impl FnOnce() -> T) -> std::io::Result<T> {
+    use std::mem::MaybeUninit;
+
+    let stack = StackMapping::new()?;
+    let mut caller = MaybeUninit::<libc::ucontext_t>::zeroed();
+    let mut callee = MaybeUninit::<libc::ucontext_t>::zeroed();
+    // SAFETY: `getcontext` initializes the context used as the new stack's template.
+    if unsafe { libc::getcontext(callee.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: initialized above; the stack mapping and caller context outlive the switch.
+    unsafe {
+        let callee = callee.assume_init_mut();
+        callee.uc_stack.ss_sp = stack.stack;
+        callee.uc_stack.ss_size = stack.stack_len;
+        callee.uc_stack.ss_flags = 0;
+        callee.uc_link = caller.as_mut_ptr();
+        libc::makecontext(callee, run_stack_task, 0);
+    }
+
+    let mut call: StackCall<'_, T> = StackCall {
+        f: Some(Box::new(f)),
+        result: MaybeUninit::uninit(),
+    };
+    let mut task = StackTask {
+        invoke: invoke_stack_call::<T>,
+        context: (&mut call as *mut StackCall<'_, T>).cast(),
+    };
+    let previous = STACK_TASK.with(|active| active.replace(&mut task));
+    // SAFETY: `caller` is filled before `callee` returns through `uc_link`.
+    let result = unsafe { libc::swapcontext(caller.as_mut_ptr(), callee.as_ptr()) };
+    STACK_TASK.with(|active| active.set(previous));
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the task returned through `uc_link`, after writing its result.
+    match unsafe { call.result.assume_init_read() } {
+        Ok(value) => Ok(value),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn pthread_stack_has_room() -> bool {
+    use std::mem::MaybeUninit;
+
+    let mut attr = MaybeUninit::<libc::pthread_attr_t>::uninit();
+    // SAFETY: `pthread_getattr_np` initializes `attr` on success.
+    if unsafe { libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: the successful call above initialized it.
+    let mut attr = unsafe { attr.assume_init() };
+    let (mut base, mut size) = (std::ptr::null_mut(), 0);
+    // SAFETY: `attr` is initialized and both out-pointers are valid.
+    let result = unsafe { libc::pthread_attr_getstack(&attr, &mut base, &mut size) };
+    // SAFETY: `attr` was initialized by `pthread_getattr_np` and is no longer used.
+    unsafe { libc::pthread_attr_destroy(&mut attr) };
+    if result != 0 {
+        return false;
+    }
+    let base = base as usize;
+    let Some(end) = base.checked_add(size) else {
+        return false;
+    };
+    let marker = 0u8;
+    let here = std::ptr::addr_of!(marker) as usize;
+    (base..end).contains(&here) && here - base >= HOST_STACK_SIZE
+}
+
 /// The app ID of the Flatpak sandbox this process runs in, if it runs in one.
 fn flatpak_app_id() -> Option<String> {
     let info = std::fs::read_to_string(FLATPAK_INFO).ok()?;
@@ -190,20 +371,6 @@ fn wake() {
     corefoundation::runloop::main().wake();
 }
 
-pub fn warn_once(message: &str) {
-    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-    if !warned.iter().any(|seen| seen == message) {
-        eprintln!("rosemary: webkit: {message}");
-        warned.push(message.to_string());
-    }
-}
-
-pub fn tracing() -> bool {
-    static TRACE: OnceLock<bool> = OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var_os("ROSEMARY_TRACE_WEBKIT").is_some())
-}
-
 thread_local! {
     static DEFERRED: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
 }
@@ -237,6 +404,73 @@ fn pump() {
     crate::web_view::tick(engine);
     restore_guest_gl(engine.api);
     objc::arc::pool_pop(pool);
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod stack_tests {
+    use super::*;
+
+    #[inline(never)]
+    fn stack_marker() -> usize {
+        let marker = 0u8;
+        std::ptr::addr_of!(marker) as usize
+    }
+
+    #[test]
+    fn stack_switch_uses_the_same_thread_and_restores_the_caller() {
+        let thread = unsafe { libc::pthread_self() };
+        let caller_stack = stack_marker();
+        let result = with_stack(|| {
+            assert_eq!(unsafe { libc::pthread_self() }, thread);
+            assert_ne!(stack_marker(), caller_stack);
+            42
+        })
+        .expect("switch stack");
+        assert_eq!(result, 42);
+        assert_eq!(stack_marker(), caller_stack);
+    }
+
+    #[test]
+    fn stack_switch_resumes_panics_on_the_callers_stack() {
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_stack::<()>(|| panic!("test panic")).expect("switch stack");
+        }));
+        assert!(panic.is_err());
+    }
+
+    #[test]
+    fn large_stack_switches_again_when_called_from_a_fiber() {
+        let caller = unsafe { libc::pthread_self() };
+        let result = with_stack(|| {
+            let outer = stack_marker();
+            with_large_stack(|| {
+                assert_ne!(stack_marker(), outer);
+                assert_eq!(unsafe { libc::pthread_self() }, caller);
+                42
+            })
+            .expect("switch to a larger stack")
+        })
+        .expect("switch to a fiber");
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn large_stack_switches_from_a_small_pthread_stack() {
+        let thread = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let caller = unsafe { libc::pthread_self() };
+                let outer = stack_marker();
+                with_large_stack(|| {
+                    assert_ne!(stack_marker(), outer);
+                    assert_eq!(unsafe { libc::pthread_self() }, caller);
+                })
+                .expect("switch to a larger stack");
+                assert_eq!(stack_marker(), outer);
+            })
+            .expect("start a small-stack thread");
+        thread.join().expect("small-stack thread");
+    }
 }
 
 /// GTK and the embedded compositor bind EGL directly, bypassing SDL's TLS.
@@ -356,38 +590,6 @@ pub fn host_block<T>(invoke: *const c_void, context: T) -> Id {
         descriptor,
         context,
     })) as *mut HostBlock<T> as Id
-}
-
-/// Whether `object` answers `selector`, asked the way a caller would ask, so
-/// that a proxy's forwarding is honoured.
-pub fn responds(object: Id, selector: &str) -> bool {
-    if object.is_null() {
-        return false;
-    }
-    // SAFETY: a live object; `-respondsToSelector:` is `BOOL (id, SEL, SEL)`.
-    unsafe {
-        let send: unsafe extern "C" fn(Id, objc::sel::Sel, objc::sel::Sel) -> u8 =
-            std::mem::transmute(objc::msg::entry());
-        send(
-            object,
-            objc::sel::get("respondsToSelector:"),
-            objc::sel::get(selector),
-        ) != 0
-    }
-}
-
-/// An autoreleased string.
-pub fn string(text: &str) -> Id {
-    objc::arc::autorelease(foundation::string::from_str(text))
-}
-
-/// A string object's text, or empty for nil.
-pub fn text_of(string: Id) -> String {
-    if string.is_null() {
-        return String::new();
-    }
-    // SAFETY: null or a string object, which every caller passes.
-    String::from_utf8_lossy(&unsafe { foundation::string::bytes(string) }).into_owned()
 }
 
 /// Release a GObject reference held as an address.

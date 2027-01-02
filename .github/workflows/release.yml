@@ -43,13 +43,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The store, WebKitGTK's closure included, needs more than a stock
-      # runner leaves free.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
@@ -231,9 +224,21 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # macOS archives; macos.yml can also be run on its own.
+  build-macos:
+    name: package (macOS)
+    needs: launcher
+    uses: ./.github/workflows/macos.yml
+    # For the Cachix token.
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
   release:
     name: release
-    needs: [build, build-freebsd]
+    needs: [build, build-freebsd, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -392,6 +392,32 @@ unsafe extern "C" fn value_for_key_path(receiver: Id, _sel: Sel, path: Id) -> Id
         })
 }
 
+/// `-dictionaryWithValuesForKeys:`: `-valueForKey:` for each, `NSNull` for nil.
+unsafe extern "C" fn dictionary_with_values_for_keys(receiver: Id, _sel: Sel, keys: Id) -> Id {
+    use corefoundation::base::CFTypeRef;
+    // SAFETY: an `NSArray` of strings, or nil.
+    let keys = unsafe { crate::collections::elements_of(keys) }.unwrap_or_default();
+    let pairs: Vec<(CFTypeRef, CFTypeRef)> = keys
+        .into_iter()
+        .map(|key| {
+            // SAFETY: the key is an `NSString`.
+            let value = send_value_for_key(receiver, &unsafe { crate::string::bytes(key as Id) });
+            match value.is_null() {
+                true => (key, crate::value::null_object() as CFTypeRef),
+                false => (key, value as CFTypeRef),
+            }
+        })
+        .collect();
+    let dictionary = corefoundation::collections::new_dictionary(
+        &pairs,
+        corefoundation::callbacks::Policy::from_key_callbacks(),
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a dictionary this call just created.
+    unsafe { corefoundation::api::CFAutorelease(dictionary) as Id }
+}
+
 /// `-setValue:forKeyPath:`: `-setValue:forKey:` on what the path's head leads to.
 unsafe extern "C" fn set_value_for_key_path(receiver: Id, _sel: Sel, value: Id, path: Id) {
     // SAFETY: the path is an `NSString`.
@@ -560,16 +586,40 @@ pub fn accepts(class: &'static Class, key: &str) -> bool {
     ivar_for(class, key).is_some_and(|i| Shape::of(i.types().to_bytes()).is_some())
 }
 
+/// `-setValuesForKeysWithDictionary:`, a null standing for nil.
+unsafe extern "C" fn set_values_for_keys(receiver: Id, _sel: Sel, values: Id) {
+    let null = objc::class::lookup(c"NSNull");
+    // SAFETY: a dictionary or nil.
+    for (key, value) in unsafe { crate::pairs_of(values) }.unwrap_or_default() {
+        // SAFETY: a live value.
+        let is_null =
+            null.is_some_and(|null| unsafe { corefoundation::base::is_kind_of(value, null) });
+        let value = if is_null { std::ptr::null() } else { value };
+        // SAFETY: `void (id, SEL, id, id)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+            f(
+                receiver,
+                objc::sel::get("setValue:forKey:"),
+                value as Id,
+                key as Id,
+            );
+        }
+    }
+}
+
 pub(crate) fn install() {
     let nsobject = objc::class::lookup(c"NSObject").expect("the runtime's own NSObject");
     methods!(nsobject, {
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
+        "setValuesForKeysWithDictionary:" => set_values_for_keys, c"v24@0:8@16";
         "setNilValueForKey:" => set_nil_value_for_key, c"v24@0:8@16";
         "valueForKey:" => value_for_key, c"@24@0:8@16";
         "valueForUndefinedKey:" => value_for_undefined_key, c"@24@0:8@16";
         "setValue:forUndefinedKey:" => set_value_for_undefined_key, c"v32@0:8@16@24";
         "setValue:forKeyPath:" => set_value_for_key_path, c"v32@0:8@16@24";
-        "valueForKeyPath:" => value_for_key_path, c"@24@0:8@16"
+        "valueForKeyPath:" => value_for_key_path, c"@24@0:8@16";
+        "dictionaryWithValuesForKeys:" => dictionary_with_values_for_keys, c"@24@0:8@16"
     });
 }
 
@@ -599,6 +649,36 @@ mod tests {
         assert_eq!(unsafe { crate::string::bytes(value) }, b"profile");
         objc::arc::release(key);
         objc::arc::release(object);
+    }
+
+    #[test]
+    fn values_for_keys_hold_null_where_there_is_none() {
+        use corefoundation::base::CFTypeRef;
+        crate::bootstrap();
+        let policy = corefoundation::callbacks::Policy::from_type_callbacks;
+        let [held, missing, value] = ["held", "missing", "value"].map(crate::string::from_str);
+        let source = corefoundation::collections::new_dictionary(
+            &[(held as CFTypeRef, value as CFTypeRef)],
+            corefoundation::callbacks::Policy::from_key_callbacks(),
+            policy(),
+            false,
+        );
+        let keys = corefoundation::collections::new_array(
+            &[held as CFTypeRef, missing as CFTypeRef],
+            policy(),
+            false,
+        );
+        // SAFETY: a dictionary and an array of strings this test made.
+        unsafe {
+            let values = dictionary_with_values_for_keys(
+                source as Id,
+                objc::sel::get("dictionaryWithValuesForKeys:"),
+                keys as Id,
+            ) as CFTypeRef;
+            let get = |key: Id| corefoundation::api::CFDictionaryGetValue(values, key as CFTypeRef);
+            assert_eq!(get(held) as Id, value);
+            assert_eq!(get(missing) as Id, crate::value::null_object());
+        }
     }
 
     #[test]

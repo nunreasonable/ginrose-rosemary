@@ -79,22 +79,6 @@ fn pointer_auth_is_inert() -> bool {
     false
 }
 
-/// Whether the native backend can run this slice - the same question the
-/// loader will ask when it selects one.
-///
-/// A matching instruction set is not on its own enough, because the code is
-/// still Darwin's: it reads its thread-specific data straight out of the
-/// thread pointer register. [`darwin::tls::can_enter_darwin`] is what says the
-/// host can give it that array, and it is the narrower of the two conditions.
-/// On aarch64 Linux Darwin arm64 code reads `TPIDRRO_EL0`, which Linux does
-/// not let userspace write, so it holds only with Rosemary's kernel module
-/// loaded; without it a universal Mach-O takes its x86-64 slice instead.
-pub fn runnable(slice: &machish::fat::Slice) -> bool {
-    darwin::tls::can_enter_darwin()
-        && slice.cputype == HostSpec::CPU_TYPE
-        && HOST_SPEC.accepts_subtype(slice.cpusubtype)
-}
-
 /// A program of the host's own architecture, mapped executable and called directly.
 pub struct Native {
     report: LinkReport,
@@ -204,10 +188,7 @@ impl Native {
             false => providers.push(&host),
         }
 
-        darwin::sysctl::set_guest_arch(match cfg!(target_arch = "aarch64") {
-            true => darwin::sysctl::GuestArch::Arm64,
-            false => darwin::sysctl::GuestArch::X86_64,
-        });
+        darwin::sysctl::set_guest_arch(super::Engine::Native.arch());
         darwin::cpu::set_runs_host_instructions(true);
         // The guest's instructions run on this CPU, so its raw syscalls would
         // reach the host kernel under Darwin's numbering.
@@ -218,6 +199,8 @@ impl Native {
         }
 
         let mut loader = Loader::new(HOST_SPEC);
+        crate::dyld::set_program(path);
+        loader.locate_with(crate::dyld::library_file);
         loader.insert_libraries(crate::dyld::inserted_libraries(&bytes, HOST_SPEC));
         let mut report = loader
             .link_with(
@@ -334,6 +317,7 @@ impl Execution for Native {
     }
 
     fn prepare(&self) -> Result<(), VmError> {
+        darwin::pthread::register_current();
         #[cfg(target_os = "macos")]
         crate::gui::install();
         if crate::frameworks::using_builtin() {
@@ -376,7 +360,7 @@ impl Execution for Native {
             // return, so this guard deliberately lives until `exit` ends the
             // process.
             let _darwin = darwin::tls::DarwinThread::enter();
-            darwin::pthread::set_main_stack(self.stack.range());
+            darwin::pthread::set_stack(self.stack.range());
             // SAFETY: the loader mapped `entry` from a host-architecture image,
             // and `GuestStack` owns the aligned, writable frame at `sp`.
             unsafe { enter_unix_thread(entry, sp) }
@@ -537,7 +521,10 @@ unsafe fn invalidate_icache(start: *mut u8, len: usize) {
         }
         unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, len) };
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows runs this on x86-64 alone, which sees its own writes.
+    #[cfg(windows)]
+    let _ = (start, len);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         unsafe extern "C" {
             fn __clear_cache(start: *mut core::ffi::c_char, end: *mut core::ffi::c_char);

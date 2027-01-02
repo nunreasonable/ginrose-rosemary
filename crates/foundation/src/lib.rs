@@ -16,6 +16,7 @@ mod cf_attributed_string;
 pub mod characterset;
 mod constant;
 pub mod cookies;
+mod date_symbols;
 pub mod decimal;
 pub mod defaults;
 mod define;
@@ -30,6 +31,7 @@ pub mod geometry;
 pub mod indexpath;
 pub mod indexset;
 pub mod json;
+pub mod keyedarchiver;
 pub mod kvc;
 pub mod kvo;
 pub mod locale;
@@ -98,8 +100,10 @@ pub fn bootstrap() {
         bundle::class::install();
         filemanager::install();
         exception::install();
+        keyedarchiver::install();
         locale::install();
         formatter::install();
+        date_symbols::install();
         timer::install();
         timezone::install();
         thread::install();
@@ -271,12 +275,15 @@ pub const CLASSES: &[&str] = &[
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
+    "NSURLQueryItem",
     "NSHTTPCookie",
     "NSHTTPCookieStorage",
     "NSUserDefaults",
     "NSMutableString",
     "NSArray",
     "NSMutableArray",
+    "NSConstantArray",
+    "NSConstantDictionary",
     // CoreFoundation's, as on macOS, where a read stream is toll-free bridged.
     "NSStream",
     "NSInputStream",
@@ -293,6 +300,8 @@ pub const CLASSES: &[&str] = &[
     "NSCompoundPredicate",
     "NSSortDescriptor",
     "NSPropertyListSerialization",
+    "NSKeyedArchiver",
+    "NSKeyedUnarchiver",
     "NSUUID",
     "NSProxy",
     "NSValueTransformer",
@@ -433,6 +442,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSFileHandleNotificationFileHandleItem",
         "NSFileHandleNotificationFileHandleItem",
     ),
+    ("_NSGregorianCalendar", "gregorian"),
     ("_NSCalendarIdentifierGregorian", "gregorian"),
     ("_NSCalendarIdentifierISO8601", "iso8601"),
     ("_NSURLIsWritableKey", "NSURLIsWritableKey"),
@@ -477,6 +487,9 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSHTTPCookieName", "Name"),
     ("_NSHTTPCookieOriginURL", "OriginURL"),
     ("_NSHTTPCookiePath", "Path"),
+    ("_NSHTTPCookieSameSiteLax", "lax"),
+    ("_NSHTTPCookieSameSitePolicy", "SameSite"),
+    ("_NSHTTPCookieSameSiteStrict", "strict"),
     ("_NSHTTPCookieSecure", "Secure"),
     ("_NSHTTPCookieValue", "Value"),
     ("_NSHTTPCookieVersion", "Version"),
@@ -517,6 +530,25 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "NSUserActivityTypeBrowsingWeb",
     ),
     ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
+    // Archiving, errors and proxies.
+    ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
+    ("_NSKeyedArchiveRootObjectKey", "root"),
+    (
+        "_kCFProxyTypeAutoConfigurationJavaScript",
+        "kCFProxyTypeAutoConfigurationJavaScript",
+    ),
+    (
+        "_kCFProxyAutoConfigurationURLKey",
+        "kCFProxyAutoConfigurationURLKey",
+    ),
+    (
+        "_kCFProxyAutoConfigurationJavaScriptKey",
+        "kCFProxyAutoConfigurationJavaScriptKey",
+    ),
+    (
+        "_kCFProxyTypeAutoConfigurationURL",
+        "kCFProxyTypeAutoConfigurationURL",
+    ),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[
@@ -528,8 +560,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     thread::DID_BECOME_SINGLE_THREADED,
     thread::WILL_EXIT,
     // Observed by a program that waits on its tasks and pipes. Nothing posts
-    // them yet: `NSTask` does not watch for exits and `NSFileHandle` has no
-    // background reads.
+    // them yet: `NSTask` collects its child without announcing it and
+    // `NSFileHandle` has no background reads.
     "NSTaskDidTerminateNotification",
     "NSFileHandleReadToEndOfFileCompletionNotification",
     "NSFileHandleConnectionAcceptedNotification",

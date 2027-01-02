@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 
 use crate::cxxlib::Flavor;
+use crate::exec::{Engine, with_spec};
 use darwin::library;
 use machish::exports::{ExportTable, ExportValue};
 use machish::image::DependencyKind;
@@ -15,7 +16,6 @@ use machish::memory::{MmapSpace, Regions};
 use machish::report::{ImageReport, LinkReport};
 use machish::resolve::SyntheticDylib;
 use machish::spec::MachSpec;
-use machish::spec::arch::X86_64;
 
 use crate::program::{AddrMap, HostProviders, ImportSite};
 
@@ -160,10 +160,7 @@ impl LinkedExports {
 
     /// As [`LinkedExports::parse`], for the backend now running.
     fn parse_for_engine(bytes: &[u8]) -> Option<Self> {
-        match crate::exec::active()?.engine() {
-            crate::exec::Engine::Native => Self::parse(bytes, crate::exec::native::HOST_SPEC),
-            crate::exec::Engine::Emulated => Self::parse(bytes, X86_64),
-        }
+        with_spec!(crate::exec::active()?.engine(), spec => Self::parse(bytes, spec))
     }
 }
 
@@ -744,11 +741,11 @@ fn launch_dependency_named(path: &str) -> Option<u64> {
     if let Some(image) = images.iter().find(|i| i.path == path) {
         return Some(image.header);
     }
-    let wanted = std::fs::canonicalize(path).ok()?;
+    let wanted = libc::os::fs::canonicalize(path).ok()?;
     let canonical = CANONICAL.get_or_init(|| {
         images
             .iter()
-            .map(|i| std::fs::canonicalize(&i.path).ok())
+            .map(|i| libc::os::fs::canonicalize(&i.path).ok())
             .collect()
     });
     let index = canonical.iter().position(|c| c.as_ref() == Some(&wanted))?;
@@ -794,12 +791,15 @@ pub fn set_executable_header(va: u64) {
     if let Some(version) = machish::image::sdk_version(header) {
         darwin::images::set_program_sdk(version);
     }
+    if let Some(version) = machish::image::min_os_version(header) {
+        darwin::images::set_program_min_os(version);
+    }
 }
 
 /// Record where the guest executable came from, and where it landed.
 pub fn set_executable_path(path: &str, slide: u64) {
     // Symlinks kept, as `Layout::enclosing` keeps them.
-    let absolute = std::path::absolute(path)
+    let absolute = libc::os::fs::absolute(path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path.to_string());
     *EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((absolute, slide));
@@ -810,7 +810,7 @@ fn names_main_executable(path: &str) -> bool {
     let Some(executable) = executable_host_path() else {
         return false;
     };
-    let canonical = |path: &str| std::fs::canonicalize(path).ok();
+    let canonical = |path: &str| libc::os::fs::canonicalize(path).ok();
     resolve_path(path)
         .and_then(|resolved| canonical(&resolved))
         .is_some_and(|resolved| canonical(&executable) == Some(resolved))
@@ -919,7 +919,7 @@ pub fn import_at(va: u64) -> Option<&'static ImportSite> {
     if !heard_of(&IMPORT_FILTER, va) {
         return None;
     }
-    find(|i| i.imports.get(&va))
+    find(|i| i.imports.get(&va)).filter(|site| !site.binding.through_slot)
 }
 
 /// The import of any dynamically loaded image that *resolved to* `host`.
@@ -1049,8 +1049,18 @@ pub fn loaded() -> usize {
     IMAGE_COUNT.load(Ordering::Acquire)
 }
 
+/// The backend running this process, or the one about to: only the emulated backend
+/// loads a program before it is published.
+fn running_engine() -> Engine {
+    crate::exec::active().map_or(Engine::Emulated(crate::guest::arch()), |e| e.engine())
+}
+
 /// Load `path` as a guest image, or return the handle it already has.
 pub fn open(path: &str) -> std::result::Result<u64, String> {
+    crate::siginfo::outside_host_call(|| open_locked(path))
+}
+
+fn open_locked(path: &str) -> std::result::Result<u64, String> {
     // A library this runtime *is* has no file, so this has to come before
     // anything that looks for one. See [`synthetic`].
     if let Some(library) = synthetic::find(path) {
@@ -1070,20 +1080,15 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
     }
 
     let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    match crate::exec::active().map(|exec| exec.engine()) {
-        Some(crate::exec::Engine::Native) => open_with(
-            &resolved,
-            bytes,
-            crate::exec::native::HOST_SPEC,
-            crate::cxxlib::HOST,
-        ),
-        Some(crate::exec::Engine::Emulated) => {
-            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel)?;
-            crate::aot::profile::note_dlopen(&resolved);
-            Ok(handle)
-        }
-        None => Err("no execution backend is active".to_string()),
+    let engine = crate::exec::active()
+        .ok_or("no execution backend is active")?
+        .engine();
+    let flavor = engine.arch().into();
+    let handle = with_spec!(engine, spec => open_with(&resolved, bytes, spec, flavor))?;
+    if engine != Engine::Native {
+        crate::aot::profile::note_dlopen(&resolved);
     }
+    Ok(handle)
 }
 
 /// Load the real images `library` re-exports that nothing has loaded yet, as
@@ -1110,14 +1115,18 @@ fn open_reexports(library: &synthetic::Library) {
 /// no Objective-C realization, `+load`, add-image callback or initializer.
 ///
 /// For `rosemary aot`, which compiles the images a run `dlopen`ed and must see them
-/// placed and bound as a run would.
+/// placed and bound as a run would. `path` is an [`Image::path`] a run recorded,
+/// which is the host's.
 pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, String> {
-    let resolved = resolve_path(path).ok_or_else(|| format!("no such file: {path}"))?;
+    let resolved = libc::os::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| format!("no such file: {path}"))?;
     if let Some(image) = find(|i| (i.path == resolved).then_some(i)) {
         return Ok(image);
     }
     let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    link(&resolved, bytes, X86_64, Flavor::Intel)
+    let arch = crate::guest::arch();
+    with_spec!(Engine::Emulated(arch), spec => link(&resolved, bytes, spec, arch.into()))
 }
 
 /// Give `darwin::images` this loader's answers, which is how `CFBundle` and the
@@ -1132,7 +1141,17 @@ pub fn install_image_hooks() {
         },
         symbol: lookup,
         image_path,
+        finish_reading,
     });
+}
+
+/// Parse the exports that are otherwise read from the launch's images when
+/// first asked for: `dyld` has them in memory, whatever a sandbox closes.
+fn finish_reading() {
+    main_exports();
+    for image in PROGRAM_IMAGES.get().into_iter().flatten() {
+        image.parsed();
+    }
 }
 
 /// The host path of the guest image `addr` is in, the main executable included.
@@ -1192,7 +1211,7 @@ fn open_with<S: MachSpec + 'static>(
 
     // A loaded image's thread-locals are its own, and nothing else registers
     // them.
-    let engine = crate::exec::active().map_or(crate::exec::Engine::Emulated, |e| e.engine());
+    let engine = running_engine();
     crate::tls::register(&leaked.report, engine);
 
     // Before any of this image's code runs, and after it is findable. Asked of
@@ -1238,7 +1257,9 @@ fn link<S: MachSpec + 'static>(
 
     // The emulated backend keeps anonymous images, which it recompiles rather
     // than runs.
-    let mut memory = MmapSpace::new().file_backed(spec.natively_executable());
+    let mut memory = MmapSpace::new()
+        .file_backed(spec.natively_executable())
+        .granularity(starnix::system::protection_granule());
     // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
     let mut source = crate::cxxlib::source(flavor);
     let hosts = HostProviders::new();
@@ -1257,6 +1278,7 @@ fn link<S: MachSpec + 'static>(
     extra.push(&program as &dyn machish::resolve::SymbolProvider);
     extra.push(&loaded as &dyn machish::resolve::SymbolProvider);
     let mut loader = Loader::new(spec);
+    loader.locate_with(library_file);
     // `@executable_path` is the program's directory, not the plugin's, and the
     // program's rpaths are searched after the plugin's own: a Qt plugin whose
     // one rpath names nothing finds its framework through the executable's.
@@ -1529,16 +1551,17 @@ fn unload(image: &'static Image) {
     }
 }
 
-/// Every `__mod_term_func` of the image, as dyld runs them: the image itself
-/// before the libraries linked with it, each one's in reverse.
+/// Every `__mod_term_func` of the image, as dyld runs them: in the reverse of
+/// the order its initializers ran.
 fn run_terminators(image: &'static Image) {
     let Some(exec) = crate::exec::active() else {
         return;
     };
     let terminators = image
         .report
-        .images
-        .iter()
+        .initialization_order()
+        .into_iter()
+        .rev()
         .flat_map(|i| i.terminators.iter().rev().copied());
     for term in terminators {
         if let Err(e) = exec.call(term, &[]) {
@@ -1618,12 +1641,12 @@ fn run_initializers(image: &'static Image) -> std::result::Result<(), String> {
     let Some(exec) = crate::exec::active() else {
         return Err("no execution backend is active".to_string());
     };
+    load_host_frameworks(&image.report);
     let (argc, argv, envp, apple) = exec.main_args();
     let initializers: Vec<u64> = image
         .report
-        .images
-        .iter()
-        .rev()
+        .initialization_order()
+        .into_iter()
         .flat_map(|i| i.initializers.iter().copied())
         .collect();
     exec.expect_calls(&initializers);
@@ -1641,8 +1664,46 @@ fn search_path(var: &str, name: &str) -> Vec<String> {
     value
         .split(':')
         .filter(|dir| !dir.is_empty())
-        .map(|dir| format!("{}/{name}", dir.trim_end_matches('/')))
+        .map(|dir| library_file(&format!("{}/{name}", dir.trim_end_matches('/'))))
         .collect()
+}
+
+/// The directory of the program this process runs, in the host spellings a
+/// library beside it may be named by.
+static PROGRAM_DIRECTORY: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Name the program about to be linked, whose own libraries [`library_file`]
+/// then finds.
+pub fn set_program(path: &str) {
+    let given = std::path::PathBuf::from(path);
+    let directories = [libc::os::fs::canonicalize(&given).ok(), Some(given)];
+    let parents = directories
+        .into_iter()
+        .flatten()
+        .filter_map(|file| Some(file.parent()?.to_path_buf()))
+        .filter(|directory| directory.is_absolute());
+    // The first program is the only one: a guest's `execve` is a new process.
+    let _ = PROGRAM_DIRECTORY.set(parents.collect());
+}
+
+/// Whether the host path `path` is of a file beside the program.
+fn beside_program(path: &str) -> bool {
+    PROGRAM_DIRECTORY.get().is_some_and(|all| {
+        all.iter()
+            .any(|dir| std::path::Path::new(path).starts_with(dir))
+    })
+}
+
+/// The host file a guest means by `path`.
+///
+/// Under a prefix the path as given is another file, the host user's own. Two
+/// kinds keep it: the OS's libraries, which the providers know by name, and
+/// those beside a program run from outside the prefix, which were linked there.
+pub fn library_file(path: &str) -> String {
+    match machish::install_name::is_system_path(path) || beside_program(path) {
+        true => path.to_string(),
+        false => prefix::ns::host_path(path).to_string_lossy().into_owned(),
+    }
 }
 
 pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
@@ -1650,14 +1711,27 @@ pub fn inserted_libraries<S: machish::spec::MachSpec + 'static>(
     spec: S,
 ) -> Vec<String> {
     let host = std::env::var("ROSEMARY_DYLD_INSERT_LIBRARIES").ok();
-    let guest = darwin::guest_env_var("DYLD_INSERT_LIBRARIES");
-    let requested: Vec<String> = host
+    // Under the native libc the guest's environment is this process's, whose
+    // DYLD_INSERT_LIBRARIES the host's dyld has already loaded into Rosemary:
+    // it stops a process whose inserted library has no slice for it. Inserting
+    // the guest's slice too would load a universal library twice, as with
+    // Steam's overlay.
+    let guest = darwin::libc_backend::using_builtin()
+        .then(|| darwin::guest_env_var("DYLD_INSERT_LIBRARIES"))
+        .flatten();
+    // dyld separates entries with colons only: a path may contain spaces.
+    let entries = |list: Option<String>| -> Vec<String> {
+        list.iter()
+            .flat_map(|list| list.split(':'))
+            .filter(|lib| !lib.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // The loader locates both as the guest's paths.
+    let requested: Vec<String> = entries(host)
         .iter()
-        .chain(guest.iter())
-        // dyld separates entries with colons only: a path may contain spaces.
-        .flat_map(|list| list.split(':'))
-        .filter(|lib| !lib.is_empty())
-        .map(str::to_string)
+        .map(|lib| guest_spelling(lib))
+        .chain(entries(guest))
         .collect();
     if requested.is_empty() {
         return requested;
@@ -1725,7 +1799,7 @@ fn resolve_path(path: &str) -> Option<String> {
         // ordinary candidates - the order the host's own loader uses.
         let name = path.rsplit('/').next().unwrap_or(path);
         candidates.extend(search_path("DYLD_LIBRARY_PATH", name));
-        candidates.push(path.to_string());
+        candidates.push(library_file(path));
         if !path.starts_with('/')
             && let Some(dir) = loader_dir
         {
@@ -1749,38 +1823,35 @@ fn resolve_path(path: &str) -> Option<String> {
         candidates.extend(search_path("DYLD_FALLBACK_LIBRARY_PATH", name));
     }
 
-    // Each candidate is a path the *guest* named, so the prefix's spelling of it
-    // is tried before the path as given. Both, and in that order: a prefix holds
-    // the Darwin userland a guest asks for, and the runtime's own libraries -
-    // the Steam bridge, a dylib beside the executable - are on the host beside
-    // it. See `docs/prefixes.md`.
     candidates
         .into_iter()
-        .flat_map(|c| [prefix::ns::host_path(&c), std::path::PathBuf::from(c)])
-        .filter_map(|c| std::fs::canonicalize(&c).ok())
+        .map(|c| match machish::install_name::is_system_path(&c) {
+            // No provider has it, so it is the prefix's copy that is wanted.
+            true => prefix::ns::host_path(&c),
+            false => std::path::PathBuf::from(c),
+        })
+        .filter_map(|c| starnix::fs::resolve(&c).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .next()
 }
 
-/// The `LC_RPATH` entries of the image at `path`, for `@rpath` expansion.
+fn rpath_directory(entry: &str) -> String {
+    match entry.starts_with('/') {
+        true => library_file(entry),
+        false => entry.to_string(),
+    }
+}
+
+/// The `LC_RPATH` entries of the image at `path`, for `@rpath` expansion, with
+/// the absolute ones located.
 fn rpaths_of(path: &str) -> Vec<String> {
     let Ok(bytes) = machish::Bytes::map(path) else {
         return Vec::new();
     };
-    match crate::exec::active().map(|exec| exec.engine()) {
-        Some(crate::exec::Engine::Native) => {
-            let Ok(object) = MachObject::parse_any(&bytes, crate::exec::native::HOST_SPEC) else {
-                return Vec::new();
-            };
-            object.rpaths().map(str::to_string).collect()
-        }
-        _ => {
-            let Ok(object) = MachObject::parse_any(&bytes, X86_64) else {
-                return Vec::new();
-            };
-            object.rpaths().map(str::to_string).collect()
-        }
-    }
+    with_spec!(running_engine(), spec => match MachObject::parse_any(&bytes, spec) {
+        Ok(object) => object.rpaths().map(rpath_directory).collect(),
+        Err(_) => Vec::new(),
+    })
 }
 
 /// Darwin's pseudo-handles, from `<dlfcn.h>`.
@@ -1837,14 +1908,19 @@ fn lookup_from(handle: u64, name: &str, caller: Option<Scope>) -> Option<u64> {
 
 /// `name` behind `handle`, a library the host's loader opened as `path`.
 fn native_lookup(handle: u64, name: &str, path: String) -> Option<u64> {
+    let find = |name: &str| {
+        let c = CString::new(name).ok()?;
+        // SAFETY: a handle the host's loader holds open, and a null-terminated name.
+        let found = unsafe { libc::dlsym(handle as usize as *mut libc::c_void, c.as_ptr()) };
+        (!found.is_null()).then_some(found)
+    };
+    let found = match crate::guest::arch() {
+        crate::guest::Arch::X86_64 => find(name),
+        crate::guest::Arch::Arm64 => machish::resolve::current_flavour(name, find),
+    }?;
+    // Only for a library that links OpenGL, which the host's answer says.
     if crate::gl::owns(name) {
         return crate::gl::symbol(name).map(|addr| remember_native_symbol(addr, name, Some(path)));
-    }
-    let c = CString::new(name).ok()?;
-    // SAFETY: a handle the host's loader holds open, and a null-terminated name.
-    let found = unsafe { libc::dlsym(handle as usize as *mut libc::c_void, c.as_ptr()) };
-    if found.is_null() {
-        return None;
     }
     Some(remember_native_symbol(
         selected_native_symbol(found as usize as u64, name),
@@ -2187,6 +2263,7 @@ fn substituted_or(name: &str, darwin: fn(&str) -> Option<u64>) -> Option<u64> {
     // underscore and finds nothing, which turns every `@available` false.
     crate::shims::runtime::host_substitute(name)
         .or_else(|| crate::shims::openat::host_substitute(name))
+        .or_else(|| crate::shims::fill::host_substitute(name))
         .or_else(|| darwin(&format!("_{name}")))
 }
 
@@ -2372,11 +2449,36 @@ fn open_native(path: &str) -> Option<u64> {
     Some(handle)
 }
 
+/// Load the host frameworks the images of `report` link against, before any of
+/// their code runs, as dyld would. Binding loads only those a symbol is looked up
+/// in, and a framework's own initializers may have to come before another's first
+/// use: AppKit's give CoreText's objects their Objective-C classes.
+pub(crate) fn load_host_frameworks(report: &LinkReport) {
+    if !cfg!(target_os = "macos") || crate::frameworks::using_builtin() {
+        return;
+    }
+    let names = report.images.iter().flat_map(|i| &i.dependencies);
+    for name in names.filter(|n| crate::frameworks::is_system_framework_path(n)) {
+        // One this system no longer has was reported when its symbols were bound.
+        let _ = open_native(name);
+    }
+}
+
 /// Whether the guest may reach the host's own library at `path`. Every symbol
 /// behind a host handle is the host's, which is exactly what `darwin::strict`
 /// withdraws; a guest `dlopen("libstdc++.so.6")` must not undo it at run time.
+///
+/// Nor may a path only the prefix gives a meaning to: the host has another file
+/// there, or none. A relative one is a guest's file too, and the host's loader
+/// would map a second copy of it, bound to the host's libraries.
 fn host_may_serve(path: &str) -> bool {
+    let named_in_prefix = prefix::ns::current().is_some()
+        && path.contains('/')
+        && !path.starts_with('@')
+        && !machish::install_name::is_system_path(path)
+        && !beside_program(path);
     !darwin::strict::enabled()
+        && !named_in_prefix
         && !(crate::frameworks::no_host_frameworks()
             && crate::frameworks::is_host_framework_path(path))
 }
@@ -2588,7 +2690,7 @@ fn loaded_handle(path: &str) -> Option<u64> {
     let main = MAIN_HEADER.load(Ordering::Acquire);
     if main != 0
         && let Some((executable, _)) = EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
-        && std::fs::canonicalize(&executable).is_ok_and(|p| p.to_string_lossy() == resolved)
+        && libc::os::fs::canonicalize(&executable).is_ok_and(|p| p.to_string_lossy() == resolved)
     {
         return Some(main);
     }
@@ -3100,6 +3202,14 @@ pub(crate) mod entry {
         dyld_image_containing_address(va)
     }
 
+    /// `bool _dyld_bind_fully_image_containing_address(const void *)`
+    ///
+    /// Every slot is bound when its image loads. As in Apple's dyld, the answer
+    /// is true for any address, even one in no image.
+    pub extern "C" fn dyld_bind_fully_image_containing_address(_va: u64) -> bool {
+        true
+    }
+
     /// `const char *dyld_image_path_containing_address(const void *)`
     pub extern "C" fn dyld_image_path_containing_address(va: u64) -> u64 {
         super::with_guest_image_at(va, |_, _, path| super::path_cstr(path)).unwrap_or(0)
@@ -3467,7 +3577,18 @@ pub(crate) mod entry {
     }
 
     /// As the aarch64 `dlsym`: the return address is on top of the stack.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(windows)]
+    #[unsafe(naked)]
+    pub unsafe extern "C" fn dlsym() {
+        core::arch::naked_asm!(
+            "mov r8, [rsp]",
+            "jmp {from}",
+            from = sym dlsym_from,
+        )
+    }
+
+    /// As the aarch64 `dlsym`: the return address is on top of the stack.
+    #[cfg(not(any(target_arch = "aarch64", windows)))]
     #[unsafe(naked)]
     pub unsafe extern "C" fn dlsym() {
         core::arch::naked_asm!(
@@ -3497,7 +3618,7 @@ pub(crate) mod entry {
         // Emulated, this is reached from the import exit, so the guest's
         // return address is in its context rather than in a register.
         let caller = match crate::exec::active().map(|exec| exec.engine()) {
-            Some(crate::exec::Engine::Emulated) => {
+            Some(crate::exec::Engine::Emulated(_)) => {
                 crate::thunk::current().and_then(|vm| vm.import_return_address())
             }
             _ => Some(return_address),
@@ -3753,7 +3874,7 @@ pub(crate) mod entry {
 
 /// Every name [`provider`] defines, the library that really exports it, and
 /// the function it binds to.
-fn entries() -> [(&'static str, &'static str, *const ()); 34] {
+fn entries() -> [(&'static str, &'static str, *const ()); 35] {
     [
         (
             "_NSAddImage",
@@ -3819,6 +3940,11 @@ fn entries() -> [(&'static str, &'static str, *const ()); 34] {
             "__dyld_image_containing_address",
             library::DYLD,
             entry::dyld_image_containing_address as *const (),
+        ),
+        (
+            "__dyld_bind_fully_image_containing_address",
+            library::DYLD,
+            entry::dyld_bind_fully_image_containing_address as *const (),
         ),
         (
             "_dyld_image_path_containing_address",

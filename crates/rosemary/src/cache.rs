@@ -4,18 +4,17 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use machish::memory::Regions;
 
-use microlift::arch::x86_64::X86_64;
-use microlift::arch::x86_64::context::RegisterContext;
+use microlift::core::LifterConfig;
 use microlift::core::exit::ExitReason;
-use microlift::core::{LifterConfig, lift_to_code};
 
+use crate::guest::Guest;
 use crate::program::Program;
 use crate::vm::VmError;
 
 /// One lifted, compiled guest region
 pub use microlift::runtime::Translation;
 
-/// Enter `translation`, resuming at `ctx.rip`, and report how it left.
+/// Enter `translation`, resuming at `ctx`'s PC, and report how it left.
 ///
 /// A thin wrapper over [`microlift::runtime::enter`], which is where the sequence
 /// itself lives: the fields an entry owes a region, the call, and the chain of
@@ -25,10 +24,12 @@ pub use microlift::runtime::Translation;
 /// always counted or a profile stops comparing against older ones.
 ///
 /// The exits that *do* need the run loop must never be linked, and they are not.
-pub fn enter(translation: &Translation, ctx: &mut RegisterContext) -> ExitReason {
+#[inline]
+pub fn enter<C: Guest>(translation: &Translation, ctx: &mut C) -> ExitReason {
+    crate::jit::order_host_loads();
     // SAFETY: `translation` was compiled by this process's own `CodeCache` for this
-    // `RegisterContext` layout and this thread's table geometry, and every row
-    // reachable from `ctx.link_table` names code the cache keeps mapped for the life
+    // context's layout and this thread's table geometry, and every row
+    // reachable from its link table names code the cache keeps mapped for the life
     // of the process - see [`Published::retained`]. That is microlift's trust model,
     // and past the address compare lifted code checks none of it.
     let entered = unsafe {
@@ -619,6 +620,16 @@ impl CodeCache {
         }
     }
 
+    /// Lift `pc`, where a thread left replaced code, unless the replacement can be entered
+    /// there. At [`Tier::Final`]: only a loop that runs on leaves anywhere else, and it
+    /// would soon leave cheap code again.
+    pub fn lift_loop<M: Regions>(&self, program: &Program<M>, pc: u64) {
+        if self.lookup(pc).is_none() {
+            // The run loop reports what keeps it from being lifted.
+            let _ = self.lift_and_publish(program, pc, false, Tier::Final);
+        }
+    }
+
     /// Start lifting at [`Tier::Provisional`], now that something will call
     /// [`upgrade`](Self::upgrade). Off unless [`crate::jit::tiered`].
     pub fn start_tiering(&self) {
@@ -635,6 +646,13 @@ impl CodeCache {
         self.read().provisional.contains(&pc)
     }
 
+    /// The translation at `pc`, if it is still [`Tier::Provisional`].
+    pub fn provisional(&self, pc: u64) -> Option<Arc<Translation>> {
+        let published = self.read();
+        let provisional = published.provisional.contains(&pc);
+        provisional.then(|| published.cache.peek(pc).cloned())?
+    }
+
     /// Replace the [`Tier::Provisional`] translation lifted for `pc` with a
     /// [`Tier::Final`] one. Nothing happens if `pc` has none, or loses it while this
     /// compiles.
@@ -645,11 +663,15 @@ impl CodeCache {
     /// region to region, leaves the old code at its next entry to it: the old code is
     /// [superseded](microlift::runtime::Translation::supersede). It stays mapped, so a
     /// thread still inside it finishes there.
+    ///
+    /// An upgrade lifted from bytes the guest has rewritten since is dropped, never
+    /// published: the guest may already have run the new bytes, and nothing waits
+    /// for an upgrade.
     pub fn upgrade<M: Regions>(&self, program: &Program<M>, pc: u64) {
         if !self.is_provisional(pc) {
             return;
         }
-        let _ = self.lift_and_publish(program, pc, true, Tier::Final);
+        let _ = self.lift_and_publish(program, pc, false, Tier::Final);
     }
 
     /// Every lock this cache takes, held by the thread about to fork, in the order the
@@ -783,6 +805,7 @@ impl CodeCache {
         program: &Program<M>,
         pc: u64,
     ) -> Option<Arc<Translation>> {
+        let openings = crate::trampoline::openings();
         let cached = self.cached.read().unwrap_or_else(|e| e.into_inner());
         let (part, region) = cached.iter().find_map(|part| {
             // The thread mapping cold parts in the background was not forked.
@@ -834,6 +857,11 @@ impl CodeCache {
             crate::aot::profile::note_miss(program, pc);
         }
         let mut published = self.write();
+        // As in `lift_and_publish`.
+        if crate::trampoline::openings() != openings {
+            published.retained.push(Arc::new(translation));
+            return None;
+        }
         let (translation, unreachable) = published.cache.insert_displacing(translation);
         published.retained.push(Arc::clone(&translation));
         self.inserts.fetch_add(1, Ordering::Release);
@@ -855,6 +883,7 @@ impl CodeCache {
         last: bool,
         tier: Tier,
     ) -> Result<Option<(Arc<Translation>, Fresh)>, VmError> {
+        let openings = crate::trampoline::openings();
         let selecting = crate::stats::enabled().then(std::time::Instant::now);
         // A region always begins at the address it was made for, so its cache
         // key is `pc` and two entry points into one function are two keys.
@@ -865,7 +894,7 @@ impl CodeCache {
             crate::stats::record_select(selecting.elapsed());
         }
         let start = region.range.start;
-        let generated = crate::shims::vmmap::contains(start);
+        let generated = crate::shims::vmmap::contains(start) || crate::trampoline::is_open(start);
 
         // How long one region took to compile, when tracing. Not curiosity. A
         // big region is not slow in proportion to its size.
@@ -960,7 +989,15 @@ impl CodeCache {
         // Two threads that missed on the same address both compiled it. The loser is
         // displaced from microlift's map but not dropped - see [`Published::retained`].
         let mut published = self.write();
-        let replacing = tier == Tier::Final && published.provisional.remove(&pc);
+        // This may hold inline a call to a function opened to patching meanwhile.
+        if crate::trampoline::openings() != openings {
+            published.retained.push(Arc::new(translation));
+            drop(published);
+            return self.lift_and_publish(program, pc, last, tier);
+        }
+        // Removed only once this is sure to be published: what a stale upgrade
+        // would have replaced stays provisional.
+        let replacing = tier == Tier::Final && published.provisional.contains(&pc);
         if tier == Tier::Final && !replacing && published.cache.peek(pc).is_some() {
             // Published while this compiled - by an upgrade, or by a region that can
             // also be entered here - and what is published stays.
@@ -986,10 +1023,18 @@ impl CodeCache {
                 Some(snapshot)
             }
         };
+        let mut old = None;
+        if replacing {
+            published.provisional.remove(&pc);
+            // Unless a neighbour's code answers for `pc` by now.
+            let current = published.cache.peek(pc);
+            old = current.filter(|old| old.image_base == start).cloned();
+        }
         // The one call that matters: as well as making the translation findable, this
         // fills in every link cell whose target is already compiled, and every cell
         // *elsewhere* that has been waiting for one of these resume points.
-        let (translation, unreachable) = published.cache.insert_displacing(translation);
+        let (translation, unreachable) =
+            (published.cache).insert_replacing(translation, old.clone());
         published.retained.push(Arc::clone(&translation));
         if tier == Tier::Provisional {
             published.provisional.insert(pc);
@@ -998,6 +1043,11 @@ impl CodeCache {
         self.inserts.fetch_add(1, Ordering::Release);
         self.index
             .publish(&translation.resume_points, Arc::as_ptr(&translation));
+        for &pc in old.iter().flat_map(|old| &old.resume_points) {
+            if published.cache.peek(pc).is_none() {
+                self.index.retract(pc);
+            }
+        }
         // After the index answers with the replacement: a thread that caught up
         // before then would relink the old code and never be told again.
         let replaced: &[u64] = match replacing {
@@ -1034,7 +1084,8 @@ impl CodeCache {
         let mut published = self.write();
         let published = &mut *published;
         let mut retired = Vec::new();
-        for page in crate::smc::take_pending() {
+        let drain = crate::smc::take_pending();
+        for page in drain.pages() {
             let start = page.start();
             let Some(snaps) = published.snapshots.get_mut(&start) else {
                 continue;
@@ -1065,6 +1116,23 @@ impl CodeCache {
             crate::stats::record_retired(retired.len());
             crate::smc::retire(&retired);
         }
+        // Only now: until then a thread that skipped draining because the list
+        // was empty would enter what this is about to retire.
+        drop(drain);
+    }
+
+    /// Retire every translation, when something they all took for granted changed.
+    /// The calling thread must [break its links](crate::thread::break_links).
+    pub(crate) fn retire_all(&self) {
+        let mut published = self.write();
+        let retired = published.cache.invalidate_range(0, u64::MAX);
+        for &pc in &retired {
+            self.index.retract(pc);
+        }
+        published.provisional.clear();
+        published.snapshots.clear();
+        crate::stats::record_retired(retired.len());
+        crate::smc::retire(&retired);
     }
 
     /// An existing translation covering `pc`, if there is one.
@@ -1177,8 +1245,13 @@ fn compile_region(
     // so that does not retire the region.
     config.live_immediates = generated;
     config.supersedable = tier.supersedable();
+    // Splitting lifts and compiles much of a region several times over, for code that
+    // may run once.
+    if tier == Tier::Provisional {
+        config.direct_entries = None;
+    }
 
-    let lifted = lift_to_code::<X86_64>(bytes, region.range.start, config)?;
+    let lifted = crate::jit::lift_region(bytes, region.range.start, config)?;
     let lift_took = clock.map(|c| c.elapsed());
     let compiled = {
         // Compiling runs on a guest thread, whose `errno` is the guest's.

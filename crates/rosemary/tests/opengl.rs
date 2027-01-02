@@ -76,6 +76,7 @@ int main(int argc, char **argv) {
     CHECK(CGLGetCurrentContext() == NULL);
     NSWindow *window = [[NSWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, 64, 64) styleMask:0 backing:2 defer:NO];
+    if (argc > 3 && !strcmp(argv[3], "shown")) [window orderFront:nil];
     [first setView:[window contentView]];
     [first makeCurrentContext];
     CHECK(CGLGetCurrentContext() == first_handle);
@@ -212,7 +213,18 @@ fn run(mode: &str, engine: &str) {
     if std::env::var_os("ROSEMARY_GL_TEST_FIXTURE").is_none() && !common::can_build_x86_64() {
         skip!("cannot build Mach-O OpenGL fixture")
     }
+    if cfg!(windows) && !sdl3::available() {
+        skip!("no SDL3.dll")
+    }
     let path = fixture().expect("compile the OpenGL fixture");
+    // GLU is an image of the base, for one architecture.
+    let arch = match engine {
+        "--native" => std::env::consts::ARCH,
+        _ => "x86_64",
+    };
+    let Some(prefix) = common::prefix_with_base(arch) else {
+        skip!("no {arch} Darwin base is cached")
+    };
     let output = common::driver_command()
         .args([
             "run",
@@ -225,9 +237,11 @@ fn run(mode: &str, engine: &str) {
                 "nointerval"
             },
         ])
+        // Wine gives a window that is not shown nothing to draw into.
+        .args(cfg!(windows).then_some("shown"))
         .env("ROSEMARY_OBJC", "builtin")
         .env("ROSEMARY_BUNDLED", "1")
-        .env("ROSEMARY_PREFIX", "off")
+        .env("ROSEMARY_PREFIX", prefix)
         .env("ROSEMARY_LIBC", "builtin")
         .output()
         .unwrap();

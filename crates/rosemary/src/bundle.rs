@@ -43,6 +43,13 @@ pub fn executable(path: &Path) -> std::io::Result<PathBuf> {
     Ok(exe)
 }
 
+/// The `CFBundleIdentifier` of the bundle at `path`, if it is one.
+pub fn identifier(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path.join("Contents/Info.plist")).ok()?;
+    let info = foundation::plist::parse(&bytes).ok()?;
+    Some(info.get("CFBundleIdentifier")?.as_str()?.to_string())
+}
+
 /// The bundle a path is the main executable of: `<X>.app` for
 /// `<X>.app/Contents/MacOS/<exe>`.
 pub fn enclosing(exe: &Path) -> Option<PathBuf> {
@@ -69,7 +76,7 @@ pub fn remirror(guest: &Path) -> Option<PathBuf> {
         return None;
     }
     // Canonical first.
-    let guest = std::fs::canonicalize(guest).ok()?;
+    let guest = libc::os::fs::canonicalize(guest).ok()?;
     let app = enclosing(&guest)?;
     let host = std::env::current_exe().ok()?;
     let root = cache_dir()?.join(key(&app));
@@ -112,8 +119,8 @@ fn mirror(app: &Path, root: &Path, exe_name: &std::ffi::OsStr, host: &Path) -> O
 /// Replace this process with `exe`, keeping the arguments.
 #[cfg(target_os = "macos")]
 pub fn reexec(exe: &Path) -> std::io::Error {
+    use libc::os::ffi::OsStrExt;
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
 
     // SAFETY: `setenv` before any thread has been started; the strings are
     // NUL-terminated and copied by the call.
@@ -194,7 +201,7 @@ fn link_children(from: &Path, to: &Path, except: &[&str]) {
         if std::fs::symlink_metadata(&dest).is_ok() {
             continue;
         }
-        let _ = std::os::unix::fs::symlink(entry.path(), dest);
+        let _ = libc::os::fs::symlink(entry.path(), dest);
     }
 }
 
@@ -269,8 +276,8 @@ mod tests {
             assert_eq!(executable(&app).unwrap(), exe);
             assert_eq!(executable(&exe).unwrap(), exe);
             let link = dir.join("Linked.app");
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(&app, &link).unwrap();
+            let _ = libc::os::fs::remove_file(&link);
+            libc::os::fs::symlink(&app, &link).unwrap();
             assert_eq!(
                 executable(&link).unwrap(),
                 link.join("Contents/MacOS/Runner")

@@ -59,6 +59,32 @@ fn cpu_types(path: &Path) -> Option<Vec<i32>> {
     }
 }
 
+/// The type and creator codes of the bundle directory at `root`: `PkgInfo`'s,
+/// then `Info.plist`'s, then what the extension implies.
+fn package_info(root: &Path) -> ([u8; 4], [u8; 4]) {
+    const UNKNOWN: [u8; 4] = *b"????";
+    let packaged = std::fs::read(root.join("Contents/PkgInfo")).ok();
+    if let Some((kind, rest)) = packaged.as_deref().and_then(|p| p.split_first_chunk())
+        && let Some(creator) = rest.first_chunk()
+    {
+        return (*kind, *creator);
+    }
+    let layout = Layout::at(root);
+    let code = |key: &str| {
+        let text = layout.as_ref()?.info_string(key)?;
+        <[u8; 4]>::try_from(text.as_bytes()).ok()
+    };
+    let implied = match root.extension().and_then(|e| e.to_str()) {
+        Some("app") => *b"APPL",
+        Some("framework") => *b"FMWK",
+        _ => *b"BNDL",
+    };
+    (
+        code("CFBundlePackageType").unwrap_or(implied),
+        code("CFBundleSignature").unwrap_or(UNKNOWN),
+    )
+}
+
 /// A `.app` on disk, and what its `Info.plist` says.
 #[derive(Debug)]
 pub struct Layout {
@@ -167,7 +193,7 @@ impl Layout {
         // that does not exist. Symlinks are kept, as `_NSGetExecutablePath`
         // keeps them: a `.app` linked in from elsewhere looks for its data
         // beside the link, not beside its target.
-        let absolute = std::path::absolute(executable).ok();
+        let absolute = libc::os::fs::absolute(executable).ok();
         let executable = absolute.as_deref().unwrap_or(executable);
         let macos = executable.parent()?;
         if macos.file_name()? != "MacOS" {
@@ -201,7 +227,7 @@ impl Layout {
     /// `.bundle` with a resource beside its binary in `MacOS` has no other way
     /// to say which one it is.
     pub fn at(root: &Path) -> Option<Layout> {
-        let absolute = root.canonicalize().ok();
+        let absolute = libc::os::fs::canonicalize(root).ok();
         let root = absolute.as_deref().unwrap_or(root);
         let contents = root.join("Contents");
         if !contents.is_dir() {
@@ -496,6 +522,26 @@ impl Layout {
             .find(|p| p.exists())
     }
 
+    /// `-pathForResource:ofType:inDirectory:forLocalization:`: outside every
+    /// localization or in the one named, never in another.
+    pub fn resource_localized(
+        &self,
+        name: &str,
+        extension: &str,
+        directory: &str,
+        localization: &str,
+    ) -> Option<PathBuf> {
+        let leaf = match extension.is_empty() {
+            true => name.to_string(),
+            false => format!("{name}.{extension}"),
+        };
+        let localized = self.resources.join(format!("{localization}.lproj"));
+        [&self.resources, &localized]
+            .map(|root| root.join(directory).join(&leaf))
+            .into_iter()
+            .find(|path| path.exists())
+    }
+
     /// The main nib, if the `Info.plist` names one and it is there.
     ///
     /// `.nib` and `.storyboardc` are both directories in a modern bundle and a
@@ -788,6 +834,58 @@ pub mod cf {
             crate::objectify::object(&layout.info, "CFBundleCopyInfoDictionaryInDirectory");
         // A `Copy`: the caller owns a reference.
         objc::arc::retain(object)
+    }
+
+    /// The directory a file URL names, on this machine.
+    ///
+    /// # Safety
+    ///
+    /// `url` is a live `CFURL` or null.
+    unsafe fn directory_at(url: Id) -> Option<std::path::PathBuf> {
+        // SAFETY: the caller's guarantee.
+        let guest = unsafe { corefoundation::url::as_url(url as CFTypeRef) }?.file_path()?;
+        let host = super::opened(std::path::Path::new(&guest));
+        host.is_dir().then_some(host)
+    }
+
+    /// `CFDictionaryRef CFBundleCopyInfoDictionaryForURL(CFURLRef)`: a
+    /// directory's `Info.plist`, empty where it has none, or null for no
+    /// directory.
+    ///
+    /// FIXME (ACCURACY): the `__info_plist` section Apple reads from a plain
+    /// executable is not looked for.
+    unsafe extern "C" fn CFBundleCopyInfoDictionaryForURL(url: Id) -> Id {
+        // SAFETY: a `CFURL` or null.
+        let Some(host) = (unsafe { directory_at(url) }) else {
+            return std::ptr::null_mut();
+        };
+        let info = super::Layout::at(&host)
+            .map_or(super::Value::Dictionary(Default::default()), |l| l.info);
+        let object = crate::objectify::object(&info, "CFBundleCopyInfoDictionaryForURL");
+        // A `Copy`: the caller owns a reference.
+        objc::arc::retain(object)
+    }
+
+    /// `Boolean CFBundleGetPackageInfoInDirectory(CFURLRef, UInt32 *type,
+    /// UInt32 *creator)`: from `PkgInfo`, then `Info.plist`, then the
+    /// extension. False, with nothing written, for no directory.
+    unsafe extern "C" fn CFBundleGetPackageInfoInDirectory(
+        url: Id,
+        kind: *mut u32,
+        creator: *mut u32,
+    ) -> u8 {
+        // SAFETY: a `CFURL` or null.
+        let Some(host) = (unsafe { directory_at(url) }) else {
+            return 0;
+        };
+        let (found_kind, found_creator) = super::package_info(&host);
+        for (out, code) in [(kind, found_kind), (creator, found_creator)] {
+            if !out.is_null() {
+                // SAFETY: writable, per the caller.
+                unsafe { out.write(u32::from_be_bytes(code)) };
+            }
+        }
+        1
     }
 
     unsafe extern "C" fn CFBundleGetInfoDictionary(bundle: Id) -> Id {
@@ -1145,6 +1243,8 @@ pub mod cf {
             "CFBundleIsArchitectureLoadable" => CFBundleIsArchitectureLoadable,
             "CFBundleCreate" => CFBundleCreate,
             "CFBundleCopyInfoDictionaryInDirectory" => CFBundleCopyInfoDictionaryInDirectory,
+            "CFBundleCopyInfoDictionaryForURL" => CFBundleCopyInfoDictionaryForURL,
+            "CFBundleGetPackageInfoInDirectory" => CFBundleGetPackageInfoInDirectory,
             "CFBundleCreateBundlesFromDirectory" => CFBundleCreateBundlesFromDirectory,
             "CFBundleLoadExecutable" => CFBundleLoadExecutable,
             "CFBundleGetFunctionPointerForName" => CFBundleGetFunctionPointerForName,
@@ -1231,6 +1331,7 @@ mod tests {
     /// named after it, at the top level as a framework's is; one it does not
     /// know is no bundle at all.
     #[test]
+    #[cfg_attr(windows, ignore = "needs a prefix, where / is no drive")]
     fn a_provided_framework_is_a_bundle_with_its_executable_at_the_top() {
         darwin::images::install(darwin::images::Loader {
             virtual_directory: |path| {
@@ -1239,6 +1340,7 @@ mod tests {
             open: |_| None,
             symbol: |_, _| None,
             image_path: |_| None,
+            finish_reading: || {},
         });
         let layout =
             Layout::provided_framework("/System/Library/Frameworks/RosemaryProbe.framework/")
@@ -1274,9 +1376,35 @@ mod tests {
         assert_eq!(apple_framework("com.example.thing"), None);
     }
 
+    #[test]
+    fn package_info_prefers_pkginfo_then_the_plist_then_the_extension() {
+        let root = libc::os::fs::temp_dir().join("rosemary-bundle-package-info");
+        let _ = std::fs::remove_dir_all(&root);
+        let make = |name: &str, plist: Option<&str>, pkg: Option<&str>| {
+            let contents = root.join(name).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            for (file, text) in [("Info.plist", plist), ("PkgInfo", pkg)] {
+                if let Some(text) = text {
+                    std::fs::write(contents.join(file), text).unwrap();
+                }
+            }
+            package_info(&root.join(name))
+        };
+        let plist = r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>CFBundlePackageType</key><string>FMWK</string>
+            <key>CFBundleSignature</key><string>wxyz</string></dict></plist>"#;
+        assert_eq!(
+            make("both.app", Some(plist), Some("APPLabcd")),
+            (*b"APPL", *b"abcd")
+        );
+        assert_eq!(make("plist.app", Some(plist), None), (*b"FMWK", *b"wxyz"));
+        assert_eq!(make("bare.app", None, None), (*b"APPL", *b"????"));
+        assert_eq!(make("bare", None, None), (*b"BNDL", *b"????"));
+    }
+
     /// Build a bundle-shaped directory, since the claim is about shape.
     fn scratch(name: &str, info: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("rosemary-bundle-{name}"));
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-bundle-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         let app = root.join("Thing.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -1356,21 +1484,21 @@ mod tests {
 
     #[test]
     fn a_framework_version_directory_is_a_bundle_at_its_own_path() {
-        let root = std::env::temp_dir().join("rosemary-bundle-framework");
+        let root = libc::os::fs::temp_dir().join("rosemary-bundle-framework");
         let _ = std::fs::remove_dir_all(&root);
         let version = root.join("Thing.framework/Versions/1.0");
         std::fs::create_dir_all(version.join("Resources")).unwrap();
         std::fs::write(version.join("Resources/Info.plist"), INFO).unwrap();
         std::fs::write(version.join("Thing"), b"").unwrap();
-        std::os::unix::fs::symlink("1.0", root.join("Thing.framework/Versions/Current")).unwrap();
-        std::os::unix::fs::symlink(
+        libc::os::fs::symlink("1.0", root.join("Thing.framework/Versions/Current")).unwrap();
+        libc::os::fs::symlink(
             "Versions/Current/Resources",
             root.join("Thing.framework/Resources"),
         )
         .unwrap();
 
         let layout = Layout::at(&version).expect("a bundle");
-        assert_eq!(layout.root, version.canonicalize().unwrap());
+        assert_eq!(layout.root, libc::os::fs::canonicalize(&version).unwrap());
         assert_eq!(layout.executable, layout.root.join("Thing"));
         assert_eq!(layout.identifier(), Some("com.example.thing"));
         assert!(layout.resource("Info", "plist").is_some());
@@ -2096,6 +2224,33 @@ pub(crate) mod class {
         path(unsafe { layout_of(receiver) }.and_then(|b| b.resource_in(name, kind, directory)))
     }
 
+    unsafe extern "C" fn path_for_resource_localized(
+        receiver: Id,
+        sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        if localization.is_null() {
+            // SAFETY: the same arguments, but for the one that is nil.
+            return unsafe { path_for_resource_in_directory(receiver, sel, name, kind, directory) };
+        }
+        // SAFETY: each argument is an `NSString` or nil.
+        let texts =
+            [name, kind, directory, localization].map(|text| unsafe { crate::string::bytes(text) });
+        let [Ok(name), Ok(kind), Ok(directory), Ok(localization)] =
+            texts.each_ref().map(|text| std::str::from_utf8(text))
+        else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the receiver is an `NSBundle`.
+        path(
+            unsafe { layout_of(receiver) }
+                .and_then(|b| b.resource_localized(name, kind, directory, localization)),
+        )
+    }
+
     /// `-infoDictionary`: the whole `Info.plist` as objects.
     ///
     /// This was refused until `crate::objectify` existed, and the reason is
@@ -2147,6 +2302,7 @@ pub(crate) mod class {
             "pathForResource:ofType:" => path_for_resource, c"@32@0:8@16@24";
             "URLForResource:withExtension:" => url_for_resource, c"@32@0:8@16@24";
             "pathForResource:ofType:inDirectory:" => path_for_resource_in_directory, c"@40@0:8@16@24@32";
+            "pathForResource:ofType:inDirectory:forLocalization:" => path_for_resource_localized, c"@48@0:8@16@24@32@40";
             "infoDictionary" => info_dictionary, c"@16@0:8";
             "localizedInfoDictionary" => localized_info_dictionary, c"@16@0:8";
             "executableName" => executable_name, c"*16@0:8";

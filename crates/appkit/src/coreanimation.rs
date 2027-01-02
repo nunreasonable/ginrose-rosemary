@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use corefoundation::base::CFTypeRef;
 use foundation::geometry::{NSPoint, NSRect, NSSize};
@@ -224,8 +224,17 @@ struct Node {
     surface_snapshot: Option<iosurface::Snapshot>,
     surface_publication: Option<iosurface::Publication>,
     surface_retry: bool,
+    /// The GPU scene last showed the contents straight from the surface's
+    /// memory, so new ones need no snapshot.
+    shown_from_memory: bool,
     /// Pixels of `surface_snapshot` changed since the compositor last took damage.
     contents_delta: Vec<Rect>,
+    /// Names the picture in `surface_snapshot`, for a GPU source made of it.
+    gpu_picture: u64,
+    /// Since picture `.0`, the snapshot's pixels changed only within `.1`.
+    gpu_damage: Option<(u64, Rect)>,
+    /// The scene revision last handed out, the crop and the picture it showed.
+    gpu_published: Option<(u64, Rect, u64)>,
     gravity: Gravity,
     /// `contents` as premultiplied BGRA, for the kinds that are not already:
     /// the object it was made from, its width and height, and its pixels.
@@ -240,7 +249,20 @@ struct Node {
     masked_corners: u64,
     /// The contents' alpha is ignored and the layer is drawn opaque.
     contents_opaque: bool,
+    /// The part of the contents shown, in units of their size.
+    contents_rect: NSRect,
+    /// A `CATransformLayer`: opacity applies to each sublayer, not to a group.
+    transform_only: bool,
 }
+
+/// All of a layer's contents, as `-contentsRect` names it.
+const WHOLE_CONTENTS: NSRect = NSRect {
+    origin: NSPoint { x: 0.0, y: 0.0 },
+    size: NSSize {
+        width: 1.0,
+        height: 1.0,
+    },
+};
 
 impl Default for Node {
     fn default() -> Node {
@@ -265,7 +287,11 @@ impl Default for Node {
             surface_snapshot: None,
             surface_publication: None,
             surface_retry: false,
+            shown_from_memory: false,
             contents_delta: Vec::new(),
+            gpu_picture: 0,
+            gpu_damage: None,
+            gpu_published: None,
             gravity: Gravity::Resize,
             decoded: None,
             transform: transform3d::IDENTITY,
@@ -273,6 +299,8 @@ impl Default for Node {
             geometry_flipped: false,
             masked_corners: ALL_CORNERS,
             contents_opaque: false,
+            contents_rect: WHOLE_CONTENTS,
+            transform_only: false,
         }
     }
 }
@@ -366,6 +394,12 @@ pub(crate) fn scene_properties_below(layer: Id, ancestor: Id, now: f64) -> (bool
     scene_properties_below_excluding(layer, ancestor, now, &[])
 }
 
+/// `layer`'s own presented opacity, as [`scene_properties_below`] counts it.
+pub(crate) fn own_scene_opacity(layer: Id, now: f64) -> f32 {
+    let superlayer = read_node(layer, |node| node.map_or(0, |node| node.superlayer));
+    scene_properties_below(layer, superlayer as Id, now).1
+}
+
 pub(crate) fn scene_properties_below_excluding(
     layer: Id,
     ancestor: Id,
@@ -457,6 +491,11 @@ pub(crate) fn scene_has_rounded_masks_below(layer: Id, ancestor: Id) -> bool {
 /// scene snapshots the boolean on its mutator thread, not on the GPU worker.
 pub(crate) fn scene_masks_to_bounds(layer: Id) -> bool {
     read_node(layer, |node| node.is_some_and(|node| node.masks_to_bounds))
+}
+
+/// Whether `layer`'s sublayers are blended together before its opacity applies.
+pub(crate) fn composites_as_group(layer: Id) -> bool {
+    read_node(layer, |node| node.is_none_or(|node| !node.transform_only))
 }
 
 pub(crate) fn scene_corner_radius(layer: Id) -> f64 {
@@ -679,16 +718,15 @@ const MAX_CONTENTS_DELTAS: usize = 16;
 
 /// `layer`'s new contents differ from the old only within `delta`, in the
 /// contents' own pixels.
-fn changed_contents_within(layer: Id, mut delta: Rect) {
-    with_node(layer, |node| {
-        node.contents_revision = node.contents_revision.wrapping_add(1);
-        node.metadata_revision = node.metadata_revision.wrapping_add(1);
-        if node.contents_delta.len() >= MAX_CONTENTS_DELTAS {
-            let all = node.contents_delta.drain(..);
-            delta = all.fold(delta, |all, rect| all.union(&rect));
-        }
-        node.contents_delta.push(delta);
-    });
+fn push_contents_delta(node: &mut Node, mut delta: Rect) {
+    if node.contents_delta.len() >= MAX_CONTENTS_DELTAS {
+        let all = node.contents_delta.drain(..);
+        delta = all.fold(delta, |all, rect| all.union(&rect));
+    }
+    node.contents_delta.push(delta);
+}
+
+fn invalidate_contents(layer: Id) {
     // Window compose never draws a Metal view's tree, so nothing would take
     // the rectangle there. A node still in the table is a layer not yet freed.
     let (root, under_metal) = read_all_nodes(|nodes| {
@@ -707,6 +745,15 @@ fn changed_contents_within(layer: Id, mut delta: Rect) {
         true => crate::view::invalidate_ca_layer(root),
         false => crate::view::invalidate_ca_layer_contents(root),
     }
+}
+
+fn changed_contents_within(layer: Id, delta: Rect) {
+    with_node(layer, |node| {
+        node.contents_revision = node.contents_revision.wrapping_add(1);
+        node.metadata_revision = node.metadata_revision.wrapping_add(1);
+        push_contents_delta(node, delta);
+    });
+    invalidate_contents(layer);
 }
 
 fn changed_metadata(layer: Id) {
@@ -808,9 +855,13 @@ fn read_all_nodes<T>(f: impl FnOnce(&HashMap<usize, Node>) -> T) -> T {
     }
 }
 
+unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+    frame_of(receiver)
+}
+
 /// `-frame`: the bounds as the transform, about the anchor point, leaves
 /// them in the superlayer.
-unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
+fn frame_of(receiver: Id) -> NSRect {
     let bounds = crate::layer::bounds_of(receiver);
     let (position, anchor, transform) = read_node(receiver, |node| {
         node.map_or(
@@ -963,6 +1014,71 @@ fn detach(layer: Id) {
     }
 }
 
+/// The view whose layer tree `layer` is in, or null.
+pub(crate) fn owning_view(layer: Id) -> Id {
+    read_all_nodes(|nodes| {
+        let above = |at: &usize| {
+            nodes
+                .get(at)
+                .map(|node| node.superlayer)
+                .filter(|&at| at != 0)
+        };
+        std::iter::successors(Some(layer as usize), above)
+            .take(256)
+            // SAFETY: the layer itself, and layers in the table, which leave
+            // it before they are freed.
+            .map(|at| unsafe { crate::layer::view_of(at as Id) })
+            .find(|view| !view.is_null())
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
+/// `layer`'s sublayers in order, each retained for the caller.
+pub(crate) fn retained_sublayers(layer: Id) -> Vec<Id> {
+    read_node(layer, |node| {
+        node.map_or_else(Vec::new, |node| {
+            node.sublayers
+                .iter()
+                .map(|&sublayer| objc::arc::retain(sublayer as Id))
+                .collect()
+        })
+    })
+}
+
+/// `-resizeSublayersWithOldSize:`.
+pub(crate) unsafe extern "C" fn resize_sublayers(receiver: Id, _sel: Sel, old: NSSize) {
+    let resize = objc::sel::get("resizeWithOldSuperlayerSize:");
+    for sublayer in retained_sublayers(receiver) {
+        // SAFETY: `-resizeWithOldSuperlayerSize:` is `void (id, SEL, CGSize)`
+        // on a layer held across the call.
+        unsafe {
+            objc::msg_send!(sublayer, resize, old => NSSize; ());
+            objc::arc::release(sublayer);
+        }
+    }
+}
+
+/// `-resizeWithOldSuperlayerSize:`: put this layer where its autoresizing mask
+/// says, its superlayer having been `old`.
+pub(crate) unsafe extern "C" fn resize_with_old_superlayer_size(
+    receiver: Id,
+    _sel: Sel,
+    old: NSSize,
+) {
+    let superlayer = read_node(receiver, |node| node.map_or(0, |node| node.superlayer)) as Id;
+    if superlayer.is_null() {
+        return;
+    }
+    let before = frame_of(receiver);
+    let new = crate::layer::bounds_of(superlayer).size;
+    let mask = crate::layer::autoresizing_mask_of(receiver);
+    let after = crate::view::autoresized(mask as usize, before, old, new);
+    if after != before {
+        // SAFETY: `-setFrame:` is `void (id, SEL, CGRect)`.
+        unsafe { objc::msg_send!(receiver, objc::sel::get("setFrame:"), after => NSRect; ()) };
+    }
+}
+
 fn insert(receiver: Id, layer: Id, index: Option<usize>) {
     if layer.is_null() || layer == receiver {
         return;
@@ -977,6 +1093,7 @@ fn insert(receiver: Id, layer: Id, index: Option<usize>) {
     });
     with_node(layer, |node| node.superlayer = receiver as usize);
     changed(receiver);
+    crate::layer::invalidate_layout(receiver);
 }
 
 unsafe extern "C" fn add_sublayer(receiver: Id, _sel: Sel, layer: Id) {
@@ -987,8 +1104,44 @@ unsafe extern "C" fn insert_sublayer_at_index(receiver: Id, _sel: Sel, layer: Id
     insert(receiver, layer, Some(index as usize));
 }
 
+/// Insert `layer` `past` places after `sibling`, or on top of everything when
+/// that is not one of the receiver's.
+fn insert_beside(receiver: Id, layer: Id, sibling: Id, past: usize) {
+    if layer == sibling {
+        return;
+    }
+    // Out of the list first, since leaving it can move the sibling.
+    objc::arc::retain(layer);
+    detach(layer);
+    let at = read_node(receiver, |node| {
+        node.and_then(|node| node.sublayers.iter().position(|l| *l == sibling as usize))
+    });
+    insert(receiver, layer, at.map(|at| at + past));
+    objc::arc::release(layer);
+}
+
+unsafe extern "C" fn insert_sublayer_above(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
+    insert_beside(receiver, layer, sibling, 1);
+}
+
+unsafe extern "C" fn insert_sublayer_below(receiver: Id, _sel: Sel, layer: Id, sibling: Id) {
+    insert_beside(receiver, layer, sibling, 0);
+}
+
+/// `-setContentsChanged`: the contents object is the same one with new pixels.
+unsafe extern "C" fn set_contents_changed(receiver: Id, _sel: Sel) {
+    changed(receiver);
+}
+
 unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
     detach(receiver);
+}
+
+unsafe extern "C" fn transform_layer_init(receiver: Id, sel: Sel) -> Id {
+    // SAFETY: `-init` on an object `+alloc` made.
+    let receiver = unsafe { crate::layer::init(receiver, sel) };
+    with_node(receiver, |node| node.transform_only = true);
+    receiver
 }
 
 /// `-setSublayers:`: the old sublayers leave, and `layers` (or none, for
@@ -1086,6 +1239,24 @@ unsafe extern "C" fn set_masked_corners(receiver: Id, _sel: Sel, value: u64) {
     changed_metadata(receiver);
 }
 
+unsafe extern "C" fn contents_unit_rect(receiver: Id, _sel: Sel) -> NSRect {
+    read_node(receiver, |node| {
+        node.map_or(WHOLE_CONTENTS, |node| node.contents_rect)
+    })
+}
+
+unsafe extern "C" fn set_contents_unit_rect(receiver: Id, _sel: Sel, rect: NSRect) {
+    if rect != WHOLE_CONTENTS {
+        eprintln!("rosemary: appkit: layer contentsRect {rect:?} is not drawn");
+    }
+    if with_node(receiver, |node| {
+        std::mem::replace(&mut node.contents_rect, rect)
+    }) != rect
+    {
+        changed(receiver);
+    }
+}
+
 unsafe extern "C" fn contents_opaque(receiver: Id, _sel: Sel) -> u8 {
     read_node(receiver, |node| {
         u8::from(node.is_some_and(|node| node.contents_opaque))
@@ -1093,7 +1264,12 @@ unsafe extern "C" fn contents_opaque(receiver: Id, _sel: Sel) -> u8 {
 }
 
 unsafe extern "C" fn set_contents_opaque(receiver: Id, _sel: Sel, value: u8) {
-    with_node(receiver, |node| node.contents_opaque = value != 0);
+    let opaque = value != 0;
+    with_node(receiver, |node| {
+        if std::mem::replace(&mut node.contents_opaque, opaque) != opaque {
+            new_gpu_picture(node, None);
+        }
+    });
     changed(receiver);
 }
 
@@ -1291,37 +1467,75 @@ unsafe extern "C" fn set_contents(receiver: Id, _sel: Sel, contents: Id) {
     replace_contents(receiver, contents);
 }
 
+/// What `replace_contents` found a surface's new contents to be.
+enum FoundContents {
+    Snapshot(iosurface::Snapshot),
+    /// A writer was painting the surface.
+    Busy,
+    /// Tracked by its publications rather than by its bytes.
+    Published(Result<iosurface::Publication, iosurface::SnapshotError>),
+}
+
 fn replace_contents(receiver: Id, contents: Id) -> bool {
     // Reserve a revision before doing any expensive pixel work, but do not
     // block unrelated layers on the global NODES mutex while comparing bytes.
     let mut held = HeldContents::new(contents as usize);
-    let (revision, previous, completed_reads) = with_node(receiver, |node| {
-        node.contents_revision = node.contents_revision.wrapping_add(1);
-        (
-            node.contents_revision,
-            node.surface_snapshot.clone(),
-            node.completed_contents_reads,
-        )
-    });
-    // SAFETY: held retains the object for the entire CPU comparison.
-    let snapshot =
-        unsafe { iosurface::snapshot_revalidated(held.0 as CFTypeRef, previous.as_ref()) };
-    let publication = if matches!(snapshot, Err(iosurface::SnapshotError::Unsupported)) {
-        iosurface::publication(held.0 as CFTypeRef)
+    let (revision, previous, published, completed_reads, from_memory) =
+        with_node(receiver, |node| {
+            node.contents_revision = node.contents_revision.wrapping_add(1);
+            (
+                node.contents_revision,
+                node.surface_snapshot.clone(),
+                node.surface_publication
+                    .clone()
+                    .filter(|_| node.contents == held.0),
+                node.completed_contents_reads,
+                node.shown_from_memory,
+            )
+        });
+    // The GPU copies these contents straight out of the surface, so only
+    // its publications are tracked, as an oversized surface's are.
+    let (found, mut delta) = if from_memory
+        && crate::backing::surface_dmabuf(held.0 as CFTypeRef, false).is_some()
+    {
+        let publication = iosurface::publication(held.0 as CFTypeRef);
+        // The same surface with nothing published since is the same picture.
+        let unchanged = matches!(
+            (&publication, &published),
+            (Ok(now), Some(before)) if now == before
+        );
+        let delta = if unchanged {
+            Some(Rect::default())
+        } else {
+            iosurface::pixels(held.0 as CFTypeRef).map(|pixels| Rect {
+                x: 0,
+                y: 0,
+                width: pixels.width as i64,
+                height: pixels.height as i64,
+            })
+        };
+        (FoundContents::Published(publication), delta)
     } else {
-        Err(iosurface::SnapshotError::Unsupported)
+        // SAFETY: held retains the object for the entire CPU comparison.
+        match unsafe { iosurface::snapshot_revalidated(held.0 as CFTypeRef, previous.as_ref()) } {
+            Ok((snapshot, changed_rect)) => (
+                FoundContents::Snapshot(snapshot),
+                changed_rect.map(|(x, y, width, height)| Rect {
+                    x: x as i64,
+                    y: y as i64,
+                    width: width as i64,
+                    height: height as i64,
+                }),
+            ),
+            Err(iosurface::SnapshotError::Busy) => (FoundContents::Busy, None),
+            Err(iosurface::SnapshotError::Unsupported) => (
+                FoundContents::Published(iosurface::publication(held.0 as CFTypeRef)),
+                None,
+            ),
+        }
     };
     #[cfg(test)]
     tests::pause_after_setter_snapshot();
-    let mut delta = match (&snapshot, &previous) {
-        (Ok(new), Some(old)) => new.changed_rect(old).map(|(x, y, width, height)| Rect {
-            x: x as i64,
-            y: y as i64,
-            width: width as i64,
-            height: height as i64,
-        }),
-        _ => None,
-    };
     let (old, unchanged, committed) = with_node(receiver, |node| {
         if node.contents_revision != revision {
             // A newer assignment superseded this one while it was comparing.
@@ -1337,14 +1551,17 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
         }
         // The same bytes are the same picture, published or not.
         let unchanged = delta.is_some_and(|delta| delta.is_empty());
-        node.surface_retry = matches!(snapshot, Err(iosurface::SnapshotError::Busy))
-            || matches!(publication, Err(iosurface::SnapshotError::Busy));
-        match snapshot {
-            Ok(snapshot) => {
+        node.surface_retry = matches!(
+            found,
+            FoundContents::Busy | FoundContents::Published(Err(iosurface::SnapshotError::Busy))
+        );
+        let from_published = matches!(found, FoundContents::Published(_));
+        match found {
+            FoundContents::Snapshot(snapshot) => {
                 node.surface_snapshot = Some(snapshot);
                 node.surface_publication = None;
             }
-            Err(iosurface::SnapshotError::Busy) => {
+            FoundContents::Busy => {
                 // The last complete image stands in while the writer paints,
                 // but only one of the new surface's size and format: another
                 // would be placed by its own geometry while damage follows
@@ -1359,12 +1576,15 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
                 }
                 node.surface_publication = None;
             }
-            Err(iosurface::SnapshotError::Unsupported) => {
+            FoundContents::Published(publication) => {
                 node.surface_snapshot = None;
                 node.surface_publication = publication.ok();
             }
         }
         node.decoded = None;
+        if !unchanged {
+            new_gpu_picture(node, (!from_published).then_some(delta).flatten());
+        }
         (
             std::mem::replace(&mut node.contents, std::mem::replace(&mut held.0, 0)),
             unchanged,
@@ -1385,6 +1605,206 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
         }
     }
     committed && unchanged
+}
+
+/// Revisions of GPU sources made of layer contents, unique to the process so
+/// that a layer replacing another on the same view never repeats one.
+static GPU_REVISIONS: AtomicU64 = AtomicU64::new(1);
+
+/// `node`'s snapshot is a new picture, which differs from the last only
+/// within `delta` when that is known.
+fn new_gpu_picture(node: &mut Node, delta: Option<Rect>) {
+    node.gpu_damage = delta
+        .zip(node.gpu_damage)
+        .map(|(delta, (from, seen))| (from, seen.union(&delta)));
+    node.gpu_picture = GPU_REVISIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What a GPU compositor can show of `view`'s layer instead of drawing it: an
+/// IOSurface snapshot placed one to one over the layer's background, and
+/// nothing else of the layer drawn.
+pub(crate) struct GpuContents {
+    /// The layer fills a background color under the contents.
+    pub(crate) background: bool,
+    /// None where the contents are shown straight from `picture`.
+    pub(crate) snapshot: Option<iosurface::Snapshot>,
+    /// Where the snapshot lands, in window pixels.
+    pub(crate) area: Rect,
+    /// The layer ignores the contents' alpha.
+    pub(crate) opaque: bool,
+    /// Drawn at another size than its own, which only a GPU copy of
+    /// `picture` scales as draw_contents does.
+    pub(crate) scaled: bool,
+    /// The surface's own memory, where the GPU can copy its pixels out
+    /// without a copy on the CPU.
+    pub(crate) picture: Option<std::sync::Arc<crate::backing::Dmabuf>>,
+    /// The picture these contents are, read with them: the layer's may have
+    /// moved on since.
+    pub(crate) generation: u64,
+}
+
+/// What [`Pass::BackgroundColor`] draws of `layer`, apart from where its
+/// view is placed.
+pub(crate) fn background_color_fingerprint(layer: Id) -> impl std::hash::Hash {
+    let presented = presentation(layer, darwin::mach::media_time());
+    (
+        presented.hidden,
+        presented.background.map(|color| color.map(f64::to_bits)),
+        presented.opacity.to_bits(),
+        presented.corner_radius.to_bits(),
+        presented.masked_corners,
+    )
+}
+
+/// `view`'s contents as [`GpuContents`], for a view placed at `rect` in
+/// window pixels; `None` wherever only draw_contents gives the same pixels.
+pub(crate) fn gpu_contents(view: Id, rect: Rect) -> Option<GpuContents> {
+    if SURFACE_LAYERS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let root = crate::view::layer_of(view);
+    if root.is_null() || crate::layer::is_metal(root) {
+        return None;
+    }
+    let (contents, snapshot, publication, generation, gravity, background, opaque) =
+        read_node(root, |node| {
+            let node = node?;
+            if node.hidden || !node.sublayers.is_empty() || node.surface_retry {
+                return None;
+            }
+            Some((
+                HeldContents::new(node.contents),
+                node.surface_snapshot.clone(),
+                node.surface_publication.clone(),
+                node.gpu_picture,
+                node.gravity,
+                node.background.is_some_and(|color| color[3] > 0.0),
+                node.contents_opaque,
+            ))
+        })?;
+    let surface = contents.0 as CFTypeRef;
+    // Without a snapshot only the surface's own memory can be shown.
+    let (width, height, current) = match (&snapshot, &publication) {
+        (Some(snapshot), _) => (
+            snapshot.width,
+            snapshot.height,
+            iosurface::snapshot_is_current(surface, snapshot),
+        ),
+        (None, Some(publication)) => {
+            let pixels = iosurface::pixels(surface)?;
+            let current = iosurface::publication_is_current(surface, publication);
+            (pixels.width, pixels.height, current)
+        }
+        (None, None) => return None,
+    };
+    let mapping = Mapping::for_view(view, rect)?;
+    let contents_scale = crate::layer::contents_scale_of(root);
+    let placed = place(
+        gravity,
+        mapping.to_pixels(mapping.view_bounds),
+        width as f64 / contents_scale * mapping.scale_x,
+        height as f64 / contents_scale * mapping.scale_y,
+    );
+    let area = source_area(placed)?;
+    let scaled = (area.width, area.height) != (width as i64, height as i64);
+    let picture = crate::backing::surface_dmabuf(surface, opaque);
+    let generation = match current {
+        true => generation,
+        false => written_in_place(root, contents.0)?,
+    };
+    Some(GpuContents {
+        background,
+        area,
+        opaque,
+        scaled,
+        picture,
+        snapshot,
+        generation,
+    })
+}
+
+/// The guest wrote `layer`'s surface in place since its contents were set:
+/// the scene shows that straight from the surface's memory as a new picture,
+/// whose id this is, and a snapshot only by being set again.
+fn written_in_place(layer: Id, contents: usize) -> Option<u64> {
+    let full = iosurface::pixels(contents as CFTypeRef).map(|pixels| Rect {
+        x: 0,
+        y: 0,
+        width: pixels.width as i64,
+        height: pixels.height as i64,
+    });
+    let picture = with_node(layer, |node| {
+        if node.contents != contents || !node.shown_from_memory || node.surface_snapshot.is_some() {
+            return None;
+        }
+        node.surface_publication = Some(iosurface::publication(contents as CFTypeRef).ok()?);
+        new_gpu_picture(node, None);
+        if let Some(delta) = full {
+            // Do not bump `contents_revision`: an in-flight `setContents:` uses
+            // it to tell whether a newer assignment superseded it.
+            node.metadata_revision = node.metadata_revision.wrapping_add(1);
+            push_contents_delta(node, delta);
+        }
+        Some(node.gpu_picture)
+    })?;
+    match full {
+        Some(_) => invalidate_contents(layer),
+        None => changed_metadata(layer),
+    }
+    Some(picture)
+}
+
+/// Which of `count` source pixels spread over `extent` device pixels the
+/// pixel at `at` samples, in exact integer arithmetic matching the GPU shader.
+fn source_pixel(at: usize, extent: usize, count: usize) -> usize {
+    ((((2 * at as u64 + 1) * count as u64) / (2 * extent as u64)) as usize).min(count - 1)
+}
+
+/// The GPU scene shows `layer` straight from its surface's memory, or no
+/// longer does: new contents then need no CPU copy of their own.
+pub(crate) fn set_shown_from_memory(layer: Id, shown: bool) {
+    with_node(layer, |node| node.shown_from_memory = shown);
+}
+
+/// The scene revision for `crop` of `layer`'s GPU contents `picture`, and
+/// when known, the revision handed out before it with the part of `crop`
+/// changed since, in `crop`'s own pixels.
+pub(crate) fn gpu_contents_revision(
+    layer: Id,
+    crop: Rect,
+    picture: u64,
+) -> (u64, Option<(u64, Rect)>) {
+    with_node(layer, |node| {
+        let previous = node.gpu_published.filter(|&(_, at, _)| at == crop);
+        let result = match (previous, node.gpu_damage) {
+            (Some((revision, _, shown)), _) if shown == picture => (revision, None),
+            (Some((revision, _, shown)), Some((from, changed))) if shown == from => {
+                let changed = changed.intersection(&crop);
+                match changed.is_empty() {
+                    // Nothing in the crop changed, so the shown image stands.
+                    true => (revision, None),
+                    false => (
+                        GPU_REVISIONS.fetch_add(1, Ordering::Relaxed),
+                        Some((
+                            revision,
+                            Rect {
+                                x: changed.x - crop.x,
+                                y: changed.y - crop.y,
+                                ..changed
+                            },
+                        )),
+                    ),
+                }
+            }
+            _ => (GPU_REVISIONS.fetch_add(1, Ordering::Relaxed), None),
+        };
+        node.gpu_published = Some((result.0, crop, picture));
+        // Changes since a picture that is already out of date stay to come.
+        if picture == node.gpu_picture {
+            node.gpu_damage = Some((picture, Rect::default()));
+        }
+        result
+    })
 }
 
 /// Called before the compositor consumes window damage. Use the same pixel
@@ -1886,10 +2306,7 @@ fn number(value: Id) -> Option<f64> {
         return None;
     }
     // SAFETY: `-doubleValue` is `double (id, SEL)`.
-    Some(unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(value, objc::sel::get("doubleValue"))
-    })
+    Some(unsafe { objc::msg_send!(value, objc::sel::get("doubleValue"); f64) })
 }
 
 unsafe extern "C" fn key_path(receiver: Id, _sel: Sel) -> Id {
@@ -2804,6 +3221,8 @@ fn snapshot_source(snapshot: &iosurface::Snapshot) -> Source<'_> {
 /// Run `f` over `layer`'s contents, if it has any this can draw.
 fn with_contents<T>(layer: Id, f: impl FnOnce(Source) -> T) -> Option<T> {
     let (held, cached, previous, revision, _reading) = with_node(layer, |node| {
+        // Drawn here, it needs a snapshot of new contents again.
+        node.shown_from_memory = false;
         let cached = node
             .decoded
             .as_ref()
@@ -2838,6 +3257,11 @@ fn with_contents<T>(layer: Id, f: impl FnOnce(Source) -> T) -> Option<T> {
             Ok(snapshot) => {
                 with_node(layer, |node| {
                     if node.contents_revision == revision {
+                        if !(node.surface_snapshot.as_ref())
+                            .is_some_and(|old| old.same_bytes(&snapshot))
+                        {
+                            new_gpu_picture(node, None);
+                        }
                         node.surface_snapshot = Some(snapshot.clone());
                         node.surface_publication = None;
                         node.surface_retry = false;
@@ -2865,13 +3289,17 @@ fn with_contents<T>(layer: Id, f: impl FnOnce(Source) -> T) -> Option<T> {
     if let Some(surface) = iosurface::pixels(contents as CFTypeRef) {
         let swap = match surface.pixel_format {
             iosurface::PIXEL_FORMAT_BGRA => false,
-            format if format == u32::from_be_bytes(*b"RGBA") => true,
+            iosurface::PIXEL_FORMAT_RGBA => true,
             format => {
                 say_undrawn_format(format);
                 return None;
             }
         };
-        if surface.bytes_per_element != 4 || surface.width == 0 || surface.height == 0 {
+        if surface.planar
+            || surface.bytes_per_element != 4
+            || surface.width == 0
+            || surface.height == 0
+        {
             return None;
         }
         // SAFETY: the surface is retained by the layer, and its allocation
@@ -3098,11 +3526,10 @@ fn draw_contents(
             source.width as f64 / contents_scale * scale.0,
             source.height as f64 / contents_scale * scale.1,
         );
-        let (x, y, width, height) = placed;
-        let Some(area) = source_area(placed) else {
+        let Some(placed_area) = source_area(placed) else {
             return;
         };
-        let area = area.intersection(&clip).intersection(&Rect {
+        let area = placed_area.intersection(&clip).intersection(&Rect {
             x: 0,
             y: 0,
             width: i64::from(store.width),
@@ -3117,29 +3544,34 @@ fn draw_contents(
             && drawn_one_to_one(placed, (source.width, source.height), mirror)
             && opacity >= 1.0
         {
-            composite_identity_bgra(
-                store,
-                &source,
-                area,
-                x.round() as i64,
-                y.round() as i64,
-                opaque,
-            );
+            composite_identity_bgra(store, &source, area, placed_area.x, placed_area.y, opaque);
             return;
         }
-        let sample = |offset: f64, extent: f64, count: usize, mirrored: bool| {
-            let index = ((offset / extent * count as f64) as usize).min(count - 1);
+        let sample = |at: usize, extent: usize, count: usize, mirrored: bool| {
+            let index = source_pixel(at, extent, count);
             match mirrored {
                 true => count - 1 - index,
                 false => index,
             }
         };
         let columns: Vec<usize> = (area.x..area.x + area.width)
-            .map(|column| sample(column as f64 + 0.5 - x, width, source.width, mirror.0))
+            .map(|column| {
+                sample(
+                    (column - placed_area.x) as usize,
+                    placed_area.width as usize,
+                    source.width,
+                    mirror.0,
+                )
+            })
             .collect();
         let fraction = (opacity.min(1.0) * 256.0).round() as u32;
         for row in area.y..area.y + area.height {
-            let from = sample(row as f64 + 0.5 - y, height, source.height, mirror.1);
+            let from = sample(
+                (row - placed_area.y) as usize,
+                placed_area.height as usize,
+                source.height,
+                mirror.1,
+            );
             let from = &source.bytes[from * source.stride..from * source.stride + source.width * 4];
             let base = (row as usize * store.width as usize + area.x as usize) * 4;
             let to = &mut store.pixels[base..base + area.width as usize * 4];
@@ -3231,6 +3663,9 @@ fn source_over(target: &mut [u8], source: &[u8]) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pass {
     Background,
+    /// The root layer's background color alone, under contents a GPU
+    /// surface shows.
+    BackgroundColor,
     Sublayers,
 }
 
@@ -3367,7 +3802,7 @@ pub(crate) fn render_with_root_opacity(
         return false;
     }
     match pass {
-        Pass::Background => {
+        Pass::Background | Pass::BackgroundColor => {
             let whole = mapping.to_pixels(view_bounds);
             if let Some(color) = root_presented.background {
                 let own = Space::translation(NSPoint::default());
@@ -3384,16 +3819,18 @@ pub(crate) fn render_with_root_opacity(
                     ),
                 );
             }
-            draw_contents(
-                store,
-                root,
-                whole,
-                (mapping.scale_x, mapping.scale_y),
-                clip,
-                root_presented.opacity,
-                (false, false),
-                root_presented.contents_opaque,
-            );
+            if pass == Pass::Background {
+                draw_contents(
+                    store,
+                    root,
+                    whole,
+                    (mapping.scale_x, mapping.scale_y),
+                    clip,
+                    root_presented.opacity,
+                    (false, false),
+                    root_presented.contents_opaque,
+                );
+            }
             false
         }
         Pass::Sublayers => {
@@ -3580,6 +4017,7 @@ fn draw_layer_filtered(
         && group_alpha < 1.0
         && group_alpha > 0.0
         && !presented.sublayers.is_empty()
+        && composites_as_group(layer)
         && owns_complete_opacity_group(layer, selected, excluded);
     // The native CA compositor applies a container opacity after its children
     // are composed. Remember the destination and temporarily draw at unit
@@ -3773,8 +4211,10 @@ pub(crate) fn metal_paint_steps(root: Id, view_layers: &[usize], now: f64) -> Ve
             }
             // A fully CPU-owned ordinary group is handled by the existing
             // CA rasterizer. Cross-source groups need a separate GPU target.
-            let isolate =
-                alpha > 0.0 && alpha < 1.0 && contains_backed_view(nodes, at, view_layers, depth);
+            let isolate = alpha > 0.0
+                && alpha < 1.0
+                && !node.transform_only
+                && contains_backed_view(nodes, at, view_layers, depth);
             if isolate {
                 groups.push(crate::view::OpacityGroup {
                     id: at,
@@ -3991,6 +4431,40 @@ pub(crate) fn render_metal_sublayers_selected(
 }
 
 /// Whether `layer`'s tree has anything to draw beyond the view's own pixels.
+/// The layer tree under `layer`, for [`crate::view::describe`].
+pub(crate) fn describe(layer: Id, depth: usize, out: &mut String) {
+    use std::fmt::Write;
+
+    // SAFETY: the layer a view or a parent layer holds.
+    let class = unsafe { objc::object::class_of(layer) }.map_or("?", objc::class::Class::name_str);
+    let rect = frame_of(layer);
+    let children = read_node(layer, |node| {
+        let node = node?;
+        let contents = match iosurface::pixels(node.contents as CFTypeRef) {
+            _ if node.contents == 0 => "none".to_string(),
+            Some(pixels) => format!("surface {}x{}", pixels.width, pixels.height),
+            None => format!("{:#x}", node.contents),
+        };
+        let _ = writeln!(
+            out,
+            "rosemary: appkit: {:indent$}[{class}] {layer:p} frame {}x{} at ({},{}) contents \
+             {contents} opacity {}{}",
+            "",
+            rect.size.width,
+            rect.size.height,
+            rect.origin.x,
+            rect.origin.y,
+            node.opacity,
+            if node.hidden { " hidden" } else { "" },
+            indent = depth * 2,
+        );
+        Some(node.sublayers.clone())
+    });
+    for child in children.unwrap_or_default() {
+        describe(child as Id, depth + 1, out);
+    }
+}
+
 pub(crate) fn has_tree(layer: Id) -> bool {
     read_node(layer, |node| {
         node.is_some_and(|node| {
@@ -4024,9 +4498,15 @@ pub(crate) fn install() {
         "setGeometryFlipped:" => set_geometry_flipped, c"v20@0:8c16";
         "maskedCorners" => masked_corners, c"Q16@0:8";
         "setMaskedCorners:" => set_masked_corners, c"v24@0:8Q16";
+        "contentsRect" => contents_unit_rect, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setContentsRect:" => set_contents_unit_rect,
+            c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "contentsOpaque" => contents_opaque, c"c16@0:8";
         "setContentsOpaque:" => set_contents_opaque, c"v20@0:8c16";
         "insertSublayer:atIndex:" => insert_sublayer_at_index, c"v28@0:8@16I24";
+        "insertSublayer:above:" => insert_sublayer_above, c"v32@0:8@16@24";
+        "insertSublayer:below:" => insert_sublayer_below, c"v32@0:8@16@24";
+        "setContentsChanged" => set_contents_changed, c"v16@0:8";
         "removeFromSuperlayer" => remove_from_superlayer, c"v16@0:8";
         "masksToBounds" => masks_to_bounds, c"c16@0:8";
         "setMasksToBounds:" => set_masks_to_bounds, c"v20@0:8c16";
@@ -4047,6 +4527,21 @@ pub(crate) fn install() {
         "removeAnimationForKey:" => remove_animation_for_key, c"v24@0:8@16";
         "removeAllAnimations" => remove_all_animations, c"v16@0:8";
         "animationKeys" => animation_keys, c"@16@0:8";
+    });
+
+    // Core Animation ignores what a transform layer would itself draw or clip.
+    // The values read back, but stay out of the `Node` that drawing consults.
+    let transform = objc::class::lookup(c"CATransformLayer").expect("declared before its methods");
+    methods!(transform, {
+        "init" => transform_layer_init, c"@16@0:8";
+        "backgroundColor" => crate::props::get_object, c"^{CGColor=}16@0:8";
+        "setBackgroundColor:" => crate::props::set_retained, c"v24@0:8^{CGColor=}16";
+        "contents" => crate::props::get_object, c"@16@0:8";
+        "setContents:" => crate::props::set_retained, c"v24@0:8@16";
+        "masksToBounds" => crate::props::get_bool, c"c16@0:8";
+        "setMasksToBounds:" => crate::props::set_bool, c"v20@0:8c16";
+        "cornerRadius" => crate::props::get_double, c"d16@0:8";
+        "setCornerRadius:" => crate::props::set_double, c"v24@0:8d16";
     });
 
     let base = objc::class::lookup(c"CAAnimation").expect("declared before its methods");
@@ -4114,7 +4609,9 @@ pub(crate) fn install() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use crate::status::send_rect_stret;
+
     use super::*;
 
     #[test]
@@ -4260,7 +4757,8 @@ mod tests {
     fn send<A, R>(receiver: Id, selector: &str, argument: A) -> R {
         // SAFETY: each test sends a selector whose prototype is `(id, SEL, A)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, A) -> R = std::mem::transmute(objc::msg::entry());
+            let f: unsafe extern "C" fn(Id, Sel, A) -> R =
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector), argument)
         }
     }
@@ -4435,6 +4933,17 @@ mod tests {
     /// A BGRA surface of two pixels, starting red then green.
     fn surface_sized(width: i64, height: i64) -> CFTypeRef {
         assert_eq!(width * height, 2);
+        let surface = test_surface(width, height, iosurface::PIXEL_FORMAT_BGRA);
+        // SAFETY: a surface four bytes a pixel.
+        unsafe {
+            let base = iosurface::IOSurfaceGetBaseAddress(surface) as *mut u8;
+            std::ptr::copy_nonoverlapping([0, 0, 255, 255, 0, 255, 0, 255].as_ptr(), base, 8);
+        }
+        surface
+    }
+
+    /// A surface of `width` x `height` four-byte pixels in `format`.
+    pub(crate) fn test_surface(width: i64, height: i64, format: u32) -> CFTypeRef {
         let number = |value: i64| {
             corefoundation::collections::new_number(corefoundation::collections::Number::Integer(
                 value,
@@ -4446,22 +4955,14 @@ mod tests {
                 (key("IOSurfaceWidth"), number(width)),
                 (key("IOSurfaceHeight"), number(height)),
                 (key("IOSurfaceBytesPerElement"), number(4)),
-                (
-                    key("IOSurfacePixelFormat"),
-                    number(i64::from(iosurface::PIXEL_FORMAT_BGRA)),
-                ),
+                (key("IOSurfacePixelFormat"), number(i64::from(format))),
             ],
             corefoundation::callbacks::Policy::from_key_callbacks(),
             corefoundation::callbacks::Policy::from_type_callbacks(),
             false,
         );
-        // SAFETY: a dictionary of numbers, and a surface four bytes a pixel.
-        unsafe {
-            let surface = iosurface::IOSurfaceCreate(options);
-            let base = iosurface::IOSurfaceGetBaseAddress(surface) as *mut u8;
-            std::ptr::copy_nonoverlapping([0, 0, 255, 255, 0, 255, 0, 255].as_ptr(), base, 8);
-            surface
-        }
+        // SAFETY: a dictionary of numbers.
+        unsafe { iosurface::IOSurfaceCreate(options) }
     }
 
     unsafe extern "C" fn metal_backing_layer(_receiver: Id, _sel: Sel) -> Id {
@@ -4543,15 +5044,20 @@ mod tests {
         objc::arc::pool_pop(pool);
     }
 
-    fn publish(surface: CFTypeRef, bytes: [u8; 8]) {
-        // SAFETY: this test owns a 2x1 surface and brackets its CPU writes.
+    /// Writes `pixels`, rows as wide as `surface`, under a CPU write lock.
+    pub(crate) fn publish(surface: CFTypeRef, pixels: &[u8]) {
+        // SAFETY: the test owns `surface`, four bytes a pixel, and brackets its CPU writes.
         unsafe {
             assert_eq!(
                 iosurface::IOSurfaceLock(surface, 0, std::ptr::null_mut()),
                 0
             );
             let base = iosurface::IOSurfaceGetBaseAddress(surface) as *mut u8;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, 8);
+            let stride = iosurface::IOSurfaceGetBytesPerRow(surface);
+            let row_bytes = iosurface::IOSurfaceGetWidth(surface) * 4;
+            for (index, row) in pixels.chunks(row_bytes).enumerate() {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), base.add(index * stride), row.len());
+            }
             assert_eq!(
                 iosurface::IOSurfaceUnlock(surface, 0, std::ptr::null_mut()),
                 0
@@ -4561,6 +5067,116 @@ mod tests {
 
     fn layer_image(layer: Id) -> Vec<u8> {
         with_contents(layer, |source| source.bytes[..8].to_vec()).unwrap()
+    }
+
+    /// Runs `test` on a new layer and a 2x1 surface, then releases both.
+    fn with_layer_and_surface(test: impl FnOnce(Id, CFTypeRef)) {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let a = surface();
+        test(send(class, "layer", ()), a);
+        // SAFETY: the surface made above.
+        unsafe { corefoundation::api::CFRelease(a) };
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_surface_shown_from_memory_set_again_unwritten_is_unchanged() {
+        with_layer_and_surface(|layer, a| {
+            if crate::backing::surface_dmabuf(a, false).is_none() {
+                // This host cannot show a surface from its memory.
+                return;
+            }
+            publish(a, &[1; 8]);
+            replace_contents(layer, a as Id);
+            set_shown_from_memory(layer, true);
+            assert!(!replace_contents(layer, a as Id));
+            assert!(replace_contents(layer, a as Id));
+            publish(a, &[2; 8]);
+            assert!(!replace_contents(layer, a as Id));
+        });
+    }
+
+    #[test]
+    fn a_surface_shown_from_memory_written_in_place_is_a_new_picture() {
+        with_layer_and_surface(|layer, a| {
+            if crate::backing::surface_dmabuf(a, false).is_none() {
+                // This host cannot show a surface from its memory.
+                return;
+            }
+            publish(a, &[1; 8]);
+            replace_contents(layer, a as Id);
+            assert_eq!(written_in_place(layer, a as usize), None);
+            set_shown_from_memory(layer, true);
+            replace_contents(layer, a as Id);
+            let before = gpu_picture(layer);
+            publish(a, &[2; 8]);
+            let after = written_in_place(layer, a as usize).unwrap();
+            assert_ne!(after, before);
+            assert_eq!(gpu_picture(layer), after);
+            assert!(replace_contents(layer, a as Id));
+        });
+    }
+
+    #[test]
+    fn a_scaled_pixel_centre_on_a_source_edge_picks_the_pixel_after_it() {
+        // 7.5 of 11 is 15 of 22 exactly, which dividing first misses.
+        assert_eq!(source_pixel(7, 11, 22), 15);
+    }
+
+    /// Publishes two pixels to `a` and sets it as `layer`'s contents again.
+    fn show(layer: Id, a: CFTypeRef, left: [u8; 4], right: [u8; 4]) {
+        publish(a, &[left, right].concat());
+        replace_contents(layer, a as Id);
+    }
+
+    fn row(x: i64, width: i64) -> Rect {
+        pixel_rect(x, 0, width, 1)
+    }
+
+    fn gpu_picture(layer: Id) -> u64 {
+        read_node(layer, |node| node.unwrap().gpu_picture)
+    }
+
+    #[test]
+    fn gpu_revisions_carry_what_changed_in_their_crop() {
+        with_layer_and_surface(|layer, a| {
+            let (red, green, blue) = ([0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]);
+            let revision = |crop| gpu_contents_revision(layer, crop, gpu_picture(layer));
+            show(layer, a, red, red);
+            let (first, damage) = revision(row(0, 2));
+            assert_eq!(damage, None);
+            assert_eq!(revision(row(0, 2)), (first, None));
+            show(layer, a, red, blue);
+            let (second, damage) = revision(row(0, 2));
+            assert_ne!(second, first);
+            assert_eq!(damage, Some((first, row(1, 1))));
+            // Another crop is another image, with nothing to patch.
+            let (right, damage) = revision(row(1, 1));
+            assert!(right != second && damage.is_none());
+            // A change outside the crop leaves its image as it was.
+            show(layer, a, green, blue);
+            assert_eq!(revision(row(1, 1)), (right, None));
+            show(layer, a, green, red);
+            assert_eq!(revision(row(1, 1)).1, Some((right, row(0, 1))));
+        });
+    }
+
+    #[test]
+    fn a_revision_published_late_leaves_the_later_change_to_patch() {
+        with_layer_and_surface(|layer, a| {
+            let red = [0, 0, 255, 255];
+            show(layer, a, red, red);
+            let (first, _) = gpu_contents_revision(layer, row(0, 2), gpu_picture(layer));
+            let read = gpu_picture(layer);
+            show(layer, a, red, [255, 0, 0, 255]);
+            // A capture that read its contents before the change publishes them.
+            assert_eq!(gpu_contents_revision(layer, row(0, 2), read), (first, None));
+            let (second, damage) = gpu_contents_revision(layer, row(0, 2), gpu_picture(layer));
+            assert_ne!(second, first);
+            assert_eq!(damage, Some((first, row(1, 1))));
+        });
     }
 
     #[test]
@@ -4573,21 +5189,21 @@ mod tests {
         let b = surface();
         let red = [0, 0, 255, 255, 0, 0, 255, 255];
         let blue = [255, 0, 0, 255, 255, 0, 0, 255];
-        publish(a, red);
-        publish(b, red);
+        publish(a, &red);
+        publish(b, &red);
         assert!(!replace_contents(layer, a as Id));
         assert_eq!(layer_image(layer), red);
         assert!(replace_contents(layer, b as Id));
         assert!(!surface_tree_changed(layer, 0));
 
         // A producer changes the newly installed surface after deduplication.
-        publish(b, blue);
+        publish(b, &blue);
         assert!(surface_tree_changed(layer, 0));
         assert_eq!(layer_image(layer), blue);
         assert!(!surface_tree_changed(layer, 0));
 
         // Two live buffers can now agree while the last published image differs.
-        publish(b, red);
+        publish(b, &red);
         assert!(!replace_contents(layer, a as Id));
         assert_eq!(layer_image(layer), red);
         assert!(replace_contents(layer, b as Id));
@@ -4618,7 +5234,7 @@ mod tests {
         assert!(!surface_tree_changed(layer, 0));
 
         // The producer keeps its contents pointer and publishes its first frame.
-        publish(initial, second);
+        publish(initial, &second);
         assert!(
             surface_tree_changed(layer, 0),
             "first publication must invalidate"
@@ -4631,7 +5247,7 @@ mod tests {
         let another = surface();
         assert!(!replace_contents(layer, another as Id));
         assert_eq!(layer_image(layer), first);
-        publish(another, first);
+        publish(another, &first);
         assert!(surface_tree_changed(layer, 0));
         assert_eq!(layer_image(layer), first);
         assert!(!surface_tree_changed(layer, 0));
@@ -4649,12 +5265,12 @@ mod tests {
         let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
         let layer: Id = send(class, "layer", ());
         let surface = surface();
-        publish(surface, [7; 8]);
+        publish(surface, &[7; 8]);
         assert!(!replace_contents(layer, surface as Id));
-        publish(surface, [9; 8]);
+        publish(surface, &[9; 8]);
         assert!(!replace_contents(layer, surface as Id));
         assert_eq!(layer_image(layer), [9; 8]);
-        publish(surface, [9; 8]);
+        publish(surface, &[9; 8]);
         assert!(replace_contents(layer, surface as Id));
         unsafe { corefoundation::api::CFRelease(surface) };
         objc::arc::pool_pop(pool);
@@ -4668,7 +5284,7 @@ mod tests {
         let layer: Id = send(class, "layer", ());
         let old = surface();
         let next = surface();
-        publish(old, [4; 8]);
+        publish(old, &[4; 8]);
         replace_contents(layer, old as Id);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (finish_tx, finish_rx) = std::sync::mpsc::channel();
@@ -4710,10 +5326,10 @@ mod tests {
         let b = surface();
         let red = [0, 0, 255, 255, 0, 0, 255, 255];
         let blue = [255, 0, 0, 255, 255, 0, 0, 255];
-        publish(a, red);
-        publish(b, red);
+        publish(a, &red);
+        publish(b, &red);
         assert!(!replace_contents(layer, a as Id));
-        publish(a, blue);
+        publish(a, &blue);
         let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
         let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
         let thread_ready = ready.clone();
@@ -4748,8 +5364,8 @@ mod tests {
         let replacement = surface();
         let red = [0, 0, 255, 255, 0, 0, 255, 255];
         let blue = [255, 0, 0, 255, 255, 0, 0, 255];
-        publish(previous, red);
-        publish(replacement, red);
+        publish(previous, &red);
+        publish(replacement, &red);
         assert!(!replace_contents(layer, previous as Id));
         assert_eq!(layer_image(layer), red);
         let before = read_node(layer, |node| node.unwrap().completed_contents_reads);
@@ -4764,7 +5380,7 @@ mod tests {
         ready.wait();
         // The setter has already compared red against red, and is paused.
         // A complete compositor read of blue invalidates that comparison.
-        publish(previous, blue);
+        publish(previous, &blue);
         assert_eq!(layer_image(layer), blue);
         assert!(read_node(layer, |node| node.unwrap().completed_contents_reads) > before);
         resume.wait();
@@ -4800,8 +5416,8 @@ mod tests {
         let b = surface();
         let red = [0, 0, 255, 255, 0, 0, 255, 255];
         let blue = [255, 0, 0, 255, 255, 0, 0, 255];
-        publish(a, red);
-        publish(b, red);
+        publish(a, &red);
+        publish(b, &red);
         assert!(!replace_contents(layer, a as Id));
         let whole = Rect {
             x: 0,
@@ -4827,7 +5443,7 @@ mod tests {
             replace_contents(layer_addr as Id, b_addr as Id)
         });
         ready.wait();
-        publish(a, blue);
+        publish(a, &blue);
         render(view, &mut store, whole, whole, Pass::Sublayers);
         assert_eq!(color(&store), blue);
         resume.wait();
@@ -4861,7 +5477,7 @@ mod tests {
         let image = surface();
         let red = [0, 0, 255, 255, 0, 0, 255, 255];
         let blue = [255, 0, 0, 255, 255, 0, 0, 255];
-        publish(image, red);
+        publish(image, &red);
         assert!(!replace_contents(child, image as Id));
         let whole = Rect {
             x: 0,
@@ -4889,7 +5505,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(pixel(&store), [0, 0, 255, 255]);
-        publish(image, blue);
+        publish(image, &blue);
         assert_eq!(
             surface_contents_damage(view, whole, whole),
             vec![image_rect]
@@ -4919,11 +5535,11 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 2.0, 1.0));
         send::<Id, ()>(parent, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [1; 8]);
+        publish(surface, &[1; 8]);
         replace_contents(child, surface as Id);
         assert_eq!(layer_image(child), [1; 8]);
         with_node(child, |node| node.hidden = true);
-        publish(surface, [2; 8]);
+        publish(surface, &[2; 8]);
         for _ in 0..3 {
             assert!(!surface_tree_changed(parent, 0));
         }
@@ -4932,7 +5548,7 @@ mod tests {
         assert_eq!(layer_image(child), [2; 8]);
         assert!(!surface_tree_changed(parent, 0));
         with_node(child, |node| node.opacity = 0.0);
-        publish(surface, [3; 8]);
+        publish(surface, &[3; 8]);
         assert!(!surface_tree_changed(parent, 0));
         with_node(child, |node| node.opacity = 1.0);
         assert!(surface_tree_changed(parent, 0));
@@ -4955,7 +5571,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 0.0, 0.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let image = surface();
-        publish(image, [1; 8]);
+        publish(image, &[1; 8]);
         replace_contents(child, image as Id);
         let whole = Rect {
             x: 0,
@@ -4968,7 +5584,7 @@ mod tests {
         render(view, &mut store, whole, whole, Pass::Sublayers);
         assert!(!surface_tree_changed(root, 0));
 
-        publish(image, [2; 8]);
+        publish(image, &[2; 8]);
         for _ in 0..5 {
             // An invisible layer must not re-invalidate the parent every pump.
             assert!(!surface_tree_changed(root, 0));
@@ -4984,7 +5600,7 @@ mod tests {
         // A zero width or height is independently sufficient to suppress
         // publication damage until the missing dimension becomes positive.
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 0.0, 1.0));
-        publish(image, [3; 8]);
+        publish(image, &[3; 8]);
         assert!(!surface_tree_changed(root, 0));
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 2.0, 0.0));
         assert!(!surface_tree_changed(root, 0));
@@ -4996,7 +5612,7 @@ mod tests {
 
         // The model width is still zero, but animation makes it drawable.
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 0.0, 1.0));
-        publish(image, [4; 8]);
+        publish(image, &[4; 8]);
         assert!(!surface_tree_changed(root, 0));
         with_node(child, |node| {
             node.animations.push((
@@ -5085,7 +5701,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 0.1, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [1; 8]);
+        publish(surface, &[1; 8]);
         replace_contents(child, surface as Id);
         let one = Rect {
             x: 0,
@@ -5101,7 +5717,7 @@ mod tests {
         };
         let mut store = Store::for_tests(16, 16);
         render(view, &mut store, one, one, Pass::Sublayers);
-        publish(surface, [2; 8]);
+        publish(surface, &[2; 8]);
         for _ in 0..5 {
             assert!(
                 !surface_contents_changed(view, one, one),
@@ -5124,7 +5740,7 @@ mod tests {
         assert!(!surface_contents_changed(view, two, two));
         assert_eq!(layer_image(child), [2; 8]);
 
-        publish(surface, [3; 8]);
+        publish(surface, &[3; 8]);
         let clipped = Rect {
             x: 4,
             y: 0,
@@ -5148,7 +5764,7 @@ mod tests {
 
         // A fractional-height layer is independently undrawable at 1x.
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 1.0, 0.1));
-        publish(surface, [4; 8]);
+        publish(surface, &[4; 8]);
         for _ in 0..5 {
             assert!(!surface_contents_changed(view, one, one));
             render(view, &mut store, one, one, Pass::Sublayers);
@@ -5178,7 +5794,7 @@ mod tests {
         send::<Id, ()>(root, "addSublayer:", parent);
         send::<Id, ()>(parent, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [1; 8]);
+        publish(surface, &[1; 8]);
         replace_contents(child, surface as Id);
         let whole = Rect {
             x: 0,
@@ -5188,7 +5804,7 @@ mod tests {
         };
         let mut store = Store::for_tests(8, 8);
         render(view, &mut store, whole, whole, Pass::Sublayers);
-        publish(surface, [2; 8]);
+        publish(surface, &[2; 8]);
         with_node(parent, |node| node.masks_to_bounds = true);
         for _ in 0..5 {
             assert!(!surface_contents_changed(view, whole, whole));
@@ -5201,7 +5817,7 @@ mod tests {
         assert!(!surface_contents_changed(view, whole, whole));
         assert_eq!(layer_image(child), [2; 8]);
 
-        publish(surface, [3; 8]);
+        publish(surface, &[3; 8]);
         with_node(parent, |node| node.masks_to_bounds = true);
         send::<NSRect, ()>(parent, "setFrame:", rect(0.0, 0.0, 1.0, 2.0));
         // The child sits to the right of the parent's pixel clip.
@@ -5230,7 +5846,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(0.1, 0.0, 0.1, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [1; 8]);
+        publish(surface, &[1; 8]);
         replace_contents(child, surface as Id);
         let whole = Rect {
             x: 0,
@@ -5240,7 +5856,7 @@ mod tests {
         };
         let mut store = Store::for_tests(8, 8);
         render(view, &mut store, whole, whole, Pass::Sublayers);
-        publish(surface, [2; 8]);
+        publish(surface, &[2; 8]);
         assert!(!surface_contents_changed(view, whole, whole));
         // Rounding two endpoints, rather than just the width, makes this 1px.
         send::<NSRect, ()>(child, "setFrame:", rect(0.45, 0.0, 0.1, 1.0));
@@ -5366,6 +5982,54 @@ mod tests {
             !metal_paint_steps(metal, &[], darwin::mach::media_time()).is_empty(),
             "a visible opacity transition must rediscover previously hidden descendants"
         );
+        objc::arc::pool_pop(pool);
+    }
+
+    /// Expected pixels are an Apple silicon `CARenderer`'s over white.
+    #[test]
+    fn transform_layer_draws_only_its_sublayers() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let object = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        let view: Id = send(object, "initWithFrame:", rect(0., 0., 8., 8.));
+        let class = |name| objc::class::ptr(objc::class::lookup(name).unwrap()) as Id;
+        let metal: Id = send(class(c"CAMetalLayer"), "layer", ());
+        let group: Id = send(class(c"CATransformLayer"), "layer", ());
+        let bottom: Id = send(class(c"CALayer"), "layer", ());
+        let top: Id = send(class(c"CALayer"), "layer", ());
+        send::<Id, ()>(view, "setLayer:", metal);
+        send::<NSRect, ()>(group, "setFrame:", rect(0., 0., 2., 2.));
+        for child in [bottom, top] {
+            send::<NSRect, ()>(child, "setFrame:", rect(0., 0., 8., 8.));
+        }
+        let red = unsafe { crate::cgcontext::CGColorCreateGenericRGB(1., 0., 0., 1.) };
+        let blue = unsafe { crate::cgcontext::CGColorCreateGenericRGB(0., 0., 1., 1.) };
+        send::<CFTypeRef, ()>(group, "setBackgroundColor:", red);
+        send::<u8, ()>(group, "setMasksToBounds:", 1);
+        assert_eq!(send::<(), CFTypeRef>(group, "backgroundColor", ()), red);
+        assert_eq!(send::<(), u8>(group, "masksToBounds", ()), 1);
+        send::<f32, ()>(group, "setOpacity:", 0.5);
+        send::<Id, ()>(metal, "addSublayer:", group);
+        let middle = || {
+            let whole = Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            };
+            let mut image = Store::for_tests(8, 8);
+            image.pixels.fill(255);
+            render_metal_sublayers_selected(view, &mut image, whole, whole, &[], &[]);
+            <[u8; 4]>::try_from(&image.pixels[(4 * 8 + 4) * 4..(4 * 8 + 5) * 4]).unwrap()
+        };
+        assert_eq!(middle(), [255; 4], "its own background is not drawn");
+        send::<CFTypeRef, ()>(bottom, "setBackgroundColor:", red);
+        send::<CFTypeRef, ()>(top, "setBackgroundColor:", blue);
+        send::<Id, ()>(group, "addSublayer:", bottom);
+        send::<Id, ()>(group, "addSublayer:", top);
+        for (channel, expected) in middle().into_iter().zip([191u8, 63, 127, 255]) {
+            assert!(channel.abs_diff(expected) <= 1, "{channel} for {expected}");
+        }
         objc::arc::pool_pop(pool);
     }
 
@@ -5560,7 +6224,7 @@ mod tests {
         send::<f64, ()>(layer, "setCornerRadius:", 8.);
 
         let surface = surface();
-        publish(surface, [0, 0, 255, 255, 0, 0, 255, 255]);
+        publish(surface, &[0, 0, 255, 255, 0, 0, 255, 255]);
         send::<Id, ()>(layer, "setContents:", surface as Id);
         assert_native(&render());
         send::<u8, ()>(layer, "setMasksToBounds:", 0);
@@ -5672,7 +6336,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(6., 7., 2., 1.));
         send::<Id, ()>(metal_a, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [2, 4, 6, 255, 2, 4, 6, 255]);
+        publish(surface, &[2, 4, 6, 255, 2, 4, 6, 255]);
         replace_contents(child, surface as Id);
         crate::view::flush_metal_scenes();
         assert_eq!(crate::view::surface_poll_owner_count_for_test(a_sdl), 1);
@@ -5702,7 +6366,7 @@ mod tests {
             .find(|item| item.native_pixels.is_some())
             .unwrap()
             .native_revision;
-        publish(surface, [12, 24, 36, 255, 12, 24, 36, 255]);
+        publish(surface, &[12, 24, 36, 255, 12, 24, 36, 255]);
         crate::view::flush_metal_scenes();
         let updated = crate::view::metal_scene(b_sdl).unwrap();
         let source = updated
@@ -5940,7 +6604,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(6., 7., 2., 1.));
         send::<Id, ()>(metal, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [4, 8, 12, 255, 4, 8, 12, 255]);
+        publish(surface, &[4, 8, 12, 255, 4, 8, 12, 255]);
         replace_contents(child, surface as Id);
         crate::view::flush_metal_scenes();
         let initial = crate::view::metal_scene(sdl).unwrap();
@@ -5952,7 +6616,7 @@ mod tests {
         let revision = native.native_revision;
         assert_eq!(&pixels[..4], &[4, 8, 12, 255]);
         // The exact same IOSurface object and CALayer contents pointer are kept.
-        publish(surface, [14, 28, 42, 255, 14, 28, 42, 255]);
+        publish(surface, &[14, 28, 42, 255, 14, 28, 42, 255]);
         crate::view::flush_metal_scenes();
         let updated = crate::view::metal_scene(sdl).unwrap();
         let next = updated
@@ -5994,7 +6658,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(8., 1., 1., 1.));
         send::<Id, ()>(root, "addSublayer:", child);
         let surface = surface();
-        publish(surface, [255; 8]);
+        publish(surface, &[255; 8]);
         replace_contents(child, surface as Id);
         set_gravity(child, Gravity::Right);
         let frame = Rect {
@@ -6095,7 +6759,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(7.6, 0.0, 1.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let image = surface();
-        publish(image, [0, 0, 255, 255, 0, 0, 255, 255]);
+        publish(image, &[0, 0, 255, 255, 0, 0, 255, 255]);
         replace_contents(child, image as Id);
         let whole = Rect {
             x: 0,
@@ -6105,7 +6769,7 @@ mod tests {
         };
         let mut store = Store::for_tests(8, 8);
         render(view, &mut store, whole, whole, Pass::Sublayers);
-        publish(image, [0, 255, 0, 255, 0, 255, 0, 255]);
+        publish(image, &[0, 255, 0, 255, 0, 255, 0, 255]);
         assert!(!surface_contents_changed(view, whole, whole));
         with_node(child, |node| node.gravity = Gravity::Right);
         assert!(surface_contents_changed(view, whole, whole));
@@ -6135,7 +6799,7 @@ mod tests {
         send::<Id, ()>(root, "addSublayer:", child);
         with_node(child, |node| node.gravity = Gravity::Right);
         let surface = surface();
-        publish(surface, [1; 8]);
+        publish(surface, &[1; 8]);
         replace_contents(child, surface as Id);
         let whole = Rect {
             x: 0,
@@ -6145,7 +6809,7 @@ mod tests {
         };
         let mut store = Store::for_tests(8, 8);
         render(view, &mut store, whole, whole, Pass::Sublayers);
-        publish(surface, [2; 8]);
+        publish(surface, &[2; 8]);
         for _ in 0..5 {
             assert!(
                 !surface_contents_changed(view, whole, whole),
@@ -6176,7 +6840,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(20.0, 20.0, 2.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let image = surface();
-        publish(image, [1; 8]);
+        publish(image, &[1; 8]);
         replace_contents(child, image as Id);
         let whole = Rect {
             x: 0,
@@ -6185,7 +6849,7 @@ mod tests {
             height: 8,
         };
         let mut store = Store::for_tests(8, 8);
-        publish(image, [2; 8]);
+        publish(image, &[2; 8]);
         for gravity in [
             Gravity::Resize,
             Gravity::ResizeAspect,
@@ -6221,7 +6885,7 @@ mod tests {
         let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
         let layer: Id = send(class, "layer", ());
         let image = surface();
-        publish(image, [1; 8]);
+        publish(image, &[1; 8]);
         assert!(!replace_contents(layer, image as Id));
         assert_eq!(layer_image(layer), [1; 8]);
         unsafe {
@@ -6242,7 +6906,7 @@ mod tests {
         );
         // The same guarantee applies when replacing with a different surface object.
         let next = surface();
-        publish(next, [3; 8]);
+        publish(next, &[3; 8]);
         assert!(replace_contents(layer, next as Id));
         unsafe {
             corefoundation::api::CFRelease(image);
@@ -6264,7 +6928,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(0.0, 0.0, 2.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let image = surface();
-        publish(image, [1; 8]);
+        publish(image, &[1; 8]);
         send::<Id, ()>(child, "setContents:", image as Id);
         let whole = Rect {
             x: 0,
@@ -6305,10 +6969,10 @@ mod tests {
         send::<Id, ()>(root, "addSublayer:", zero);
         send::<Id, ()>(zero, "addSublayer:", child);
         let image = surface();
-        publish(image, [1; 8]);
+        publish(image, &[1; 8]);
         replace_contents(child, image as Id);
         assert_eq!(layer_image(child), [1; 8]);
-        publish(image, [2; 8]);
+        publish(image, &[2; 8]);
         assert!(surface_tree_changed(root, 0));
         with_node(zero, |node| node.masks_to_bounds = true);
         assert!(!surface_tree_changed(root, 0));
@@ -6333,7 +6997,7 @@ mod tests {
         send::<NSRect, ()>(child, "setFrame:", rect(3.0, 1.0, 2.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let image = surface();
-        publish(image, [1; 8]);
+        publish(image, &[1; 8]);
         replace_contents(child, image as Id);
         let whole = Rect {
             x: 0,
@@ -6343,7 +7007,7 @@ mod tests {
         };
         let mut store = Store::for_tests(8, 8);
         render(view, &mut store, whole, whole, Pass::Sublayers);
-        publish(image, [2; 8]);
+        publish(image, &[2; 8]);
         assert_eq!(
             surface_contents_damage(view, whole, whole),
             vec![Rect {
@@ -6390,8 +7054,8 @@ mod tests {
         let child = new_layer(rect(3.0, 1.0, 2.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let (first, second) = (surface(), surface());
-        publish(first, [1; 8]);
-        publish(second, [1, 1, 1, 1, 2, 2, 2, 2]);
+        publish(first, &[1; 8]);
+        publish(second, &[1, 1, 1, 1, 2, 2, 2, 2]);
         replace_contents(child, first as Id);
         replace_contents(child, second as Id);
         let whole = pixel_rect(0, 0, 8, 8);
@@ -6409,14 +7073,38 @@ mod tests {
     }
 
     #[test]
+    fn contents_the_gpu_shows_from_memory_are_not_copied() {
+        let pool = objc::arc::pool_push();
+        let (_view, root) = layered_view(8.0, 8.0);
+        let (first, second) = (surface(), surface());
+        publish(first, &[1; 8]);
+        publish(second, &[2; 8]);
+        let copied = || read_node(root, |node| node.unwrap().surface_snapshot.is_some());
+        replace_contents(root, first as Id);
+        set_shown_from_memory(root, true);
+        replace_contents(root, second as Id);
+        let shares_memory = crate::backing::surface_dmabuf(second, false).is_some();
+        assert_eq!(copied(), !shares_memory);
+        // Drawn on the CPU, its next contents are copied again.
+        with_contents(root, |_| ());
+        replace_contents(root, first as Id);
+        assert!(copied());
+        unsafe {
+            corefoundation::api::CFRelease(first);
+            corefoundation::api::CFRelease(second);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
     fn a_change_the_clip_hides_is_damaged_once_the_clip_shows_it() {
         let pool = objc::arc::pool_push();
         let (view, root) = layered_view(8.0, 8.0);
         let child = new_layer(rect(3.0, 1.0, 2.0, 1.0));
         send::<Id, ()>(root, "addSublayer:", child);
         let (first, second) = (surface(), surface());
-        publish(first, [1; 8]);
-        publish(second, [2; 8]);
+        publish(first, &[1; 8]);
+        publish(second, &[2; 8]);
         replace_contents(child, first as Id);
         replace_contents(child, second as Id);
         let pixel = |x| pixel_rect(x, 6, 1, 1);
@@ -6445,8 +7133,8 @@ mod tests {
         with_node(child, |node| node.transform = doubled);
         send::<Id, ()>(root, "addSublayer:", child);
         let (first, second) = (surface(), surface());
-        publish(first, [1; 8]);
-        publish(second, [1, 1, 1, 1, 2, 2, 2, 2]);
+        publish(first, &[1; 8]);
+        publish(second, &[1, 1, 1, 1, 2, 2, 2, 2]);
         replace_contents(child, first as Id);
         let before = render_sublayers(view, 8, 8);
         replace_contents(child, second as Id);
@@ -6543,8 +7231,8 @@ mod tests {
         let layer: Id = send(class, "layer", ());
         let first = surface();
         let later = surface();
-        publish(first, [1; 8]);
-        publish(later, [2; 8]);
+        publish(first, &[1; 8]);
+        publish(later, &[2; 8]);
         let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
         let resume = std::sync::Arc::new(std::sync::Barrier::new(2));
         let address = layer as usize;
@@ -6648,7 +7336,7 @@ mod tests {
         let layer: Id = send(class, "layer", ());
         let old = surface_sized(2, 1);
         let next = surface_sized(1, 2);
-        publish(old, [4; 8]);
+        publish(old, &[4; 8]);
         replace_contents(layer, old as Id);
         assert_eq!(layer_image(layer), [4; 8]);
         // SAFETY: this test owns the 1x2 surface.
@@ -6808,7 +7496,7 @@ mod tests {
         send::<NSPoint, ()>(child, "setPosition:", NSPoint { x: 3.0, y: 2.0 });
 
         assert_eq!(red_columns(&render_sublayers(view, 10, 4)), [1, 2, 3, 4]);
-        let frame: NSRect = send(child, "frame", ());
+        let frame: NSRect = send_rect_stret(child, "frame");
         assert_eq!((frame.origin.x, frame.size.width), (1.0, 4.0));
         objc::arc::pool_pop(pool);
     }
@@ -6901,7 +7589,7 @@ mod tests {
         let (view, root) = layered_view(2.0, 1.0);
         let child = new_layer(rect(0.0, 0.0, 2.0, 1.0));
         let surface = surface();
-        publish(surface, [0, 0, 0, 0, 0, 0, 128, 128]);
+        publish(surface, &[0, 0, 0, 0, 0, 0, 128, 128]);
         send::<Id, ()>(child, "setContents:", surface as Id);
         send::<Id, ()>(root, "addSublayer:", child);
         send::<u8, ()>(child, "setContentsOpaque:", 1);

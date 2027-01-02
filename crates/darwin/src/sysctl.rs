@@ -22,8 +22,13 @@ const KERN_BOOTTIME: i32 = 21;
 pub const KERN_OSVERSION: i32 = 65;
 const KERN_OSPRODUCTVERSION: i32 = 138;
 const KERN_OSPRODUCTVERSIONCOMPAT: i32 = 137;
-/// Darwin numbers this at boot (`OID_AUTO`); this is this module's number.
+/// Darwin numbers these at boot (`OID_AUTO`); they are this module's numbers.
 const KERN_MEMORYSTATUS_LEVEL: i32 = 139;
+const KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL: i32 = 140;
+const KERN_HV_VMM_PRESENT: i32 = 141;
+
+/// `kVMPressureNormal`.
+const VM_PRESSURE_NORMAL: u32 = 1;
 
 /// `CTL_VM` second-level identifiers.
 const VM_SWAPUSAGE: i32 = 5;
@@ -56,6 +61,14 @@ pub enum GuestArch {
 }
 
 impl GuestArch {
+    /// The architecture as this runtime's options and files spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuestArch::X86_64 => "x86-64",
+            GuestArch::Arm64 => "arm64",
+        }
+    }
+
     /// `hw.machine`, which is what `uname -m` prints.
     fn machine(self) -> &'static str {
         match self {
@@ -138,12 +151,13 @@ fn reports_translation(value: Option<&std::ffi::OsStr>) -> bool {
 ///
 /// Only Apple silicon has Rosetta, so an Intel Mac answers `ENOENT`; a program
 /// reads that as "native x86-64". An arm64 host is Apple silicon, where
-/// a native process reads 0. A translated guest reads 1 on every host, because
-/// that is what an x86-64 binary sees on the only Macs that translate.
+/// a native process reads 0, as an arm64 guest does on every host. A translated guest
+/// reads 1 on every host, because that is what an x86-64 binary sees on the only Macs
+/// that translate.
 fn proc_translated() -> Option<u32> {
     match is_translated() {
         true => Some(1),
-        false if cfg!(target_arch = "aarch64") => Some(0),
+        false if cfg!(target_arch = "aarch64") || guest_arch() == GuestArch::Arm64 => Some(0),
         false => None,
     }
 }
@@ -358,6 +372,19 @@ const KEYS: &[Key] = &[
         mib: &[CTL_KERN, KERN_MEMORYSTATUS_LEVEL],
         source: Source::Host(|| Some(Value::U32(memorystatus_level()))),
     },
+    // `kVMPressureNormal`: no host here tells a process it is short of memory
+    // the way Darwin's does.
+    Key {
+        name: "kern.memorystatus_vm_pressure_level",
+        mib: &[CTL_KERN, KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL],
+        source: Source::Host(|| Some(Value::U32(VM_PRESSURE_NORMAL))),
+    },
+    // Whether Darwin is itself a virtual machine's guest, which Rosemary is not.
+    Key {
+        name: "kern.hv_vmm_present",
+        mib: &[CTL_KERN, KERN_HV_VMM_PRESENT],
+        source: Source::Host(|| Some(Value::U32(0))),
+    },
     Key {
         name: "vm.swapusage",
         mib: &[CTL_VM, VM_SWAPUSAGE],
@@ -455,7 +482,7 @@ const KEYS: &[Key] = &[
     Key {
         name: "hw.pagesize",
         mib: &[CTL_HW, HW_PAGESIZE],
-        source: Source::Host(|| Some(Value::U32(page_size()))),
+        source: Source::Host(|| Some(Value::U32(starnix::system::page_size() as u32))),
     },
     Key {
         name: "hw.memsize",
@@ -763,7 +790,7 @@ fn swap_usage() -> Option<Value> {
     for field in [swap.total, swap.free, swap.total - swap.free] {
         bytes.extend_from_slice(&field.to_ne_bytes());
     }
-    bytes.extend_from_slice(&page_size().to_ne_bytes());
+    bytes.extend_from_slice(&(starnix::system::page_size() as u32).to_ne_bytes());
     // `xsu_encrypted`, which this layer has no way to know of the host's swap.
     bytes.extend_from_slice(&0u32.to_ne_bytes());
     Some(Value::Bytes(bytes))
@@ -833,10 +860,6 @@ pub(crate) fn physical_cpus() -> u32 {
     starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
 }
 
-pub(crate) fn page_size() -> u32 {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u32
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn memsize() -> u64 {
     let mut size = 0u64;
@@ -871,7 +894,7 @@ pub(crate) fn memsize() -> u64 {
         // conventional one: a guest sizing a cache off zero divides by it.
         return 8 * 1024 * 1024 * 1024;
     }
-    pages as u64 * page_size() as u64
+    pages as u64 * starnix::system::page_size()
 }
 
 /// Copy `value` out under the `oldp`/`oldlenp` protocol every `sysctl` key follows.

@@ -157,6 +157,13 @@ unsafe extern "C" fn refresh_interval(receiver: Id, _sel: Sel) -> f64 {
     1.0 / refresh_rate(receiver)
 }
 
+/// The main screen's `-backingScaleFactor`, or one without a display.
+pub(crate) fn main_scale() -> f64 {
+    sdl3::video::displays().first().map_or(1.0, |display| {
+        f64::from(sdl3::video::display_content_scale(*display))
+    })
+}
+
 unsafe extern "C" fn backing_scale_factor(receiver: Id, _sel: Sel) -> CGFloat {
     sdl3::video::display_content_scale(display_of(receiver)) as f64
 }
@@ -611,6 +618,11 @@ const CG_ERROR_FAILURE: i32 = 1001;
 /// Refused: SDL gives no exclusive claim on a display, and a caller told it has one
 /// would go on to assume it can change the mode. The caller is expected to carry on
 /// with a window, as it does when another process holds the display.
+#[allow(non_snake_case)]
+pub extern "C" fn CGDisplayUsesForceToGray() -> u8 {
+    0
+}
+
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGDisplayCapture(_display: u32) -> i32 {
     CG_ERROR_FAILURE
@@ -2488,16 +2500,10 @@ pub fn apply_mouse_association() {
 
 /// `bool CGEventSourceKeyState(CGEventSourceStateID, CGKeyCode)`.
 ///
-/// False for every key. This asks the *window server* whether a key is down
-/// right now, independently of the event queue, and there is no window server
-/// here to ask - SDL's keyboard state is this process's own view and answers a
-/// different question, one that is wrong in exactly the case the call exists
-/// for (a key pressed while the program was not focused).
-///
-/// False rather than refused because the return type has no error value: a
-/// caller gets "not pressed", which is the answer for all but one key at any
-/// moment anyway.
+/// FIXME (ACCURACY): a Mac asks the window server, which knows of keys held in
+/// any program. No host tells this process about those, so a key reads as up
+/// while no window here is focused.
 #[allow(non_snake_case)]
-pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, _key: u16) -> u8 {
-    0
+pub unsafe extern "C" fn CGEventSourceKeyState(_source: i32, key: u16) -> u8 {
+    crate::keymap::is_held(key, sdl3::video::key_is_held) as u8
 }

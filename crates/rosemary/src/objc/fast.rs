@@ -40,7 +40,7 @@ pub fn promotion(name: &str, resolved: u64) -> Option<Promotion> {
         None => return None,
     };
     Some(Promotion {
-        abi: abi_for(i),
+        abi: crate::abi::PromotedAbi::Scalar(abi_for(i)),
         address,
     })
 }
@@ -121,6 +121,7 @@ fn abi_for(i: usize) -> &'static FunctionAbi {
                 name: r.name,
                 types: r.types,
                 variadic: false,
+                named: None,
                 callbacks: &[],
                 reenters_guest: false,
                 reads_caller: false,

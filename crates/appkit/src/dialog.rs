@@ -373,7 +373,9 @@ impl Dialog {
                     return Outcome::Answered(answer);
                 }
             }
-            Event::WindowResized { window, .. } | Event::WindowBackingChanged { window }
+            Event::WindowResized { window, .. }
+            | Event::WindowBackingChanged { window }
+            | Event::WindowExposed { window }
                 if ours(window) =>
             {
                 self.paint();
@@ -396,10 +398,6 @@ impl Dialog {
             | Event::WindowState { window }
             | Event::WindowHitTest { window }
                 if ours(window) => {}
-            Event::Other(sdl3::video::event_type::WINDOW_EXPOSED) => {
-                self.paint();
-                return Outcome::Passed;
-            }
             Event::Other(sdl3::video::event_type::SYSTEM_THEME_CHANGED) => {
                 self.theme = theme();
                 self.paint();
@@ -446,9 +444,10 @@ fn dump(id: u32, surface: &sdl3::video::Presentation, pixels: &[u8]) {
 }
 
 /// The window a dialog is modal for: the key window, or any of the program's.
-fn parent() -> sdl3::Window {
+pub(crate) fn parent() -> sdl3::Window {
     // SDL leaves a child of a hidden window unmapped, so a program that
-    // ordered its only window out before alerting would get no dialog at all.
+    // ordered its only window out before alerting would get no dialog at all,
+    // and a Cocoa sheet on a hidden window shows the window again.
     let shown = |window: sdl3::Window| {
         !window.is_null() && sdl3::video::window_flags(window) & sdl3::video::flags::HIDDEN == 0
     };

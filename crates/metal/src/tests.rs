@@ -21,15 +21,19 @@ macro_rules! isolate_metal_fixture {
     };
 }
 
+mod arguments;
 mod control_flow;
 mod depth_stencil;
+mod fills;
 mod geometry;
 mod half_fallback;
 mod nonshared_events;
 mod pipeline_buffers;
 mod queue_order;
+mod recorder;
 mod short_fallback;
 mod source_constants;
+mod surfaces;
 mod texture_threads;
 mod viewports;
 
@@ -207,6 +211,10 @@ fn device_registers_the_metal_object_graph() {
         ),
         (c"RosemaryMTLCommandBuffer", "GPUStartTime"),
         (c"RosemaryMTLCommandBuffer", "GPUEndTime"),
+        (
+            c"RosemaryMTLCommandBuffer",
+            "presentDrawable:afterMinimumDuration:",
+        ),
         (c"MTLRenderPassDescriptor", "colorAttachments"),
         (c"MTLRenderPipelineDescriptor", "setVertexFunction:"),
         (c"MTLSamplerDescriptor", "setMinFilter:"),
@@ -580,6 +588,71 @@ fn a_translated_library_exposes_its_entry_points() {
     );
 }
 
+#[test]
+fn entry_point_name_getters_hand_back_autoreleased_objects() {
+    isolate_metal_fixture!();
+    let device = device_for_tests();
+    let library = source_library(device, TEST_KERNEL);
+    assert!(!library.is_null());
+    let count = |object: Id| unsafe { corefoundation::api::CFGetRetainCount(object as CFTypeRef) };
+    let pool = objc::arc::pool_push();
+    // SAFETY: a library this test made.
+    let names = objc::arc::retain(unsafe { library_function_names(library, std::ptr::null()) });
+    // SAFETY: the array `functionNames` just returned.
+    let entry = unsafe { corefoundation::api::CFArrayGetValueAtIndex(names as CFTypeRef, 0) as Id };
+    // SAFETY: a library and a name it just reported.
+    let function = unsafe { new_function_with_name(library, std::ptr::null(), entry) };
+    assert!(!function.is_null());
+    // SAFETY: a function this test made.
+    let name = objc::arc::retain(unsafe { function_name(function, std::ptr::null()) });
+    objc::arc::pool_pop(pool);
+    // Only this test's references are left, and the array's own for its entry.
+    assert_eq!(count(names), 1);
+    assert_eq!(count(entry), 1);
+    assert_eq!(count(name), 1);
+    objc::arc::release(name);
+    objc::arc::release(function);
+    objc::arc::release(names);
+}
+
+#[test]
+fn releasing_a_layer_frees_its_drawable_ring() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let class = objc::class::lookup(c"CAMetalLayer").expect("CAMetalLayer");
+    let layer = objc::object::create_instance(class, 0);
+    // SAFETY: `-init`, `-setDevice:` and `-setDrawableSize:` have the
+    // signatures they are called with here.
+    unsafe {
+        let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        assert_eq!(init(layer, objc::sel::get("init")), layer);
+        send_with_object(layer, "setDevice:", device);
+        let set_size: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSSize) =
+            std::mem::transmute(objc::msg::entry());
+        set_size(
+            layer,
+            objc::sel::get("setDrawableSize:"),
+            foundation::geometry::NSSize {
+                width: 64.0,
+                height: 64.0,
+            },
+        );
+    }
+    let pool = objc::arc::pool_push();
+    // SAFETY: the call the guest makes on a layer of its own.
+    let drawable = unsafe { crate::present::next_drawable(layer, objc::sel::get("nextDrawable")) };
+    assert!(!drawable.is_null());
+    // As a command buffer which never reached the queue gives it back.
+    crate::present::complete(drawable);
+    objc::arc::pool_pop(pool);
+    assert!(crate::present::layer_has_ring_for_test(layer as usize));
+    let address = layer as usize;
+    objc::arc::release(layer);
+    assert!(!crate::present::layer_has_ring_for_test(address));
+}
+
 fn constant_values() -> Id {
     bootstrap();
     object::make(
@@ -673,6 +746,108 @@ fn a_device_without_vulkan_refuses_resources() {
     unsafe {
         assert!(new_buffer(device, std::ptr::null(), 256, 0).is_null());
         assert!(new_command_queue(device, std::ptr::null()).is_null());
+    }
+}
+
+/// A kernel's own limit is its pipeline's, and one no device could honor
+/// makes no pipeline.
+#[test]
+fn a_kernel_pipeline_reports_the_thread_limit_it_declares() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let pipeline_of = |limit: u32| {
+        let source =
+            format!("[[max_total_threads_per_threadgroup({limit})]] kernel void clear() {{}}");
+        let library = source_library(device, &source);
+        assert!(!library.is_null());
+        let name = foundation::string::from_str("clear");
+        let mut error = std::ptr::null_mut();
+        // SAFETY: a library, and a function of it, this test made.
+        let pipeline = unsafe {
+            let function = new_function_with_name(library, std::ptr::null(), name);
+            new_compute_pipeline(device, std::ptr::null(), function, &mut error)
+        };
+        assert_eq!(pipeline.is_null(), !error.is_null());
+        pipeline
+    };
+    // SAFETY: the pipeline made above.
+    let limit = unsafe { send_number_result(pipeline_of(48), "maxTotalThreadsPerThreadgroup") };
+    assert_eq!(limit, 48);
+    assert!(pipeline_of(i32::MAX as u32).is_null());
+}
+
+/// A structure with matrices and arrays is a value a function builds and
+/// returns, as Dawn does with an external texture's parameters.
+#[test]
+fn a_structure_value_holds_matrices_and_arrays() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let source = "
+        struct Values { float scale; float3x2 matrix; float3x3 square; array<uint, 3> list; };
+        struct Packed { packed_float3 column; float pad; };
+        struct Input { float scale; float3x2 matrix; array<Packed, 3> square; uint list[3]; };
+        Values load(const constant Input* input) {
+            array<Packed, 3> const columns = (*input).square;
+            float3x3 const square = float3x3(float3(columns[0u].column),
+                float3(columns[1u].column), float3(columns[2u].column));
+            array<uint, 3> list = {};
+            for (uint i = 0; i < 3; i++) { list[i] = (*input).list[i]; }
+            return Values{.scale=(*input).scale, .matrix=(*input).matrix, .square=square,
+                          .list=list};
+        }
+        kernel void run(const constant Input* input [[buffer(0)]],
+                        device float* output [[buffer(1)]]) {
+            Values const values = load(input);
+            for (uint c = 0; c < 3; c++) {
+                output[c * 2] = values.matrix[c].x * values.scale;
+                output[c * 2 + 1] = values.matrix[c].y;
+                output[6 + c] = values.square[c].z;
+                output[9 + c] = float(values.list[c]);
+            }
+        }";
+    let library = source_library(device, source);
+    assert!(!library.is_null(), "the kernel must translate");
+    let mut error = std::ptr::null_mut();
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let name = foundation::string::from_str("run");
+        let function = new_function_with_name(library, std::ptr::null(), name);
+        let pipeline = new_compute_pipeline(device, std::ptr::null(), function, &mut error);
+        assert!(!pipeline.is_null());
+        let queue = new_command_queue(device, std::ptr::null());
+        // `matrix` and `square` start on the 8 and 4 bytes they align to.
+        let mut words = [0.0f32; 24];
+        words[0] = 2.0;
+        for (at, word) in words[2..20].iter_mut().enumerate() {
+            *word = at as f32 + 1.0;
+        }
+        for (at, word) in words[20..23].iter_mut().enumerate() {
+            *word = f32::from_bits(at as u32 + 40);
+        }
+        let input = new_buffer(device, std::ptr::null(), size_of_val(&words), 0);
+        let output = new_buffer(device, std::ptr::null(), 48, 0);
+        let contents = |buffer| object::body::<resource::Buffer>(buffer).inner.contents;
+        std::ptr::copy_nonoverlapping(words.as_ptr(), contents(input).cast(), words.len());
+        let command = send(queue, "commandBuffer");
+        let encoder = send(command, "computeCommandEncoder");
+        send_with_object(encoder, "setComputePipelineState:", pipeline);
+        set_buffer_at(encoder, input, 0, 0);
+        set_buffer_at(encoder, output, 0, 1);
+        dispatch(encoder, 1);
+        send_void(encoder, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let seen = std::slice::from_raw_parts(contents(output).cast::<f32>(), 12);
+        assert_eq!(
+            seen,
+            [
+                2.0, 2.0, 6.0, 4.0, 10.0, 6.0, 9.0, 13.0, 17.0, 40.0, 41.0, 42.0
+            ]
+        );
     }
 }
 
@@ -1437,11 +1612,14 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
         globals: Vec::new(),
         entries: vec![
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
+                max_total_threads: None,
                 function: 0,
                 stage: ir::Stage::Vertex,
                 resources: Vec::new(),
                 inputs: vec![ir::StageInput {
+                    gate: None,
                     argument: 0,
                     binding: ir::StageBinding::Location {
                         location: 0,
@@ -1455,19 +1633,26 @@ fn triangle_library() -> metal_translate::TranslatedLibrary {
                     binding: ir::StageBinding::Builtin(ir::Builtin::Position),
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
             ir::EntryPoint {
+                argument_buffers: Vec::new(),
                 early_fragment_tests: false,
+                max_total_threads: None,
                 function: 1,
                 stage: ir::Stage::Fragment,
                 resources: Vec::new(),
                 inputs: Vec::new(),
                 outputs: vec![ir::StageOutput {
                     field: None,
-                    binding: ir::StageBinding::RenderTarget { index: 0 },
+                    binding: ir::StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                     name: None,
                     invariant: false,
+                    gate: None,
                 }],
             },
         ],
@@ -2032,6 +2217,31 @@ fn a_shared_event_notification_runs_on_its_listener() {
         assert_eq!(*notified, Some((event as usize, 7)));
         objc::arc::release(listener);
         objc::arc::release(event);
+    }
+}
+
+/// The driver frees what the worker waits in as the process exits.
+#[test]
+fn exit_brings_the_shared_event_worker_out_of_the_driver() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let block = GlobalBlock::new(record_event_notification as *const std::ffi::c_void);
+    // SAFETY: live Metal objects and a global notification block.
+    unsafe {
+        let event = send(device, "newSharedEvent");
+        let listener = send(
+            objc::class::ptr(objc::class::lookup(c"MTLSharedEventListener").unwrap()) as Id,
+            "new",
+        );
+        let (notify, sel) = method::<unsafe extern "C" fn(Id, Sel, Id, u64, Id)>(
+            event,
+            "notifyListener:atValue:block:",
+        );
+        // Never signalled, so the worker is left waiting for it.
+        notify(event, sel, listener, 7, block.id());
+        assert!(crate::event::stop_workers_for_test());
     }
 }
 
@@ -3037,8 +3247,12 @@ fragment float4 resource_fragment(VertexOut in [[stage_in]],
 /// The pipeline of [`RESOURCE_DRAW_SOURCE`]: a float4 vertex stream at index
 /// 0, drawing into one `BGRA8Unorm` attachment.
 fn resource_draw_pipeline(device: Id) -> Id {
+    resource_draw_pipeline_from(device, RESOURCE_DRAW_SOURCE)
+}
+
+fn resource_draw_pipeline_from(device: Id, source: &str) -> Id {
     const FLOAT4: u64 = 31; // MTLVertexFormatFloat4
-    let library = source_library(device, RESOURCE_DRAW_SOURCE);
+    let library = source_library(device, source);
     assert!(!library.is_null(), "the benchmark shaders must translate");
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
@@ -3835,7 +4049,9 @@ impl SamplingDraw {
     }
 }
 
-fn recorded_barriers() -> u64 {
+/// Barriers recorded by the calls made on `command` and before them.
+fn recorded_barriers(command: Id) -> u64 {
+    encoder::settle_for_test(command);
     encoder::TEST_RECORDED_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -3844,6 +4060,51 @@ fn assert_all(pixels: &[[u8; 4]], expected: [u8; 4], what: &str) {
         pixels.iter().all(|pixel| *pixel == expected),
         "{what}: {pixels:?}"
     );
+}
+
+#[test]
+fn indexed_draws_start_at_the_requested_byte_offset() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    const UINT16: u64 = 0; // MTLIndexTypeUInt16
+    const UINT32: u64 = 1; // MTLIndexTypeUInt32
+    const TRIANGLES: u64 = 3; // MTLPrimitiveTypeTriangle
+    let fixture = SamplingDraw::new(device);
+    let (red, blue) = (fixture.filled(RED), fixture.filled(BLUE));
+    // The first triangle is degenerate. The one at index four covers the target.
+    let indices = [0u16, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0];
+    let short = indices.map(u16::to_ne_bytes);
+    let long = indices.map(|index| u32::from(index).to_ne_bytes());
+    for (kind, offset, bytes) in [
+        (UINT16, 8, short.as_flattened()),
+        (UINT32, 16, long.as_flattened()),
+    ] {
+        let buffer = buffer_with_bytes(device, bytes);
+        let target = fixture.target();
+        // SAFETY: objects this test made, sent the selectors they implement.
+        unsafe {
+            let command = send(fixture.queue, "commandBuffer");
+            let pass = render_encoder(command, single_target_pass(target, LOAD_CLEAR, BLUE));
+            fixture.prepare(pass, red);
+            let (draw, sel) = method::<unsafe extern "C" fn(Id, Sel, u64, u64, u64, Id, u64)>(
+                pass,
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+            );
+            draw(pass, sel, TRIANGLES, 3, kind, buffer, 0);
+            draw(pass, sel, TRIANGLES, 3, kind, buffer, offset);
+            fixture.bind(pass, blue);
+            draw(pass, sel, TRIANGLES, 3, kind, buffer, 0);
+            send_void(pass, "endEncoding");
+            objc::arc::release(buffer);
+            assert_all(
+                &fixture.read(command, &[target])[0],
+                RED_PIXEL,
+                "indexed draw",
+            );
+        }
+    }
 }
 
 /// Passes which share no resource are not ordered against each other: no
@@ -3860,14 +4121,14 @@ fn passes_sharing_nothing_record_no_barrier_between_them() {
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
         let command = send(fixture.queue, "commandBuffer");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         for (target, source) in [(first, blue), (second, red)] {
             let pass = render_encoder(command, single_target_pass(target, LOAD_DONT_CARE, BLUE));
             fixture.prepare(pass, source);
             draw(pass, 3);
             send_void(pass, "endEncoding");
         }
-        assert_eq!(recorded_barriers() - before, 0);
+        assert_eq!(recorded_barriers(command) - before, 0);
         let pixels = fixture.read(command, &[first, second]);
         assert_all(&pixels[0], BLUE_PIXEL, "first pass");
         assert_all(&pixels[1], RED_PIXEL, "second pass");
@@ -3901,14 +4162,14 @@ fn check_split_pass_sees_earlier_pass(device: Id) {
         let command = send(fixture.queue, "commandBuffer");
         let clear = render_encoder(command, single_target_pass(drawn, LOAD_CLEAR, BLUE));
         send_void(clear, "endEncoding");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         let pass = render_encoder(command, single_target_pass(target, LOAD_DONT_CARE, RED));
         fixture.prepare(pass, red);
         draw(pass, 3);
         fixture.bind(pass, drawn);
         draw(pass, 3);
         send_void(pass, "endEncoding");
-        assert_eq!(recorded_barriers() - before, 1, "one split");
+        assert_eq!(recorded_barriers(command) - before, 1, "one split");
         let pixels = fixture.read(command, &[target]);
         assert_all(&pixels[0], BLUE_PIXEL, "the draw after the split");
     }
@@ -3932,13 +4193,82 @@ fn a_pass_overwriting_a_texture_waits_for_the_pass_which_sampled_it() {
         fixture.prepare(pass, sampled);
         draw(pass, 3);
         send_void(pass, "endEncoding");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         let clear = render_encoder(command, single_target_pass(sampled, LOAD_CLEAR, RED));
         send_void(clear, "endEncoding");
-        assert_eq!(recorded_barriers() - before, 1);
+        assert_eq!(recorded_barriers(command) - before, 1);
         let pixels = fixture.read(command, &[target, sampled]);
         assert_all(&pixels[0], BLUE_PIXEL, "what the first pass sampled");
         assert_all(&pixels[1], RED_PIXEL, "the overwritten texture");
+    }
+}
+
+/// A copy within a blit encoder which reads what an earlier copy wrote waits
+/// for it, as Metal orders them, and sees what it wrote.
+#[test]
+fn a_copy_reading_what_an_earlier_copy_wrote_waits_for_it() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let words = [7u32; 4];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let source = new_buffer_with_bytes(device, std::ptr::null(), words.as_ptr().cast(), 16, 0);
+        let (middle, last) = (
+            new_buffer(device, std::ptr::null(), 16, 0),
+            new_buffer(device, std::ptr::null(), 16, 0),
+        );
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        let before = recorded_barriers(command);
+        copy_buffer(blit, source, middle, 16);
+        assert_eq!(recorded_barriers(command) - before, 0, "the first copy");
+        copy_buffer(blit, middle, last, 16);
+        assert_eq!(
+            recorded_barriers(command) - before,
+            1,
+            "the copy reading it"
+        );
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        let contents = object::body::<resource::Buffer>(last).inner.contents as *const u32;
+        assert_eq!(std::slice::from_raw_parts(contents, 4), words);
+        for buffer in [source, middle, last] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
+/// Copies within a blit encoder which touch different ranges are left to
+/// overlap.
+#[test]
+fn copies_touching_different_ranges_record_no_barrier_between_them() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let (source, destination) = (
+            new_buffer(device, std::ptr::null(), 32, 0),
+            new_buffer(device, std::ptr::null(), 32, 0),
+        );
+        let queue = new_command_queue(device, std::ptr::null());
+        let command = send(queue, "commandBuffer");
+        let blit = send(command, "blitCommandEncoder");
+        let before = recorded_barriers(command);
+        copy_buffer_range(blit, source, 0, destination, 0, 16);
+        copy_buffer_range(blit, source, 16, destination, 16, 16);
+        assert_eq!(recorded_barriers(command) - before, 0);
+        send_void(blit, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+        for buffer in [source, destination] {
+            objc::arc::release(buffer);
+        }
     }
 }
 
@@ -3977,20 +4307,20 @@ fn a_copy_nothing_earlier_touched_waits_until_the_next_pass() {
         fixture.prepare(pass, blue);
         draw(pass, 3);
         send_void(pass, "endEncoding");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         let blit = send(command, "blitCommandEncoder");
         copy_buffer_to_texture(blit, red, uploaded, HAZARD_SIZE);
         send_void(blit, "endEncoding");
-        assert_eq!(recorded_barriers() - before, 0, "the copy");
+        assert_eq!(recorded_barriers(command) - before, 0, "the copy");
         let pass = render_encoder(command, single_target_pass(target, LOAD_DONT_CARE, BLUE));
         fixture.prepare(pass, blue);
         draw(pass, 3);
-        assert_eq!(recorded_barriers() - before, 1, "the pass beginning");
+        assert_eq!(recorded_barriers(command) - before, 1, "the pass beginning");
         fixture.bind(pass, uploaded);
         draw(pass, 3);
         send_void(pass, "endEncoding");
         assert_eq!(
-            recorded_barriers() - before,
+            recorded_barriers(command) - before,
             1,
             "the pass sampling the copy"
         );
@@ -4019,11 +4349,11 @@ fn a_copy_over_a_texture_waits_for_the_pass_which_sampled_it() {
         fixture.prepare(pass, sampled);
         draw(pass, 3);
         send_void(pass, "endEncoding");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         let blit = send(command, "blitCommandEncoder");
         copy_buffer_to_texture(blit, red, sampled, HAZARD_SIZE);
         send_void(blit, "endEncoding");
-        assert_eq!(recorded_barriers() - before, 1);
+        assert_eq!(recorded_barriers(command) - before, 1);
         let pixels = fixture.read(command, &[target, sampled]);
         assert_all(&pixels[0], BLUE_PIXEL, "what the pass sampled");
         assert_all(&pixels[1], RED_PIXEL, "the copied texture");
@@ -4046,12 +4376,12 @@ fn a_pass_drawing_over_an_earlier_passes_attachment_lands_after_it() {
         let command = send(fixture.queue, "commandBuffer");
         let clear = render_encoder(command, single_target_pass(target, LOAD_CLEAR, BLUE));
         send_void(clear, "endEncoding");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         let pass = render_encoder(command, single_target_pass(target, LOAD_LOAD, BLUE));
         fixture.prepare(pass, red);
         draw(pass, 3);
         send_void(pass, "endEncoding");
-        assert_eq!(recorded_barriers() - before, 1);
+        assert_eq!(recorded_barriers(command) - before, 1);
         let pixels = fixture.read(command, &[target]);
         assert_all(&pixels[0], RED_PIXEL, "the later pass");
     }
@@ -4070,10 +4400,10 @@ fn a_pass_which_loads_and_draws_nothing_leaves_its_attachment_alone() {
     // SAFETY: objects this test made, sent the selectors they implement.
     unsafe {
         let command = send(fixture.queue, "commandBuffer");
-        let before = recorded_barriers();
+        let before = recorded_barriers(command);
         let pass = render_encoder(command, single_target_pass(target, LOAD_LOAD, RED));
         send_void(pass, "endEncoding");
-        assert_eq!(recorded_barriers() - before, 0);
+        assert_eq!(recorded_barriers(command) - before, 0);
         let pixels = fixture.read(command, &[target]);
         assert_all(&pixels[0], BLUE_PIXEL, "the loaded attachment");
     }
@@ -4726,6 +5056,96 @@ fn visibility_results_add_each_offsets_runs_in_a_pass() {
     assert_eq!(result_at(results, 2), UNTOUCHED);
 }
 
+#[test]
+fn visibility_results_keep_their_offsets_across_query_pools() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+
+    const POOL: usize = gpu::OCCLUSION_QUERIES as usize;
+    const LAST: usize = 2 * POOL;
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let mut words: Vec<_> = (1..=LAST).collect();
+    // After sorting, consecutive query indices straddle two different pools.
+    words.swap(POOL - 1, LAST - 1);
+    // The third pool's queries 0 and 2 end up adjacent, with 1 elsewhere.
+    words.extend([LAST, 1, LAST]);
+
+    let results = results_buffer(device, LAST + 2, UNTOUCHED);
+    let pass = fixture.pass(results);
+    let mut expected = [0; LAST + 2];
+    expected[0] = UNTOUCHED;
+    expected[LAST + 1] = UNTOUCHED;
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        for (index, word) in words.into_iter().enumerate() {
+            set_visibility_mode(render, VISIBILITY_COUNTING, (word * 8) as u64);
+            // Different counts expose copies from the wrong query.
+            let draws = 1 + index as u64 % 3;
+            for _ in 0..draws {
+                draw(render, 3);
+            }
+            expected[word] += draws * COVERING_SIZE * COVERING_SIZE;
+        }
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    for (word, count) in expected.into_iter().enumerate() {
+        assert_eq!(result_at(results, word), count, "visibility word {word}");
+    }
+}
+
+/// Setting the mode and offset already counting takes no new query, and the
+/// result still holds every counted draw.
+#[test]
+fn setting_the_same_visibility_result_again_keeps_the_query() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    let results = results_buffer(device, 2, 0);
+    let pass = fixture.pass(results);
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        let taken = || crate::encoder::queries_taken(command);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 0);
+        draw(render, 3);
+        assert_eq!(taken(), 1, "the same mode and offset");
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        draw(render, 3);
+        assert_eq!(taken(), 2, "another offset");
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        draw(render, 3);
+        set_visibility_mode(render, VISIBILITY_COUNTING, 8);
+        draw(render, 3);
+        assert_eq!(taken(), 3, "after disabling");
+        // An unknown mode ends the query, so this draw is not counted.
+        set_visibility_mode(render, 99, 8);
+        draw(render, 3);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    assert_eq!(result_at(results, 0), 2 * COVERING_SIZE * COVERING_SIZE);
+    assert_eq!(result_at(results, 1), 2 * COVERING_SIZE * COVERING_SIZE);
+}
+
 /// `MTLVisibilityResultTypeAccumulate` adds to the count already in the
 /// buffer rather than starting from zero.
 #[test]
@@ -5295,8 +5715,7 @@ fn compute_encoders_order_subsequent_dispatches() {
                 let encoder = make(command, sel, kind);
                 send_with_object(encoder, "setComputePipelineState:", pipeline);
                 set_buffer_at(encoder, buffer, 0, 0);
-                let before =
-                    encoder::TEST_RECORDED_BARRIERS.load(std::sync::atomic::Ordering::Relaxed);
+                let before = recorded_barriers(command);
                 for index in 0..dispatches_per_encoder {
                     dispatch(encoder, 1);
                     if barrier_after_each
@@ -5306,9 +5725,7 @@ fn compute_encoders_order_subsequent_dispatches() {
                     }
                 }
                 send_void(encoder, "endEncoding");
-                let recorded = encoder::TEST_RECORDED_BARRIERS
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    - before;
+                let recorded = recorded_barriers(command) - before;
                 let expected = u64::from(dispatches_per_encoder.max(1));
                 assert_eq!(
                     recorded, expected,
@@ -5358,11 +5775,10 @@ fn generating_mipmaps_waits_only_between_levels() {
         let queue = new_command_queue(device, std::ptr::null());
         let command = send(queue, "commandBuffer");
         let blit = send(command, "blitCommandEncoder");
-        let before = encoder::TEST_RECORDED_BARRIERS.load(std::sync::atomic::Ordering::Relaxed);
+        let before = recorded_barriers(command);
         send_with_object(blit, "generateMipmapsForTexture:", texture);
         send_void(blit, "endEncoding");
-        let recorded =
-            encoder::TEST_RECORDED_BARRIERS.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let recorded = recorded_barriers(command) - before;
         assert_eq!(recorded, LEVELS - 2);
         send_void(command, "commit");
         send_void(command, "waitUntilCompleted");
@@ -5691,6 +6107,46 @@ fn a_managed_buffer_carries_modified_ranges_between_its_copies() {
         send_void(command, "commit");
         send_void(command, "waitUntilCompleted");
         assert_eq!(words_of(managed), [9, 9, 9, 9]);
+
+        for buffer in [managed, shared] {
+            objc::arc::release(buffer);
+        }
+    }
+}
+
+/// What the device wrote between two ranges the CPU modified is not named by
+/// either `-didModifyRange:`, so the device's copy keeps it.
+#[test]
+fn separately_modified_ranges_leave_what_the_device_wrote_between_them() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device_without_unified_memory() else {
+        return;
+    };
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let managed = new_buffer(device, std::ptr::null(), 16, MANAGED);
+        let shared = new_buffer(device, std::ptr::null(), 16, 0);
+        let queue = new_command_queue(device, std::ptr::null());
+        let copy = |from: Id, to: Id| {
+            let command = send(queue, "commandBuffer");
+            let blit = send(command, "blitCommandEncoder");
+            copy_buffer(blit, from, to, 16);
+            send_void(blit, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        };
+        let words_of = |buffer: Id| {
+            let contents = object::body::<resource::Buffer>(buffer).inner.contents as *mut u32;
+            std::slice::from_raw_parts_mut(contents, 4)
+        };
+        words_of(shared).copy_from_slice(&[9, 9, 9, 9]);
+        copy(shared, managed);
+
+        words_of(managed).copy_from_slice(&[1, 2, 3, 4]);
+        did_modify_range(managed, 0, 4);
+        did_modify_range(managed, 12, 4);
+        copy(managed, shared);
+        assert_eq!(words_of(shared), [1, 9, 9, 4]);
 
         for buffer in [managed, shared] {
             objc::arc::release(buffer);
@@ -6339,9 +6795,10 @@ fn a_new_texture_reads_zero_over_a_range_texels_were_written_to() {
             let clean = make();
             // SAFETY: a texture this test made.
             let image = unsafe { &object::body::<resource::Texture>(clean).image };
+            // A driver may want each image in memory of its own.
             reused |= image
                 .heap
-                .is_some_and(|(_, allocation)| !allocation.pristine);
+                .is_none_or(|(_, allocation)| !allocation.pristine);
             // SAFETY: as above.
             unsafe { get_bytes(clean, [0, 0, SIZE, SIZE], &mut read, row_bytes) };
             assert!(
@@ -6474,4 +6931,105 @@ fn the_pipeline_cache_saves_after_enough_new_pipelines_without_exiting() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(gpu.reopened_pipeline_cache_bytes(None).is_some());
+}
+
+/// One distinct offset per query, at and past the upload-chunk capacity of
+/// the summation plan and of the query results buffer.
+#[test]
+fn visibility_results_span_upload_chunk_boundaries() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let entries_per_chunk = (gpu::UPLOAD_CHUNK / 12) as usize;
+    assert_eq!(entries_per_chunk, 21845);
+    let results_per_chunk = (gpu::UPLOAD_CHUNK / 8) as usize;
+    assert_eq!(results_per_chunk, 32768);
+    let expected = COVERING_SIZE * COVERING_SIZE;
+    for words in [
+        entries_per_chunk - 1,
+        entries_per_chunk,
+        entries_per_chunk + 1,
+        results_per_chunk,
+        results_per_chunk + 1,
+        2 * entries_per_chunk + 1,
+    ] {
+        let results = results_buffer(device, words, UNTOUCHED);
+        let pass = fixture.pass(results);
+        // SAFETY: objects this test made, sent the selectors they implement.
+        unsafe {
+            let command = send(fixture.queue, "commandBuffer");
+            let render = render_encoder(command, pass);
+            fixture.bind(render);
+            for at in 0..words {
+                set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
+                draw(render, 3);
+            }
+            set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+            send_void(render, "endEncoding");
+            send_void(command, "commit");
+            send_void(command, "waitUntilCompleted");
+        }
+        let wrong = (0..words)
+            .filter(|&at| result_at(results, at) != expected)
+            .count();
+        assert_eq!(wrong, 0, "{words} offsets left unwritten");
+    }
+}
+
+/// Multiple plan chunks with varying query counts per offset, accumulating
+/// into results that already hold a value, and leaving untouched words alone.
+#[test]
+fn visibility_results_chunked_plan_sums_and_accumulates() {
+    isolate_metal_fixture!();
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let Some(fixture) = covering_draw(device) else {
+        return;
+    };
+    const UNTOUCHED: u64 = 0xabab_abab_abab_abab;
+    let words = 2 * (gpu::UPLOAD_CHUNK / 12) as usize + 5;
+    let results = results_buffer(device, words + 1, UNTOUCHED);
+    let pass = fixture.pass(results);
+    // SAFETY: a pass this test made, sent the selector it implements.
+    unsafe {
+        let sel = objc::sel::get("setVisibilityResultType:");
+        let method = objc::object::class_of(pass)
+            .and_then(|class| class.method(sel))
+            .expect("the selector is registered");
+        let call: unsafe extern "C" fn(Id, Sel, u64) = std::mem::transmute(method.implementation());
+        call(pass, sel, 1); // MTLVisibilityResultTypeAccumulate
+    }
+    let fill = COVERING_SIZE * COVERING_SIZE;
+    let mut expected = vec![UNTOUCHED; words + 1];
+    // SAFETY: objects this test made, sent the selectors they implement.
+    unsafe {
+        let command = send(fixture.queue, "commandBuffer");
+        let render = render_encoder(command, pass);
+        fixture.bind(render);
+        // Revisit offsets in separate runs so each sums one to three queries.
+        for round in 0..3 {
+            for at in (0..words).filter(|at| at % 3 >= round) {
+                set_visibility_mode(render, VISIBILITY_COUNTING, (at * 8) as u64);
+                // Vary the counts so a copy from the wrong query is observable.
+                let draws = 1 + (at / 3 + round) % 2;
+                for _ in 0..draws {
+                    draw(render, 3);
+                }
+                expected[at] = expected[at].wrapping_add(fill * draws as u64);
+            }
+        }
+        set_visibility_mode(render, VISIBILITY_DISABLED, 0);
+        send_void(render, "endEncoding");
+        send_void(command, "commit");
+        send_void(command, "waitUntilCompleted");
+    }
+    for (at, count) in expected.into_iter().enumerate() {
+        assert_eq!(result_at(results, at), count, "visibility word {at}");
+    }
 }

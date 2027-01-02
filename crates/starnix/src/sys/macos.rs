@@ -1,5 +1,7 @@
 //! macOS: `libproc`, `sysctl` and the Mach host statistics.
 
+pub mod files;
+pub mod sandbox;
 pub mod signal;
 
 /// Reads are `mach_vm_read_overwrite` on this task: one call, where the pipe
@@ -24,6 +26,8 @@ pub mod memory {
     };
     #[cfg(not(target_arch = "x86_64"))]
     pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
+
+    pub(crate) use crate::memory::no_dma_buf as dma_buf;
 
     pub fn exclude_from_fork(address: usize, len: usize) -> std::io::Result<()> {
         unsafe extern "C" {
@@ -88,10 +92,11 @@ pub mod memory {
     }
 }
 
+use libc::os::fd::RawFd;
+use libc::os::fs::MetadataExt;
 use std::ffi::{CStr, c_int, c_void};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -99,7 +104,7 @@ use super::sysctl;
 use crate::process::{
     Audit, Descriptor, DescriptorKind, Footprint, Identity, Process, Region, State, Thread, Usage,
 };
-use crate::socket::Peer;
+use crate::socket::{InternetSocket, Peer, TcpState, UnixSocket};
 use crate::system::{CpuTicks, Memory, Swap, page_size};
 
 /// `<sys/proc_info.h>` flavours the `libc` crate does not name.
@@ -323,6 +328,23 @@ const SM_SHARED: u32 = 4;
 const SM_TRUESHARED: u32 = 5;
 const SM_SHARED_ALIASED: u32 = 7;
 
+impl RegionInfo {
+    fn region(&self) -> Region {
+        Region {
+            start: self.address,
+            end: self.address + self.size,
+            read: self.protection & 1 != 0,
+            write: self.protection & 2 != 0,
+            execute: self.protection & 4 != 0,
+            shared: matches!(
+                self.share_mode,
+                SM_SHARED | SM_TRUESHARED | SM_SHARED_ALIASED
+            ),
+            offset: self.offset,
+        }
+    }
+}
+
 /// `pid`'s mappings, walked one `PROC_PIDREGIONINFO` at a time.
 fn regions_of(pid: i32) -> Vec<Region> {
     let mut regions = Vec::new();
@@ -331,19 +353,7 @@ fn regions_of(pid: i32) -> Vec<Region> {
         if info.size == 0 {
             break;
         }
-        let shared = matches!(
-            info.share_mode,
-            SM_SHARED | SM_TRUESHARED | SM_SHARED_ALIASED
-        );
-        regions.push(Region {
-            start: info.address,
-            end: info.address + info.size,
-            read: info.protection & 1 != 0,
-            write: info.protection & 2 != 0,
-            execute: info.protection & 4 != 0,
-            shared,
-            offset: info.offset,
-        });
+        regions.push(info.region());
         address = info.address + info.size;
     }
     regions
@@ -367,18 +377,9 @@ pub fn region_count(pid: i32) -> Option<u32> {
     Some(regions_of(pid).len() as u32)
 }
 
-pub fn footprint(pid: i32) -> Option<Footprint> {
-    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
-    Some(Footprint {
-        virtual_size: task.pti_virtual_size,
-        resident_size: task.pti_resident_size,
-        resident_peak: task.pti_resident_size,
-        shared_size: 0,
-    })
-}
-
-pub fn usage(pid: i32) -> Option<Usage> {
-    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
+/// The figures `proc_pid_rusage` gives, among them the kernel's own
+/// `phys_footprint` of the process.
+fn rusage(pid: i32) -> Option<libc::rusage_info_v2> {
     // SAFETY: plain data, valid when zeroed.
     let mut rusage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     // SAFETY: `rusage` is the structure the flavour asks for.
@@ -389,9 +390,22 @@ pub fn usage(pid: i32) -> Option<Usage> {
             (&raw mut rusage).cast::<libc::rusage_info_t>(),
         )
     };
-    if rc != 0 {
-        return None;
-    }
+    (rc == 0).then_some(rusage)
+}
+
+pub fn footprint(pid: i32) -> Option<Footprint> {
+    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
+    Some(Footprint {
+        virtual_size: task.pti_virtual_size,
+        resident_size: task.pti_resident_size,
+        resident_peak: task.pti_resident_size,
+        phys_footprint: rusage(pid)?.ri_phys_footprint,
+    })
+}
+
+pub fn usage(pid: i32) -> Option<Usage> {
+    let task: libc::proc_taskinfo = pidinfo(pid, libc::PROC_PIDTASKINFO, 0)?;
+    let rusage = rusage(pid)?;
     let faults = task.pti_faults.max(0) as u64;
     let pageins = task.pti_pageins.max(0) as u64;
     Some(Usage {
@@ -399,7 +413,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         resident_size: task.pti_resident_size,
         // Not in this flavour of `rusage_info`.
         resident_peak: task.pti_resident_size,
-        shared_size: 0,
+        phys_footprint: rusage.ri_phys_footprint,
         user_ns: abstime_ns(rusage.ri_user_time),
         system_ns: abstime_ns(rusage.ri_system_time),
         minor_faults: faults.saturating_sub(pageins),
@@ -486,17 +500,16 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let me = crate::process::me();
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
     // SAFETY: a null buffer asks for the size.
     let needed =
-        unsafe { libc::proc_pidinfo(me, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if needed <= 0 {
         return Err(io::Error::last_os_error());
     }
     let expected = needed as usize / size_of::<libc::proc_fdinfo>();
     let fds: Vec<libc::proc_fdinfo> =
-        pidinfo_list(me, libc::PROC_PIDLISTFDS, expected).ok_or_else(io::Error::last_os_error)?;
+        pidinfo_list(pid, libc::PROC_PIDLISTFDS, expected).ok_or_else(io::Error::last_os_error)?;
     Ok(fds
         .into_iter()
         .map(|entry| Descriptor {
@@ -511,6 +524,159 @@ pub fn descriptors() -> io::Result<Vec<Descriptor>> {
         .collect())
 }
 
+/// `struct in_sockinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InSockInfo {
+    foreign_port: c_int,
+    local_port: c_int,
+    generation: u64,
+    flags: u32,
+    flow: u32,
+    version: u8,
+    ttl: u8,
+    reserved: u32,
+    foreign: [u8; 16],
+    local: [u8; 16],
+    v4_v6: [u32; 4],
+}
+
+/// `struct tcp_sockinfo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TcpSockInfo {
+    ini: InSockInfo,
+    state: c_int,
+    rest: [u32; 9],
+}
+
+/// `struct socket_fdinfo`, whose protocol part is a union as large as its
+/// Unix-domain member.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SocketFdInfo {
+    file: [u64; 3],
+    stat: [u64; 17],
+    socket: u64,
+    pcb: u64,
+    kind: c_int,
+    protocol: c_int,
+    family: c_int,
+    options_to_buffers: [u32; 17],
+    info: c_int,
+    reserved: u32,
+    tcp: TcpSockInfo,
+    larger_members: [u64; 51],
+}
+
+const _: () = {
+    assert!(size_of::<InSockInfo>() == 80);
+    assert!(size_of::<TcpSockInfo>() == 120);
+    assert!(std::mem::offset_of!(SocketFdInfo, info) == 24 + 232);
+    assert!(std::mem::offset_of!(SocketFdInfo, tcp) == 24 + 240);
+    assert!(size_of::<SocketFdInfo>() == 792);
+};
+
+/// `PROC_PIDFDSOCKETINFO`, `SOCKINFO_*` and `INI_IPV4`.
+const PROC_PIDFDSOCKETINFO: c_int = 3;
+const SOCKINFO_IN: c_int = 1;
+const SOCKINFO_TCP: c_int = 2;
+const SOCKINFO_UN: c_int = 3;
+const INI_IPV4: u8 = 1;
+
+/// `struct un_sockinfo`: each address is a `sockaddr_un` in `SOCK_MAXADDRLEN`
+/// bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnSockInfo {
+    peer_socket: u64,
+    peer_pcb: u64,
+    address: [u8; 255],
+    peer_address: [u8; 255],
+}
+
+const _: () = assert!(size_of::<UnSockInfo>() == size_of::<TcpSockInfo>() + 51 * 8);
+
+fn socket_info(pid: i32, fd: c_int) -> Option<SocketFdInfo> {
+    // SAFETY: plain data, valid when zeroed.
+    let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<SocketFdInfo>() as c_int;
+    // SAFETY: `info` is writable for `size` bytes.
+    let got = unsafe {
+        libc::proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), size)
+    };
+    (got == size).then_some(info)
+}
+
+pub fn unix_socket(pid: i32, fd: c_int) -> Option<UnixSocket> {
+    /// `sun_len` and `sun_family`, before the path.
+    const SUN_PATH: usize = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let info = socket_info(pid, fd)?;
+    if info.info != SOCKINFO_UN {
+        return None;
+    }
+    // SAFETY: the kernel says the union holds its Unix-domain member, which
+    // is as large as the two fields read here.
+    let un = unsafe {
+        (&raw const info)
+            .byte_add(std::mem::offset_of!(SocketFdInfo, tcp))
+            .cast::<UnSockInfo>()
+            .read_unaligned()
+    };
+    let path = |address: [u8; 255]| {
+        let path = &address[SUN_PATH..];
+        let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+        path[..end].to_vec()
+    };
+    Some(UnixSocket {
+        kind: info.kind,
+        handle: info.pcb,
+        path: path(un.address),
+        peer: un.peer_pcb,
+        peer_path: path(un.peer_address),
+    })
+}
+
+pub fn internet_socket(pid: i32, fd: c_int) -> Option<InternetSocket> {
+    let info = socket_info(pid, fd)?;
+    let tcp = match info.info {
+        SOCKINFO_IN => None,
+        // `TSI_S_*`.
+        SOCKINFO_TCP => Some(match info.tcp.state {
+            1 => TcpState::Listen,
+            2 => TcpState::SynSent,
+            3 => TcpState::SynReceived,
+            4 => TcpState::Established,
+            5 => TcpState::CloseWait,
+            6 => TcpState::FinWait1,
+            7 => TcpState::Closing,
+            8 => TcpState::LastAck,
+            9 => TcpState::FinWait2,
+            10 => TcpState::TimeWait,
+            _ => TcpState::Closed,
+        }),
+        _ => return None,
+    };
+    let ini = &info.tcp.ini;
+    let end = |address: [u8; 16], port: c_int| {
+        let ip = if ini.version & INI_IPV4 != 0 {
+            // `in4in6_addr`: the IPv4 address is the last word.
+            let [.., a, b, c, d] = address;
+            IpAddr::from([a, b, c, d])
+        } else {
+            IpAddr::from(address)
+        };
+        SocketAddr::new(ip, u16::from_be(port as u16))
+    };
+    Some(InternetSocket {
+        v6: info.family == libc::AF_INET6,
+        local: end(ini.local, ini.local_port),
+        remote: end(ini.foreign, ini.foreign_port),
+        tcp,
+        handle: info.pcb,
+    })
+}
+
 pub fn regions(pid: i32) -> io::Result<Vec<Region>> {
     Ok(regions_of(pid))
 }
@@ -519,6 +685,18 @@ pub fn regions(pid: i32) -> io::Result<Vec<Region>> {
 /// that asks; nothing here needs to stand in for them.
 pub fn audit() -> Audit {
     Audit::default()
+}
+
+// A positive nice value cannot be undone by an unprivileged process.
+// Darwin's background band throttles both CPU and I/O and is reversible.
+pub fn set_background(background: bool) -> io::Result<()> {
+    let priority = if background { libc::PRIO_DARWIN_BG } else { 0 };
+    // SAFETY: targets this process and takes no pointers.
+    if unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, priority) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 // `p_comm` is copied from the executable at `exec` and nothing changes it
@@ -585,6 +763,49 @@ pub fn cpu_ticks() -> CpuTicks {
         system,
         idle,
     }
+}
+
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    const STATES: usize = 4;
+    let mut processors = 0;
+    let mut info: *mut c_int = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: three live out-parameters.
+    let rc = unsafe {
+        libc::host_processor_info(
+            host(),
+            libc::PROCESSOR_CPU_LOAD_INFO,
+            &mut processors,
+            &mut info,
+            &mut count,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the kernel placed `count` words here, now this task's to free.
+    let each = unsafe {
+        let words = std::slice::from_raw_parts(info.cast::<u32>(), count as usize);
+        // `CPU_STATE_USER`, `SYSTEM`, `IDLE`, `NICE`.
+        let each = words
+            .as_chunks::<STATES>()
+            .0
+            .iter()
+            .map(|state| CpuTicks {
+                user: state[0].into(),
+                system: state[1].into(),
+                idle: state[2].into(),
+                nice: state[3].into(),
+            })
+            .collect();
+        libc::vm_deallocate(
+            mach_task_self_,
+            info as libc::vm_address_t,
+            count as usize * size_of::<c_int>(),
+        );
+        each
+    };
+    Some(each)
 }
 
 pub fn physical_cores() -> Option<u32> {
@@ -667,6 +888,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     Some(Peer {
         pid: (rc == 0 && pid > 0).then_some(pid),
         uid,
+        gid,
     })
 }
 
@@ -693,6 +915,54 @@ pub fn folds_case(directory: &CStr) -> bool {
     unsafe { libc::pathconf(directory.as_ptr(), libc::_PC_CASE_SENSITIVE) == 0 }
 }
 
+/// The kernel's own name for the file at `path`, which takes no more than leave
+/// to look at it.
+pub fn full_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Answer {
+        length: u32,
+        name: libc::attrreference_t,
+        text: [u8; libc::PATH_MAX as usize],
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: plain data, for which zero is a value.
+    let (mut wanted, mut answer): (libc::attrlist, Answer) = unsafe { std::mem::zeroed() };
+    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    wanted.commonattr = libc::ATTR_CMN_FULLPATH;
+    // SAFETY: a NUL-terminated path, and two live locals of the sizes given.
+    let rc = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut answer).cast(),
+            size_of::<Answer>(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let text = CStr::from_bytes_until_nul(&answer.text).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(std::ffi::OsStr::from_bytes(text.to_bytes()).into())
+}
+
+// `F_PREALLOCATE` counts from the end of the file, not from an offset.
+pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn reflink(source: &std::path::Path, dest: &std::path::Path) -> io::Result<()> {
+    let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let dest = std::ffi::CString::new(dest.as_os_str().as_encoded_bytes())?;
+    // SAFETY: two NUL-terminated paths.
+    match unsafe { libc::clonefile(source.as_ptr(), dest.as_ptr(), 0) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub fn errno_location() -> *mut libc::c_int {
     // SAFETY: takes no argument and returns this thread's own slot.
     unsafe { libc::__error() }
@@ -713,11 +983,18 @@ fn xattr_options(follow: bool) -> libc::c_int {
     if follow { 0 } else { libc::XATTR_NOFOLLOW }
 }
 
+/// Darwin answers the length of a value for a null buffer only: an empty one is
+/// too short for it, and refused with `ERANGE`.
+fn xattr_buffer(buf: &mut [u8]) -> *mut libc::c_void {
+    match buf.is_empty() {
+        true => std::ptr::null_mut(),
+        false => buf.as_mut_ptr().cast(),
+    }
+}
+
 pub fn xattr_get_fd(fd: RawFd, name: &CStr, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: a NUL-terminated name and a buffer of its own length.
-    xattr_result(unsafe {
-        libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
-    })
+    xattr_result(unsafe { libc::fgetxattr(fd, name.as_ptr(), xattr_buffer(buf), buf.len(), 0, 0) })
 }
 
 pub fn xattr_get_path(path: &CStr, name: &CStr, buf: &mut [u8], follow: bool) -> io::Result<usize> {
@@ -726,7 +1003,7 @@ pub fn xattr_get_path(path: &CStr, name: &CStr, buf: &mut [u8], follow: bool) ->
         libc::getxattr(
             path.as_ptr(),
             name.as_ptr(),
-            buf.as_mut_ptr().cast(),
+            xattr_buffer(buf),
             buf.len(),
             0,
             xattr_options(follow),
@@ -769,6 +1046,51 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ENOATTR)
 }
 
+pub fn protection_granule() -> Option<u64> {
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated; `value` and `len` are live and sized as passed.
+    let got = unsafe {
+        libc::sysctlbyname(
+            crate::system::HV_PAGE_SIZE_SYSCTL.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (got == 0 && value > 0).then_some(value as u64)
+}
+
 pub fn enter_total_store_order() -> bool {
-    false
+    const TSO: libc::c_int = 1;
+    let name = crate::ordering::HV_TSO_SYSCTL;
+    let mut value: libc::c_int = TSO;
+    // SAFETY: `name` is NUL-terminated and the new value is a live `int`.
+    let set = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            size_of::<libc::c_int>(),
+        )
+    };
+    if set != 0 {
+        return false;
+    }
+    // Read back, as on Linux: only the kernel's own answer says the mode is in effect.
+    let mut len = size_of::<libc::c_int>();
+    value = 0;
+    // SAFETY: `value` and `len` are live and sized as passed.
+    let get = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    get == 0 && value == TSO
 }

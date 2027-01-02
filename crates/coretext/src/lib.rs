@@ -4,8 +4,10 @@
     clippy::not_unsafe_ptr_arg_deref
 )]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::hash::BuildHasherDefault;
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use corefoundation::base::CFTypeRef;
 use corefoundation::callbacks::Policy;
@@ -97,6 +99,12 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
         "CTTypesetterOptionForcedEmbeddingLevel",
     ),
     ("_kCTVerticalFormsAttributeName", "CTVerticalForms"),
+    // Font names and collections.
+    (
+        "_kCTFontCollectionRemoveDuplicatesOption",
+        "NSCTFontCollectionRemoveDuplicatesOption",
+    ),
+    ("_kCTFontDisplayNameAttribute", "NSFontVisibleNameAttribute"),
 ];
 
 /// Where a resolved font's face lives. Private to this runtime, so a guest
@@ -118,6 +126,9 @@ const VARIATION_AXIS_HIDDEN: &str = "NSCTVariationAxisHidden";
 const ITALIC_TRAIT: u32 = 1 << 0;
 const BOLD_TRAIT: u32 = 1 << 1;
 const MONOSPACE_TRAIT: u32 = 1 << 10;
+const COLOR_GLYPHS_TRAIT: u32 = 1 << 13;
+const EXPANDED_TRAIT: u32 = 1 << 5;
+const CONDENSED_TRAIT: u32 = 1 << 6;
 
 fn key(text: &'static str) -> CFTypeRef {
     foundation::notification::name_object(text) as CFTypeRef
@@ -211,6 +222,11 @@ fn symbolic_traits(info: &FaceInfo) -> u32 {
     if info.monospace {
         traits |= MONOSPACE_TRAIT;
     }
+    match info.width.cmp(&fonts::NORMAL_WIDTH) {
+        std::cmp::Ordering::Less => traits |= CONDENSED_TRAIT,
+        std::cmp::Ordering::Equal => {}
+        std::cmp::Ordering::Greater => traits |= EXPANDED_TRAIT,
+    }
     traits
 }
 
@@ -252,12 +268,17 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         true => 0.07,
         false => 0.0,
     })));
+    // A width class is a tenth of the trait's -1 to 1 range.
+    let width = own(collections::new_number(Number::Float(
+        (f64::from(info.width) - f64::from(fonts::NORMAL_WIDTH)) / 10.0,
+    )));
     let symbolic = own(collections::new_number(Number::Integer(i64::from(
         symbolic_traits(info),
     ))));
     let traits = own(new_dictionary(&[
         (key("CTFontWeightTrait"), weight),
         (key("CTFontSlantTrait"), slant),
+        (key("NSCTFontProportionTrait"), width),
         (key("CTFontSymbolicTrait"), symbolic),
     ]));
     let postscript = match info.postscript.is_empty() {
@@ -275,7 +296,7 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
     for language in language_list {
         release(language);
     }
-    let pairs = [
+    let mut pairs = vec![
         (key("CTFontFamilyNameAttribute"), own(string(&info.family))),
         (key("CTFontStyleNameAttribute"), own(string(&info.style))),
         (key("CTFontNameAttribute"), own(string(&postscript))),
@@ -285,10 +306,6 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         ),
         (key("CTFontTraitsAttribute"), traits),
         (key("CTFontLanguagesAttribute"), languages),
-        (
-            key("CTFontURLAttribute"),
-            own(corefoundation::url::new_file_url(&info.path, false)),
-        ),
         (key(PATH_KEY), own(string(&info.path))),
         (
             key(INDEX_KEY),
@@ -297,6 +314,10 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
             )))),
         ),
     ];
+    if let Some(file) = info.file() {
+        let url = own(corefoundation::url::new_file_url(file, false));
+        pairs.push((key("CTFontURLAttribute"), url));
+    }
     let font = new_dictionary(&pairs);
     for object in owned {
         release(object);
@@ -324,6 +345,7 @@ fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
             path,
             index,
             weight: 400,
+            width: fonts::NORMAL_WIDTH,
             italic: false,
             monospace: false,
         });
@@ -388,28 +410,198 @@ fn merged_attributes(base: CFTypeRef, overrides: CFTypeRef) -> CFTypeRef {
     new_dictionary(&pairs)
 }
 
+/// Marker address used as the associated-object key for [`FontCacheGuard`].
+static CACHE_GUARD_KEY: u8 = 0;
+
+/// What an immutable font's attributes resolve to. The face is held weakly so
+/// `fonts::load`'s byte budget, not how long a font lives, decides how long a
+/// face stays loaded; a face that is gone, or never loaded, is loaded again.
+#[derive(Clone)]
+struct FontEntry {
+    source: Option<(Arc<str>, u32)>,
+    variations: Arc<[fonts::Variation]>,
+    face: Weak<LoadedFace>,
+    size: f64,
+}
+
+impl FontEntry {
+    fn read(font: CFTypeRef) -> Self {
+        let source = get_string(font, PATH_KEY).map(|path| {
+            let index = get_number(font, INDEX_KEY).unwrap_or(0.0) as u32;
+            (Arc::from(path), index)
+        });
+        let variations = face::variation_by_tag(font)
+            .into_iter()
+            .map(|(axis, value)| (axis, value as f32))
+            .collect();
+        Self {
+            source,
+            variations,
+            face: Weak::new(),
+            size: get_number(font, "CTFontSizeAttribute").unwrap_or(0.0),
+        }
+    }
+
+    fn load(&self) -> Option<Arc<LoadedFace>> {
+        let (path, index) = self.source.as_ref()?;
+        fonts::load_varied(path, *index, &self.variations)
+    }
+}
+
+/// A font's face, size and points per font unit, for one call.
+struct CachedFont {
+    face: Option<Arc<LoadedFace>>,
+    size: f64,
+    scale: f64,
+}
+
+impl CachedFont {
+    fn new(face: Option<Arc<LoadedFace>>, size: f64) -> Self {
+        let scale = face.as_ref().map_or(0.0, |f| compute_scale(size, f));
+        Self { face, size, scale }
+    }
+}
+
+/// Associated with each cached immutable font so deallocation evicts its entry
+/// before the font's address can be reused.
+struct FontCacheGuard(usize);
+
+impl Drop for FontCacheGuard {
+    fn drop(&mut self) {
+        FONT_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+static FONT_CACHE: RwLock<objc::address::AddressMap<FontEntry>> =
+    RwLock::new(HashMap::with_hasher(BuildHasherDefault::new()));
+static CACHE_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+fn cache_guard_class() -> &'static objc::class::Class {
+    static CLASS: OnceLock<&'static objc::class::Class> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        corefoundation::boxed::register::<FontCacheGuard>(
+            c"__RosemaryCTFontCacheGuard",
+            None,
+            false,
+        )
+    })
+}
+
+fn compute_scale(size: f64, face: &LoadedFace) -> f64 {
+    let (size, _) = drawn(size, face);
+    size / f64::from(face.face().units_per_em().max(1))
+}
+
+/// The size a face's glyphs are drawn at and how far their baseline moves, in
+/// points. Core Text sets Apple's emoji an eighth of an em low, and at text
+/// sizes enlarges them by a quarter, easing back to the size asked for.
+// FIXME (ACCURACY): the font's tracking at those sizes is not applied.
+pub fn drawn(size: f64, face: &LoadedFace) -> (f64, f64) {
+    const TEXT_SIZE: f64 = 16.0;
+    const DISPLAY_SIZE: f64 = 24.0;
+    const LOWERED: f64 = -1.0 / 8.0;
+    if !face.is_apple_emoji() {
+        (size, 0.0)
+    } else if size >= DISPLAY_SIZE {
+        (size, size * LOWERED)
+    } else if size > TEXT_SIZE {
+        let eased = (DISPLAY_SIZE - size) / 2.0;
+        (size + eased, (DISPLAY_SIZE + eased * 2.0) * LOWERED)
+    } else {
+        (size * 1.25, size * 2.0 * LOWERED)
+    }
+}
+
+/// Record `entry` for `font` and tie its eviction to the font's deallocation.
+fn install(font: CFTypeRef, entry: FontEntry) {
+    let key = font as usize;
+    let guard = {
+        let _install = CACHE_INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if FONT_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+        {
+            return;
+        }
+        let guard = corefoundation::boxed::make(cache_guard_class(), FontCacheGuard(key));
+        if !guard.is_null() {
+            FONT_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, entry);
+            objc::arc::set_associated_with_policy(
+                font as objc::object::Id,
+                std::ptr::from_ref(&CACHE_GUARD_KEY).cast(),
+                guard as objc::object::Id,
+                objc::arc::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
+            );
+        }
+        guard
+    };
+    if !guard.is_null() {
+        release(guard);
+    }
+}
+
+fn cached(font: CFTypeRef) -> Option<CachedFont> {
+    if font.is_null() {
+        return None;
+    }
+    let key = font as usize;
+    let hit = FONT_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let Some(entry) = hit else {
+        // SAFETY: null, or a dictionary a guest received from this runtime.
+        let mutable = unsafe { collections::dictionary(font) }?.mutable;
+        let mut entry = FontEntry::read(font);
+        let face = entry.load();
+        let size = entry.size;
+        if !mutable {
+            entry.face = face.as_ref().map_or_else(Weak::new, Arc::downgrade);
+            install(font, entry);
+        }
+        return Some(CachedFont::new(face, size));
+    };
+    if let Some(face) = entry.face.upgrade() {
+        return Some(CachedFont::new(Some(face), entry.size));
+    }
+    let face = entry.load();
+    if let Some(face) = &face
+        && let Some(stored) = FONT_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&key)
+    {
+        stored.face = Arc::downgrade(face);
+    }
+    Some(CachedFont::new(face, entry.size))
+}
+
 pub fn loaded(font: CFTypeRef) -> Option<Arc<LoadedFace>> {
-    let path = get_string(font, PATH_KEY)?;
-    let index = get_number(font, INDEX_KEY).unwrap_or(0.0) as u32;
-    fonts::load(&path, index)
+    cached(font).and_then(|entry| entry.face)
 }
 
 pub fn font_size(font: CFTypeRef) -> f64 {
-    get_number(font, "CTFontSizeAttribute").unwrap_or(0.0)
+    cached(font).map_or(0.0, |entry| entry.size)
 }
 
 /// The face a font draws with and its size in points, for text AppKit draws
 /// itself.
 pub fn face_of(font: CFTypeRef) -> Option<(Arc<LoadedFace>, f64)> {
-    if font.is_null() {
-        return None;
-    }
-    Some((loaded(font)?, font_size(font)))
+    let entry = cached(font)?;
+    Some((entry.face?, entry.size))
 }
 
 /// Points per font unit.
 pub fn scale(font: CFTypeRef, face: &LoadedFace) -> f64 {
-    font_size(font) / f64::from(face.face().units_per_em().max(1))
+    compute_scale(font_size(font), face)
 }
 
 pub unsafe extern "C" fn CTFontCreateUIFontForLanguage(
@@ -509,7 +701,11 @@ pub unsafe extern "C" fn CTFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef 
 
 pub unsafe extern "C" fn CTFontGetSymbolicTraits(font: CFTypeRef) -> u32 {
     let traits = get(font, "CTFontTraitsAttribute");
-    get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32
+    let traits = get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32;
+    match loaded(font).is_some_and(|face| face.has_color_glyphs()) {
+        true => traits | COLOR_GLYPHS_TRAIT,
+        false => traits,
+    }
 }
 
 pub unsafe extern "C" fn CTFontGetUnitsPerEm(font: CFTypeRef) -> u32 {
@@ -525,9 +721,12 @@ fn metric(
     read: impl Fn(&owned_ttf_parser::Face<'_>) -> f64,
     fallback: f64,
 ) -> f64 {
-    match loaded(font) {
-        Some(face) => read(face.face()) * scale(font, &face),
-        None => font_size(font) * fallback,
+    match cached(font) {
+        Some(entry) => match entry.face {
+            Some(face) => read(face.face()) * entry.scale,
+            None => entry.size * fallback,
+        },
+        None => 0.0,
     }
 }
 
@@ -589,23 +788,45 @@ fn rect(left: f64, bottom: f64, right: f64, top: f64) -> NSRect {
     }
 }
 
-pub unsafe extern "C" fn CTFontGetBoundingBox(font: CFTypeRef) -> NSRect {
-    match loaded(font) {
-        Some(face) => {
-            let s = scale(font, &face);
+fn bounding_box(entry: Option<&CachedFont>) -> NSRect {
+    match entry {
+        Some(CachedFont {
+            face: Some(face),
+            scale: s,
+            ..
+        }) => {
             let b = face.face().global_bounding_box();
             rect(
-                f64::from(b.x_min) * s,
-                f64::from(b.y_min) * s,
-                f64::from(b.x_max) * s,
-                f64::from(b.y_max) * s,
+                f64::from(b.x_min) * *s,
+                f64::from(b.y_min) * *s,
+                f64::from(b.x_max) * *s,
+                f64::from(b.y_max) * *s,
             )
         }
-        None => {
-            let size = font_size(font);
+        other => {
+            let size = other.map_or(0.0, |entry| entry.size);
             rect(0.0, size * -0.2, size * 0.6, size * 0.8)
         }
     }
+}
+
+pub unsafe extern "C" fn CTFontGetBoundingBox(font: CFTypeRef) -> NSRect {
+    bounding_box(cached(font).as_ref())
+}
+
+/// The box a glyph's picture fills, if it is one.
+fn image_box(face: &LoadedFace, glyph: u16, size: f64, s: f64) -> Option<NSRect> {
+    if !face.has_color_glyphs() {
+        return None;
+    }
+    let image = fonts::glyph_image(face.face(), glyph, u16::MAX)?;
+    let (_, lowered) = drawn(size, face);
+    Some(rect(
+        image.x * s,
+        image.y * s + lowered,
+        (image.x + image.width) * s,
+        (image.y + image.height) * s + lowered,
+    ))
 }
 
 pub unsafe extern "C" fn CTFontGetBoundingRectsForGlyphs(
@@ -616,26 +837,38 @@ pub unsafe extern "C" fn CTFontGetBoundingRectsForGlyphs(
     count: isize,
 ) -> NSRect {
     let count = count.max(0) as usize;
-    let face = loaded(font);
+    if count == 0 {
+        return NSRect::default();
+    }
+    let entry = cached(font);
+    let resolved = entry
+        .as_ref()
+        .and_then(|entry| Some((entry.face.as_ref()?, entry.scale)));
+    let fallback = match (resolved, glyphs.is_null()) {
+        (Some(_), false) => NSRect::default(),
+        _ => bounding_box(entry.as_ref()),
+    };
     let mut union: Option<NSRect> = None;
     for at in 0..count {
-        let glyph_rect = match (&face, glyphs.is_null()) {
-            (Some(face), false) => {
-                let s = scale(font, face);
+        let glyph_rect = match (resolved, glyphs.is_null()) {
+            (Some((face, s)), false) => {
                 // SAFETY: the caller supplies `count` glyphs.
                 let glyph = unsafe { *glyphs.add(at) };
-                face.face()
-                    .glyph_bounding_box(owned_ttf_parser::GlyphId(glyph))
-                    .map_or(NSRect::default(), |b| {
-                        rect(
-                            f64::from(b.x_min) * s,
-                            f64::from(b.y_min) * s,
-                            f64::from(b.x_max) * s,
-                            f64::from(b.y_max) * s,
-                        )
-                    })
+                let size = entry.as_ref().map_or(0.0, |entry| entry.size);
+                image_box(face, glyph, size, s).unwrap_or_else(|| {
+                    face.face()
+                        .glyph_bounding_box(owned_ttf_parser::GlyphId(glyph))
+                        .map_or(NSRect::default(), |b| {
+                            rect(
+                                f64::from(b.x_min) * s,
+                                f64::from(b.y_min) * s,
+                                f64::from(b.x_max) * s,
+                                f64::from(b.y_max) * s,
+                            )
+                        })
+                })
             }
-            _ => unsafe { CTFontGetBoundingBox(font) },
+            _ => fallback,
         };
         if !bounds.is_null() {
             // SAFETY: the caller supplies `count` writable rectangles.
@@ -662,20 +895,31 @@ pub unsafe extern "C" fn CTFontGetAdvancesForGlyphs(
     count: isize,
 ) -> f64 {
     let count = count.max(0) as usize;
-    let face = loaded(font);
+    if count == 0 {
+        return 0.0;
+    }
+    let entry = cached(font);
+    let resolved = entry
+        .as_ref()
+        .and_then(|entry| Some((entry.face.as_ref()?, entry.scale)));
+    let fallback_width = entry.as_ref().map_or(0.0, |entry| entry.size) * 0.6;
     let mut total = 0.0;
     for at in 0..count {
-        let width = match (&face, glyphs.is_null()) {
-            (Some(face), false) => {
+        let width = match (resolved, glyphs.is_null()) {
+            (Some((face, s)), false) => {
                 // SAFETY: the caller supplies `count` glyphs.
                 let glyph = unsafe { *glyphs.add(at) };
                 let units = face
                     .face()
                     .glyph_hor_advance(owned_ttf_parser::GlyphId(glyph))
                     .unwrap_or(0);
-                f64::from(units) * scale(font, face)
+                match face.is_apple_emoji() {
+                    // Core Text sets these on whole points.
+                    true => (f64::from(units) * s).round(),
+                    false => f64::from(units) * s,
+                }
             }
-            _ => font_size(font) * 0.6,
+            _ => fallback_width,
         };
         if !advances.is_null() {
             // SAFETY: the caller supplies `count` writable advances.
@@ -758,6 +1002,42 @@ pub unsafe extern "C" fn CTFontDescriptorCopyAttribute(
     } else {
         unsafe { corefoundation::api::CFRetain(value) }
     }
+}
+
+/// `CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CTFontDescriptorRef,
+/// CFStringRef, CFStringRef *language)`: names here have no localizations, so
+/// no language is reported.
+pub unsafe extern "C" fn CTFontDescriptorCopyLocalizedAttribute(
+    descriptor: CFTypeRef,
+    attribute: CFTypeRef,
+    language: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !language.is_null() {
+        // SAFETY: the caller's out-parameter.
+        unsafe { language.write(std::ptr::null()) };
+    }
+    // SAFETY: the same descriptor and attribute.
+    unsafe { CTFontDescriptorCopyAttribute(descriptor, attribute) }
+}
+
+/// `CFDictionaryRef CTFontDescriptorCopyAttributes(CTFontDescriptorRef)`: a
+/// descriptor is its attributes.
+pub unsafe extern "C" fn CTFontDescriptorCopyAttributes(descriptor: CFTypeRef) -> CFTypeRef {
+    // SAFETY: null, or a descriptor this runtime made.
+    unsafe { CTFontDescriptorCreateWithAttributes(descriptor) }
+}
+
+/// `CFTypeID CTFontDescriptorGetTypeID(void)`: a dictionary's, which is what
+/// `CFGetTypeID` answers for one.
+pub extern "C" fn CTFontDescriptorGetTypeID() -> corefoundation::base::CFTypeID {
+    // SAFETY: no arguments.
+    unsafe { corefoundation::api::CFDictionaryGetTypeID() }
+}
+
+/// `bool CTFontDescriptorIsSystemUIFont(CTFontDescriptorRef)`.
+pub unsafe extern "C" fn CTFontDescriptorIsSystemUIFont(descriptor: CFTypeRef) -> bool {
+    get_string(descriptor, "CTFontFamilyNameAttribute")
+        .is_some_and(|family| fonts::default_family(false) == Some(family))
 }
 
 pub unsafe extern "C" fn CTFontCopyAttribute(font: CFTypeRef, attribute: CFTypeRef) -> CFTypeRef {
@@ -1155,22 +1435,6 @@ pub unsafe extern "C" fn CTFontManagerRegisterFontURLs(
     release(errors);
 }
 
-/// Write a font held in memory where the face database can read it, named by
-/// its contents so the same font is written once. The path, or `None` when it
-/// cannot be written.
-pub fn spill_font(bytes: &[u8]) -> Option<String> {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    let directory = std::env::temp_dir().join("rosemary-fonts");
-    let _ = std::fs::create_dir_all(&directory);
-    let path = directory.join(format!("{:016x}.ttf", hasher.finish()));
-    if !path.exists() && std::fs::write(&path, bytes).is_err() {
-        return None;
-    }
-    Some(path.to_string_lossy().into_owned())
-}
-
 /// The file and face index a font draws with.
 pub fn face_location(font: CFTypeRef) -> Option<(String, u32)> {
     let path = get_string(font, PATH_KEY)?;
@@ -1178,17 +1442,13 @@ pub fn face_location(font: CFTypeRef) -> Option<(String, u32)> {
     Some((path, index))
 }
 
-/// As [`CTFontManagerCreateFontDescriptorsFromURL`], for font bytes in memory,
-/// which are written to a file so that they load like every other face.
+/// As [`CTFontManagerCreateFontDescriptorsFromURL`], for font bytes in memory.
 pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeRef) -> CFTypeRef {
     // SAFETY: null or an object this runtime allocated.
     let Some(bytes) = (unsafe { collections::data(data) }) else {
         return std::ptr::null();
     };
-    let Some(path) = spill_font(bytes) else {
-        return std::ptr::null();
-    };
-    let faces = fonts::register_file(&path);
+    let faces = fonts::register_bytes(bytes);
     let Some(first) = faces.first() else {
         return std::ptr::null();
     };
@@ -1245,6 +1505,14 @@ exports::exports! {
         "CTFontCopyAvailableTables" => CTFontCopyAvailableTables,
         "CTFontCopyCharacterSet" => CTFontCopyCharacterSet,
         "CTFontCopyVariation" => CTFontCopyVariation,
+        "CTFontCreateForStringWithLanguage" => CTFontCreateForStringWithLanguage,
+        "CTFontCollectionCreateMatchingFontDescriptorsForFamily" => CTFontCollectionCreateMatchingFontDescriptorsForFamily,
+        "CTFontDescriptorCopyAttributes" => CTFontDescriptorCopyAttributes,
+        "CTFontDescriptorCopyLocalizedAttribute" => CTFontDescriptorCopyLocalizedAttribute,
+        "CTFontDescriptorGetTypeID" => CTFontDescriptorGetTypeID,
+        "CTFontDescriptorIsSystemUIFont" => CTFontDescriptorIsSystemUIFont,
+        // CoreText's own unlocalized form of the public call.
+        "CTFontCopyVariationAxesInternal" => CTFontCopyVariationAxes,
         "CTFontCreateForString" => CTFontCreateForString,
         "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
         "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
@@ -1316,6 +1584,139 @@ mod tests {
             for object in [copy, overrides, size, original, name] {
                 release(object);
             }
+        }
+    }
+
+    /// Skia's weight axis widens its glyphs as they get heavier.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_variation_changes_the_glyphs_a_font_measures() {
+        const WEIGHT_AXIS: i64 = i32::from_be_bytes(*b"wght") as i64;
+        foundation::bootstrap();
+        let name = string("Skia");
+        let advance = |font| {
+            let (mut glyph, mut size) = (0, NSSize::default());
+            // SAFETY: one character, glyph and advance each.
+            unsafe {
+                CTFontGetGlyphsForCharacters(font, &u16::from(b'm'), &mut glyph, 1);
+                CTFontGetAdvancesForGlyphs(font, 0, &glyph, &mut size, 1);
+            }
+            size.width
+        };
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let font = CTFontCreateWithName(name, 100.0, std::ptr::null());
+            let axis = collections::new_number(Number::Integer(WEIGHT_AXIS));
+            let heavy = collections::new_number(Number::Float(3.0));
+            let variation = new_dictionary(&[(axis, heavy)]);
+            let attributes = new_dictionary(&[(key("NSCTFontVariationAttribute"), variation)]);
+            let varied = CTFontCreateCopyWithAttributes(font, 0.0, std::ptr::null(), attributes);
+            assert!(advance(varied) > advance(font) + 1.0);
+            for object in [varied, attributes, variation, heavy, axis, font, name] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_font_evicts_on_release() {
+        // A size no other test uses: tests share the cache, and another may
+        // cache a font at this address once it is freed.
+        const SIZE: f64 = 13.75;
+        let cached_size = |address: usize| {
+            FONT_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&address)
+                .map(|entry| entry.size)
+        };
+        foundation::bootstrap();
+        let name = string("Fira Mono");
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            let font = CTFontDescriptorCreateWithNameAndSize(name, SIZE);
+            let address = font as usize;
+            assert_eq!(CTFontGetSize(font), SIZE);
+            assert_eq!(cached_size(address), Some(SIZE));
+            release(font);
+            assert_ne!(cached_size(address), Some(SIZE));
+            release(name);
+        }
+    }
+
+    #[test]
+    fn cached_font_reloads_a_face_that_was_unloaded() {
+        let Some(font) = default_font(15.0) else {
+            return;
+        };
+        let address = font as usize;
+        let face = loaded(font).expect("a default face");
+        // As if the face cache had let the face go.
+        FONT_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&address)
+            .expect("an immutable font is cached")
+            .face = Weak::new();
+        let reloaded = loaded(font).expect("reloaded");
+        assert!(Arc::ptr_eq(&face, &reloaded));
+        let entry_face = FONT_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&address)
+            .and_then(|entry| entry.face.upgrade());
+        assert!(entry_face.is_some_and(|f| Arc::ptr_eq(&f, &face)));
+        release(font);
+    }
+
+    #[test]
+    fn mutable_font_dictionary_is_not_cached() {
+        foundation::bootstrap();
+        let size_12 = collections::new_number(Number::Float(12.0));
+        let size_24 = collections::new_number(Number::Float(24.0));
+        let mutable = collections::new_dictionary(
+            &[(key("CTFontSizeAttribute"), size_12)],
+            Policy::from_key_callbacks(),
+            type_policy(),
+            true,
+        );
+        // SAFETY: live CoreFoundation objects.
+        unsafe {
+            assert_eq!(CTFontGetSize(mutable), 12.0);
+            assert!(
+                !FONT_CACHE
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(mutable as usize))
+            );
+            corefoundation::api::CFDictionarySetValue(mutable, key("CTFontSizeAttribute"), size_24);
+            assert_eq!(CTFontGetSize(mutable), 24.0);
+            for object in [mutable, size_24, size_12] {
+                release(object);
+            }
+        }
+    }
+
+    #[test]
+    fn advances_for_glyphs_matches_face_metrics() {
+        let Some(font) = default_font(16.0) else {
+            return;
+        };
+        let chars: [u16; 3] = [b'A' as u16, b'B' as u16, b'C' as u16];
+        let mut glyphs = [0u16; 3];
+        let mut advances = [NSSize::default(); 3];
+        // SAFETY: `font` is live and buffers match `chars.len()`.
+        unsafe {
+            assert_eq!(
+                CTFontGetGlyphsForCharacters(font, chars.as_ptr(), glyphs.as_mut_ptr(), 3),
+                1
+            );
+            let total =
+                CTFontGetAdvancesForGlyphs(font, 0, glyphs.as_ptr(), advances.as_mut_ptr(), 3);
+            let sum: f64 = advances.iter().map(|a| a.width).sum();
+            assert!((total - sum).abs() < 1e-9, "total {total} vs sum {sum}");
+            assert!(total > 0.0);
+            release(font);
         }
     }
 }

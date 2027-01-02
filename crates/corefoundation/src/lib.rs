@@ -20,8 +20,9 @@ pub mod eightbit;
 #[cfg(target_os = "macos")]
 pub mod foreign;
 mod fsevents;
+mod literal;
 mod messageport;
-pub mod plist;
+pub use darwin::plist;
 pub mod preferences;
 pub mod propertylist;
 pub mod runloop;
@@ -30,6 +31,7 @@ mod socket;
 pub mod stream;
 pub mod string;
 pub mod sysconfig;
+mod systemversion;
 pub mod timezone;
 pub mod tzif;
 pub mod url;
@@ -39,23 +41,27 @@ pub mod uuid;
 
 /// Install the classes this crate owns. Idempotent.
 pub fn bootstrap() {
-    objc::bootstrap();
-    string::class();
-    string::constant_class();
-    collections::array_class();
-    collections::set_class();
-    collections::dictionary_class();
-    collections::number_class();
-    collections::boolean_class();
-    collections::data_class();
-    url::class();
-    uuid::class();
-    stream::class();
-    // The class a Mac gives every CoreFoundation object that has no Foundation
-    // counterpart. A bridge looks it up by name to wrap such objects.
-    // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
-    // directly rather than from it.
-    base::abstract_class(c"__NSCFType", None);
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        objc::bootstrap();
+        string::class();
+        string::constant_class();
+        collections::array_class();
+        collections::set_class();
+        collections::dictionary_class();
+        collections::number_class();
+        collections::boolean_class();
+        collections::data_class();
+        url::class();
+        uuid::class();
+        stream::class();
+        // The class a Mac gives every CoreFoundation object that has no Foundation
+        // counterpart. A bridge looks it up by name to wrap such objects.
+        // FIXME (ACCURACY): this tree's own CF type classes descend from `NSObject`
+        // directly rather than from it.
+        base::abstract_class(c"__NSCFType", None);
+        literal::install();
+    });
 }
 
 exports::exports! {
@@ -90,6 +96,17 @@ exports::exports! {
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
         "CFStringFind" => api::CFStringFind,
+        "CFStringFindWithOptionsAndLocale" => api::CFStringFindWithOptionsAndLocale,
+        "CFDictionaryRemoveValue" => api::CFDictionaryRemoveValue,
+        "CFMachPortCreateRunLoopSource" => api::CFMachPortCreateRunLoopSource,
+        "CFMachPortInvalidate" => api::CFMachPortInvalidate,
+        "CFStringGetRangeOfCharacterClusterAtIndex"
+            => api::CFStringGetRangeOfCharacterClusterAtIndex,
+        "CFStringIsHyphenationAvailableForLocale" => api::CFStringIsHyphenationAvailableForLocale,
+        "CFStringGetHyphenationLocationBeforeIndex"
+            => api::CFStringGetHyphenationLocationBeforeIndex,
+        "CFStringGetRangeOfComposedCharactersAtIndex"
+            => api::CFStringGetRangeOfComposedCharactersAtIndex,
         "CFStringCreateArrayBySeparatingStrings" => api::CFStringCreateArrayBySeparatingStrings,
         "CFArrayGetValues" => api::CFArrayGetValues,
         "CFDictionaryReplaceValue" => api::CFDictionaryReplaceValue,
@@ -119,6 +136,9 @@ exports::exports! {
         "CFArrayExchangeValuesAtIndices" => api::CFArrayExchangeValuesAtIndices,
         "CFArraySortValues" => api::CFArraySortValues,
         "CFArrayCreateCopy" => api::CFArrayCreateCopy,
+        "CFArrayCreateMutableCopy" => api::CFArrayCreateMutableCopy,
+        "CFArraySetValueAtIndex" => api::CFArraySetValueAtIndex,
+        "CFArrayGetFirstIndexOfValue" => api::CFArrayGetFirstIndexOfValue,
         "CFArrayInsertValueAtIndex" => api::CFArrayInsertValueAtIndex,
         "CFArrayRemoveValueAtIndex" => api::CFArrayRemoveValueAtIndex,
         "CFArrayRemoveAllValues" => api::CFArrayRemoveAllValues,
@@ -264,6 +284,7 @@ exports::exports! {
         preferences,
         propertylist,
         diskarbitration,
+        systemversion,
         fsevents,
         urlresource,
         sysconfig,
@@ -273,6 +294,24 @@ exports::exports! {
 
 /// `kCFAllocatorUseContext`.
 const ALLOCATOR_USE_CONTEXT: u64 = 0x03ab;
+
+/// The symbols this crate answers for that macOS exports from frameworks of
+/// their own: DiskArbitration, CoreServices' FSEvents and SystemConfiguration.
+pub fn foreign_symbols() -> Vec<String> {
+    let mut recording = exports::Recording::default();
+    diskarbitration::provide(&mut recording);
+    fsevents::provide(&mut recording);
+    sysconfig::provide(&mut recording);
+    let data = diskarbitration::data_symbols()
+        .into_iter()
+        .chain(sysconfig::data_symbols());
+    recording
+        .symbols()
+        .into_iter()
+        .map(String::from)
+        .chain(data.map(|(name, _)| name))
+        .collect()
+}
 
 /// The symbols that are **data**, as `(Mach-O name, address)`.
 ///
@@ -312,6 +351,15 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         (
             "___NSDictionary0__".to_string(),
             base::global_cell("___NSDictionary0__", empty_dictionary as u64),
+        ),
+        (
+            // The empty literals themselves, where the two above point to them.
+            "___NSArray0__struct".to_string(),
+            empty_array as u64,
+        ),
+        (
+            "___NSDictionary0__struct".to_string(),
+            empty_dictionary as u64,
         ),
         (
             "___CFConstantStringClassReference".to_string(),
@@ -466,6 +514,7 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     ));
     out.extend(preferences::data_symbols());
     out.extend(diskarbitration::data_symbols());
+    out.extend(systemversion::data_symbols());
     out.extend(urlresource::data_symbols());
     out.extend(sysconfig::data_symbols());
     out

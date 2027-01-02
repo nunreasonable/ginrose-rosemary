@@ -237,6 +237,17 @@ pub(super) struct PeerIds {
     pub groups: Vec<u32>,
 }
 
+impl From<starnix::socket::Peer> for PeerIds {
+    fn from(peer: starnix::socket::Peer) -> Self {
+        Self {
+            pid: peer.pid,
+            euid: peer.uid,
+            egid: peer.gid,
+            groups: vec![peer.gid],
+        }
+    }
+}
+
 /// launchd runs as virtual root but only ever as the host user, and its
 /// control socket answers peers whose uid equals its own. The user who owns
 /// the prefix is that account's owner, so launchd sees them as itself; a Mac
@@ -277,7 +288,7 @@ pub(super) fn peer_ids(fd: i32) -> Option<PeerIds> {
     let _host = crate::syscall::ScopedHostSyscallContext::new();
     /// Names the guest's descriptor without owning it, or asserting it is valid.
     struct Raw(i32);
-    impl std::os::fd::AsRawFd for Raw {
+    impl libc::os::fd::AsRawFd for Raw {
         fn as_raw_fd(&self) -> i32 {
             self.0
         }
@@ -318,16 +329,7 @@ pub(super) fn peer_ids(fd: i32) -> Option<PeerIds> {
             };
             as_launchd_owner(ids, peer.uid)
         }
-        None => {
-            // SAFETY: `getgid` takes nothing and cannot fail.
-            let gid = unsafe { libc::getgid() };
-            PeerIds {
-                pid: peer.pid,
-                euid: peer.uid,
-                egid: gid,
-                groups: vec![gid],
-            }
-        }
+        None => peer.into(),
     })
 }
 
@@ -360,14 +362,14 @@ unsafe extern "C" fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32 
 unsafe extern "C" fn send(fd: i32, buf: *const c_void, len: usize, flags: i32) -> isize {
     // SAFETY: the caller's buffer, with the flags translated.
     let sent = unsafe { libc::send(fd, buf, len, sending_flags(fd, flags)) };
-    half_close_if_asked(fd, flags, sent)
+    half_close_if_asked(fd, flags, sent, len)
 }
 
 /// `flags` for a send on `fd`, with `MSG_NOSIGNAL` added when the guest asked
 /// for `SO_NOSIGPIPE` on it. See [`super::sockopt::suppresses_sigpipe`].
 fn sending_flags(fd: i32, darwin: i32) -> i32 {
     let mut host = flags_to_host(darwin);
-    if super::sockopt::suppresses_sigpipe(fd) {
+    if super::sockopt::needs_nosignal(fd) {
         host |= super::host::MSG_NOSIGNAL;
     }
     host
@@ -383,6 +385,23 @@ unsafe extern "C" fn recv(fd: i32, buf: *mut c_void, len: usize, flags: i32) -> 
     unsafe { libc::recv(fd, buf, len, flags_to_host(flags)) }
 }
 
+/// Both return registers of a Darwin system call. The second is zero for one
+/// that returns an `ssize_t`, and Chromium takes anything else in it after a
+/// `sendto` for a network change.
+///
+/// FIXME (ACCURACY): the emulated backend's signatures carry only the first.
+#[repr(C)]
+struct SyscallReturn {
+    value: isize,
+    second: usize,
+}
+
+impl From<isize> for SyscallReturn {
+    fn from(value: isize) -> SyscallReturn {
+        SyscallReturn { value, second: 0 }
+    }
+}
+
 /// `ssize_t sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t)`
 ///
 /// # Safety
@@ -396,23 +415,23 @@ unsafe extern "C" fn sendto(
     flags: i32,
     address: *const c_void,
     addrlen: u32,
-) -> isize {
+) -> SyscallReturn {
     let host_flags = sending_flags(fd, flags);
     if address.is_null() {
         // SAFETY: a connected socket, which is what a null address means.
         let sent = unsafe { libc::sendto(fd, buf, len, host_flags, core::ptr::null(), 0) };
-        return half_close_if_asked(fd, flags, sent);
+        return half_close_if_asked(fd, flags, sent, len).into();
     }
     let host = match unsafe { addr::to_host(address, addrlen) } {
         Ok(host) => host,
         Err(errno) => {
             crate::errno::set(errno);
-            return -1;
+            return (-1).into();
         }
     };
     // SAFETY: the caller's buffer and an address this function owns.
     let sent = unsafe { libc::sendto(fd, buf, len, host_flags, host.as_ptr(), host.len()) };
-    half_close_if_asked(fd, flags, sent)
+    half_close_if_asked(fd, flags, sent, len).into()
 }
 
 /// `ssize_t recvfrom(int, void *, size_t, int, struct sockaddr *, socklen_t *)`
@@ -512,7 +531,8 @@ unsafe fn msghdr_to_host(
         // SAFETY: the guest's control buffer, with the length it gave for it.
         match unsafe { super::control::to_host(g.control, g.controllen) } {
             Ok(host) => *control = host,
-            Err(refused) => {
+            Err(super::control::ControlError::Malformed) => return Err(libc::EINVAL),
+            Err(super::control::ControlError::Unsupported(refused)) => {
                 say_control_refused(refused);
                 return Err(libc::EOPNOTSUPP);
             }
@@ -569,7 +589,16 @@ unsafe extern "C" fn sendmsg(fd: i32, message: *const c_void, flags: i32) -> isi
     // iovecs - which `struct iovec` has the same layout for on both platforms -
     // and at a control buffer that outlives the call.
     let sent = unsafe { libc::sendmsg(fd, &host, sending_flags(fd, flags)) };
-    half_close_if_asked(fd, flags, sent)
+    if sent < 0 || flags & msg::EOF == 0 {
+        return sent;
+    }
+    // The kernel accepted the vector. Only a complete send consumes EOF.
+    let mut requested = 0usize;
+    for index in 0..host.msg_iovlen as usize {
+        requested =
+            requested.saturating_add(unsafe { host.msg_iov.add(index).read_unaligned().iov_len });
+    }
+    half_close_if_asked(fd, flags, sent, requested)
 }
 
 /// `ssize_t recvmsg(int, struct msghdr *, int)`
@@ -658,17 +687,9 @@ unsafe extern "C" fn recvmsg(fd: i32, message: *mut c_void, flags: i32) -> isize
     rc
 }
 
-/// Darwin's `MSG_EOF`: send, then half-close.
-///
-/// The bit asks for the send and a `shutdown(SHUT_WR)` after it, which is how
-/// Darwin's `send` ends a request without a second call. There is no host flag
-/// for it and there was no host meaning either - `0x100` here is `MSG_WAITALL`,
-/// so passing it through made a send wait - so it is stripped by
-/// [`flags_to_host`] and answered here instead.
-///
-/// A failed send is not half-closed: the caller will retry it.
-fn half_close_if_asked(fd: i32, darwin_flags: i32, sent: isize) -> isize {
-    if sent >= 0 && darwin_flags & msg::EOF != 0 {
+// A nonblocking short send must leave the write half open for the remainder.
+fn half_close_if_asked(fd: i32, darwin_flags: i32, sent: isize, requested: usize) -> isize {
+    if sent >= 0 && sent as usize == requested && darwin_flags & msg::EOF != 0 {
         // SAFETY: a descriptor and a constant; the call touches no memory.
         unsafe { libc::shutdown(fd, libc::SHUT_WR) };
     }
@@ -693,7 +714,7 @@ fn half_close_if_asked(fd: i32, darwin_flags: i32, sent: isize) -> isize {
 ///
 /// `buf` is `len` readable bytes.
 pub(crate) unsafe extern "C" fn write(fd: i32, buf: *const c_void, len: usize) -> isize {
-    if super::sockopt::suppresses_sigpipe(fd) {
+    if super::sockopt::needs_nosignal(fd) {
         let previous_errno = crate::errno::get();
         // SAFETY: the caller's buffer. A `send` with no flags is a `write` on
         // a socket.
@@ -725,7 +746,7 @@ unsafe extern "C" fn writev(fd: i32, iov: *const libc::iovec, iovcnt: i32) -> is
         crate::errno::set(libc::EINVAL);
         return -1;
     }
-    if super::sockopt::suppresses_sigpipe(fd) {
+    if super::sockopt::needs_nosignal(fd) {
         let previous_errno = crate::errno::get();
         // SAFETY: zeroed is a valid `msghdr` - no name, no control - and the
         // two fields that matter are the caller's own iovecs.
@@ -782,7 +803,7 @@ unsafe fn sendfile_iovecs(
         let mut at = part.iov_base.cast::<u8>();
         let mut remaining = part.iov_len.min(left as usize);
         while remaining != 0 {
-            let flags = if super::sockopt::suppresses_sigpipe(socket) {
+            let flags = if super::sockopt::needs_nosignal(socket) {
                 super::host::MSG_NOSIGNAL
             } else {
                 0
@@ -932,6 +953,7 @@ struct Endpoints {
 }
 
 /// The `sae_connid_t` Darwin's TCP and UDP number their one connection with.
+#[cfg(any(test, not(target_os = "macos")))]
 const SAE_CONNID_ONLY: u32 = 1;
 
 /// `SAE_ASSOCID_ANY` and `SAE_ASSOCID_ALL`, the only associations a socket
@@ -939,8 +961,7 @@ const SAE_CONNID_ONLY: u32 = 1;
 const SAE_ASSOCID_ANY: u32 = 0;
 const SAE_ASSOCID_ALL: u32 = u32::MAX;
 
-/// Implements `connectx` with `bind`, `connect`, and `writev`. Refuses a source
-/// interface because binding to a different interface would be incorrect.
+/// Only a native connectx can defer connection establishment until first I/O.
 ///
 /// # Safety
 ///
@@ -951,8 +972,8 @@ const SAE_ASSOCID_ALL: u32 = u32::MAX;
 unsafe extern "C" fn connectx(
     fd: i32,
     endpoints: *const Endpoints,
-    _associd: u32,
-    _flags: u32,
+    associd: u32,
+    flags: u32,
     iov: *const libc::iovec,
     iovcnt: u32,
     len: *mut usize,
@@ -963,42 +984,78 @@ unsafe extern "C" fn connectx(
         return -1;
     }
     let ends = unsafe { endpoints.read() };
-    if ends.srcif != 0 {
-        crate::errno::set(libc::ENOPROTOOPT);
-        return -1;
+    #[cfg(target_os = "macos")]
+    {
+        // Keep translated Unix paths alive through the host call.
+        let translate = |ptr: *const c_void, size| {
+            if ptr.is_null() {
+                Ok(None)
+            } else {
+                unsafe { addr::to_host(ptr, size) }.map(Some)
+            }
+        };
+        let (src, dst) = match (
+            translate(ends.srcaddr, ends.srcaddrlen),
+            translate(ends.dstaddr, ends.dstaddrlen),
+        ) {
+            (Ok(src), Ok(dst)) => (src, dst),
+            (Err(error), _) | (_, Err(error)) => {
+                crate::errno::set(error);
+                return -1;
+            }
+        };
+        let endpoints = libc::sa_endpoints_t {
+            sae_srcif: ends.srcif,
+            sae_srcaddr: src.as_ref().map_or(core::ptr::null(), HostAddr::as_ptr),
+            sae_srcaddrlen: src.as_ref().map_or(0, HostAddr::len),
+            sae_dstaddr: dst.as_ref().map_or(core::ptr::null(), HostAddr::as_ptr),
+            sae_dstaddrlen: dst.as_ref().map_or(0, HostAddr::len),
+        };
+        unsafe { libc::connectx(fd, &endpoints, associd, flags, iov, iovcnt, len, connid) }
     }
-    if !ends.srcaddr.is_null() {
-        // SAFETY: the caller's source address, at the length they gave.
-        let rc = unsafe { with_address(fd, ends.srcaddr, ends.srcaddrlen, libc::bind) };
+    #[cfg(not(target_os = "macos"))]
+    {
+        if flags != 0 || associd != SAE_ASSOCID_ANY {
+            crate::errno::set_guest(crate::errno::DARWIN_EOPNOTSUPP);
+            return -1;
+        }
+        if ends.srcif != 0 {
+            crate::errno::set(libc::ENOPROTOOPT);
+            return -1;
+        }
+        if !ends.srcaddr.is_null() {
+            // SAFETY: the caller's source address, at the length they gave.
+            let rc = unsafe { with_address(fd, ends.srcaddr, ends.srcaddrlen, libc::bind) };
+            if rc < 0 {
+                return rc;
+            }
+        }
+        // SAFETY: the caller's destination address, at the length they gave.
+        let rc = unsafe { with_address(fd, ends.dstaddr, ends.dstaddrlen, libc::connect) };
         if rc < 0 {
             return rc;
         }
+        if !connid.is_null() {
+            // SAFETY: the caller's slot.
+            unsafe { connid.write(SAE_CONNID_ONLY) };
+        }
+        if iov.is_null() || iovcnt == 0 {
+            return 0;
+        }
+        // SAFETY: the caller's iovecs, whose layout is the same on both platforms.
+        let written = unsafe { writev(fd, iov, iovcnt as i32) };
+        if written < 0 {
+            // The connection stands; only the data did not go. Darwin reports this
+            // the same way - the descriptor is connected and `errno` says why the
+            // payload did not follow.
+            return -1;
+        }
+        if !len.is_null() {
+            // SAFETY: the caller's slot.
+            unsafe { len.write(written as usize) };
+        }
+        0
     }
-    // SAFETY: the caller's destination address, at the length they gave.
-    let rc = unsafe { with_address(fd, ends.dstaddr, ends.dstaddrlen, libc::connect) };
-    if rc < 0 {
-        return rc;
-    }
-    if !connid.is_null() {
-        // SAFETY: the caller's slot.
-        unsafe { connid.write(SAE_CONNID_ONLY) };
-    }
-    if iov.is_null() || iovcnt == 0 {
-        return 0;
-    }
-    // SAFETY: the caller's iovecs, whose layout is the same on both platforms.
-    let written = unsafe { libc::writev(fd, iov, iovcnt as i32) };
-    if written < 0 {
-        // The connection stands; only the data did not go. Darwin reports this
-        // the same way - the descriptor is connected and `errno` says why the
-        // payload did not follow.
-        return -1;
-    }
-    if !len.is_null() {
-        // SAFETY: the caller's slot.
-        unsafe { len.write(written as usize) };
-    }
-    0
 }
 
 /// `int disconnectx(int s, sae_associd_t aid, sae_connid_t cid)`
@@ -1089,6 +1146,10 @@ fn family_and_type(fd: i32) -> Option<(i32, i32)> {
 
 // Not in the `libc` crate on any platform, so declared here. Both take an
 // address family, which is the only reason they are wrapped at all.
+#[cfg(windows)]
+use libc::{inet_ntop as host_inet_ntop, inet_pton as host_inet_pton};
+
+#[cfg(not(windows))]
 unsafe extern "C" {
     #[link_name = "inet_pton"]
     fn host_inet_pton(af: i32, src: *const libc::c_char, dst: *mut c_void) -> i32;
@@ -1167,9 +1228,9 @@ exports::exports! {
 mod tests {
     #[test]
     fn getpeereid_names_this_user_on_a_socket_pair() {
-        let (one, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (one, _other) = libc::os::net::UnixStream::pair().unwrap();
         let (mut uid, mut gid) = (u32::MAX, u32::MAX);
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         // SAFETY: two writable ids.
         let rc = unsafe { super::getpeereid(one.as_raw_fd(), &mut uid, &mut gid) };
         assert_eq!(rc, 0);
@@ -1212,18 +1273,17 @@ mod tests {
     /// not to wait at all, and `MSG_EOR` asks about truncated control data.
     #[test]
     fn the_message_flags_are_translated_rather_than_passed_through() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(msg::WAITALL, libc::MSG_DONTWAIT);
         assert_eq!(flags_to_host(msg::WAITALL), libc::MSG_WAITALL);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(msg::EOR, libc::MSG_CTRUNC);
         assert_eq!(flags_to_host(msg::EOR), libc::MSG_EOR);
     }
 
     #[test]
     fn every_shared_message_flag_round_trips() {
-        // macOS has no `MSG_NOSIGNAL`; a socket option stands in for it.
-        for (darwin, _) in FLAGS.iter().filter(|(_, host)| *host != 0) {
+        for (darwin, _) in FLAGS {
             assert_eq!(flags_from_host(flags_to_host(*darwin)), *darwin);
         }
     }
@@ -1234,7 +1294,7 @@ mod tests {
     /// below checks end to end.
     #[test]
     fn msg_eof_is_not_handed_to_this_host_as_a_flag() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert_eq!(msg::EOF, libc::MSG_WAITALL, "the collision being avoided");
         assert_eq!(flags_to_host(msg::EOF), 0);
     }
@@ -1250,10 +1310,10 @@ mod tests {
     }
 
     fn memory_file(bytes: &[u8]) -> i32 {
+        use libc::os::fd::IntoRawFd;
         use std::io::Write;
-        use std::os::fd::IntoRawFd;
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
+        let path = libc::os::fs::temp_dir().join(format!(
             "darwin-sendfile-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1562,7 +1622,9 @@ mod tests {
     /// Darwin's shape and the guest's spelling, with Darwin's length.
     #[test]
     fn getsockname_reports_a_unix_socket_by_the_path_it_was_bound_to() {
-        let path = std::env::temp_dir().join(format!("gsn-{}.sock", std::process::id()));
+        let host = libc::os::fs::temp_dir().join(format!("gsn-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&host);
+        let path = prefix::ns::to_guest(&host).unwrap();
         let path = path.as_os_str().as_encoded_bytes();
         let mut guest = [0u8; 106];
         guest[0] = guest.len() as u8;
@@ -1592,7 +1654,7 @@ mod tests {
 
         // SAFETY: a descriptor this test owns and no longer uses.
         unsafe { libc::close(fd) };
-        let _ = std::fs::remove_file(std::str::from_utf8(path).unwrap());
+        let _ = std::fs::remove_file(&host);
     }
 
     #[test]
@@ -1682,7 +1744,7 @@ mod tests {
 
         // SAFETY: one readable byte and a sixteen-byte address of that length.
         assert_eq!(
-            unsafe { sendto(tx, c"x".as_ptr().cast(), 1, 0, bound.as_ptr().cast(), 16) },
+            unsafe { sendto(tx, c"x".as_ptr().cast(), 1, 0, bound.as_ptr().cast(), 16) }.value,
             1
         );
 
@@ -1719,7 +1781,7 @@ mod tests {
     /// The layout claim this module rests on: a guest's `struct msghdr` is
     /// forty-eight bytes and the host's is not, so it is a value to convert.
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn the_guests_msghdr_is_not_the_hosts() {
         assert_eq!(core::mem::size_of::<MsgHdr>(), 48);
         assert!(
@@ -1731,10 +1793,11 @@ mod tests {
     /// peer reads the end of the stream.
     #[test]
     fn disconnectx_ends_a_tcp_connection() {
+        use libc::os::fd::AsRawFd;
         use std::io::Read;
-        use std::os::fd::AsRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let ours = libc::os::fd::OwnedFd::from(ours);
         let (mut theirs, _) = listener.accept().unwrap();
         // SAFETY: a live socket.
         assert_eq!(
@@ -1748,17 +1811,25 @@ mod tests {
     /// A UDP disconnect dissolves the association, and a second has nothing
     /// left to dissolve.
     #[test]
+    #[cfg_attr(windows, ignore = "Wine cannot end a datagram socket's association")]
     fn disconnectx_dissolves_a_udp_association() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect("127.0.0.1:9").unwrap();
+        let socket = libc::os::fd::OwnedFd::from(socket);
         let fd = socket.as_raw_fd();
         // SAFETY: a live socket.
         assert_eq!(
             unsafe { disconnectx(fd, SAE_ASSOCID_ALL, SAE_CONNID_ONLY) },
             0
         );
-        assert!(socket.peer_addr().is_err());
+        // SAFETY: a socket and room for its address.
+        let peer = unsafe {
+            let mut address: libc::sockaddr_storage = core::mem::zeroed();
+            let mut len = core::mem::size_of_val(&address) as libc::socklen_t;
+            libc::getpeername(fd, (&raw mut address).cast(), &mut len)
+        };
+        assert_eq!(peer, -1);
         // SAFETY: as above.
         assert_eq!(unsafe { disconnectx(fd, SAE_ASSOCID_ANY, 0) }, -1);
         assert_eq!(crate::errno::get(), libc::ENOTCONN);
@@ -1766,8 +1837,9 @@ mod tests {
 
     #[test]
     fn disconnectx_refuses_an_association_a_socket_cannot_have() {
-        use std::os::fd::AsRawFd;
+        use libc::os::fd::AsRawFd;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = libc::os::fd::OwnedFd::from(socket);
         // SAFETY: a live socket.
         assert_eq!(unsafe { disconnectx(socket.as_raw_fd(), 7, 0) }, -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
@@ -1786,6 +1858,214 @@ mod tests {
         unsafe {
             libc::close(one);
             libc::close(other);
+        }
+    }
+
+    #[test]
+    fn unregistered_peer_keeps_its_own_group() {
+        let peer = PeerIds::from(starnix::socket::Peer {
+            pid: None,
+            uid: 501,
+            gid: 12345,
+        });
+        assert_eq!(peer.egid, 12345);
+        assert_eq!(peer.groups, [12345]);
+    }
+
+    #[test]
+    fn stream_receive_without_a_sender_resets_name_length() {
+        let (fd, peer) = pair();
+        let mut name = [0u8; addr::STORAGE];
+        let mut byte = 0u8;
+        let mut iov = libc::iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        let mut message: MsgHdr = unsafe { core::mem::zeroed() };
+        message.name = name.as_mut_ptr().cast();
+        message.namelen = name.len() as u32;
+        message.iov = &mut iov;
+        message.iovlen = 1;
+        unsafe {
+            assert_eq!(libc::write(peer, c"x".as_ptr().cast(), 1), 1);
+            assert_eq!(recvmsg(fd, (&raw mut message).cast(), msg::DONTWAIT), 1);
+            assert_eq!(message.namelen, 0);
+            assert_eq!(libc::write(peer, c"y".as_ptr().cast(), 1), 1);
+            let mut len = name.len() as u32;
+            assert_eq!(
+                recvfrom(
+                    fd,
+                    (&raw mut byte).cast(),
+                    1,
+                    msg::DONTWAIT,
+                    name.as_mut_ptr().cast(),
+                    &mut len
+                ),
+                1
+            );
+            assert_eq!(len, 0);
+            libc::close(fd);
+            libc::close(peer);
+        }
+    }
+
+    #[test]
+    fn malformed_rights_do_not_send_the_payload() {
+        let (fd, peer) = pair();
+        let mut control = [20u32, 0xffff, libc::SCM_RIGHTS as u32, peer as u32];
+        let mut iov = libc::iovec {
+            iov_base: c"x".as_ptr().cast_mut().cast(),
+            iov_len: 1,
+        };
+        let mut msg: MsgHdr = unsafe { core::mem::zeroed() };
+        msg.iov = &mut iov;
+        msg.iovlen = 1;
+        msg.control = control.as_mut_ptr().cast();
+        msg.controllen = size_of_val(&control) as u32;
+        unsafe {
+            assert_eq!(sendmsg(fd, (&raw const msg).cast(), 0), -1);
+            assert_eq!(crate::errno::get(), libc::EINVAL);
+            let mut byte = 0u8;
+            assert_eq!(
+                libc::recv(peer, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT),
+                -1
+            );
+            assert_eq!(crate::errno::get(), libc::EAGAIN);
+            libc::close(fd);
+            libc::close(peer);
+        }
+    }
+
+    #[test]
+    fn short_eof_sends_leave_the_remainder_writable() {
+        use libc::os::fd::AsRawFd;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        for api in ["send", "sendto", "sendmsg"] {
+            let (socket, peer) = libc::os::net::UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let fd = socket.as_raw_fd();
+            let flags = msg::DONTWAIT | msg::EOF | msg::NOSIGNAL;
+            let data = buffer.as_ptr().cast();
+            unsafe {
+                let size = 8192i32;
+                assert_eq!(
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&raw const size).cast(),
+                        4
+                    ),
+                    0
+                );
+                let sent = match api {
+                    "send" => send(fd, data, buffer.len(), flags),
+                    "sendto" => {
+                        let sent = sendto(fd, data, buffer.len(), flags, core::ptr::null(), 0);
+                        assert_eq!(sent.second, 0);
+                        sent.value
+                    }
+                    _ => {
+                        let mut iov = [libc::iovec {
+                            iov_base: buffer.as_mut_ptr().cast(),
+                            iov_len: buffer.len() / 2,
+                        }; 2];
+                        let mut hdr: MsgHdr = core::mem::zeroed();
+                        hdr.iov = iov.as_mut_ptr();
+                        hdr.iovlen = iov.len() as i32;
+                        sendmsg(fd, (&raw const hdr).cast(), flags)
+                    }
+                };
+                assert!(
+                    sent > 0 && (sent as usize) < buffer.len(),
+                    "{api} sent {sent}"
+                );
+                let mut left = sent;
+                while left > 0 {
+                    let got = libc::recv(
+                        peer.as_raw_fd(),
+                        buffer.as_mut_ptr().cast(),
+                        left as usize,
+                        libc::MSG_DONTWAIT,
+                    );
+                    assert!(got > 0);
+                    left -= got;
+                }
+                assert_eq!(
+                    send(fd, buffer.as_ptr().cast(), 1, msg::NOSIGNAL | msg::DONTWAIT),
+                    1,
+                    "{api}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_connectx_does_not_connect_before_io() {
+        use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut address = [0u8; 16];
+        address[0] = address.len() as u8;
+        address[1] = addr::family::INET as u8;
+        address[2..4].copy_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
+        address[4..8].copy_from_slice(&std::net::Ipv4Addr::LOCALHOST.octets());
+        let mut endpoints: Endpoints = unsafe { core::mem::zeroed() };
+        endpoints.dstaddr = address.as_ptr().cast();
+        endpoints.dstaddrlen = address.len() as u32;
+        let fd = unsafe { socket(addr::family::INET, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        const CONNECT_RESUME_ON_READ_WRITE: u32 = 1;
+        let rc = unsafe {
+            connectx(
+                socket.as_raw_fd(),
+                &endpoints,
+                SAE_ASSOCID_ANY,
+                CONNECT_RESUME_ON_READ_WRITE,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        #[cfg(target_os = "macos")]
+        assert_eq!(rc, 0);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            (rc, crate::errno::guest_errno()),
+            (-1, crate::errno::DARWIN_EOPNOTSUPP)
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(unsafe { write(fd, c"x".as_ptr().cast(), 1) }, 1);
+            let mut poll = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
+            listener.accept().unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_length_eof_still_closes_the_write_half() {
+        use libc::os::fd::AsRawFd;
+        let (socket, peer) = libc::os::net::UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut byte = 0u8;
+        unsafe {
+            assert_eq!(send(socket.as_raw_fd(), core::ptr::null(), 0, msg::EOF), 0);
+            assert_eq!(
+                libc::recv(peer.as_raw_fd(), (&raw mut byte).cast(), 1, 0),
+                0
+            );
         }
     }
 }

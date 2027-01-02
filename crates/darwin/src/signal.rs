@@ -1,7 +1,8 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use starnix::signal::{Code, Info, Machine};
+pub use starnix::signal::Code;
+use starnix::signal::{Info, Machine};
 
 use crate::translation::DarwinTranslation;
 
@@ -145,15 +146,23 @@ pub fn unraisable(darwin: i32) -> bool {
     (1..=31).contains(&darwin) && signal_to_host(darwin).is_none()
 }
 
-const SA_SIGINFO: u32 = 0x0040;
+/// Darwin's `sa_flags` the runtime itself looks at.
+pub mod flag {
+    pub const SA_ONSTACK: u32 = 0x0001;
+    pub const SA_RESTART: u32 = 0x0002;
+    pub const SA_RESETHAND: u32 = 0x0004;
+    pub const SA_NODEFER: u32 = 0x0010;
+    pub const SA_SIGINFO: u32 = 0x0040;
+}
+use flag::SA_SIGINFO;
 
 /// Darwin's `SA_*` bits against the host's.
 const FLAGS: [(u32, c_int); 7] = [
-    (0x0001, libc::SA_ONSTACK),
-    (0x0002, libc::SA_RESTART),
-    (0x0004, libc::SA_RESETHAND),
+    (flag::SA_ONSTACK, libc::SA_ONSTACK),
+    (flag::SA_RESTART, libc::SA_RESTART),
+    (flag::SA_RESETHAND, libc::SA_RESETHAND),
     (0x0008, libc::SA_NOCLDSTOP),
-    (0x0010, libc::SA_NODEFER),
+    (flag::SA_NODEFER, libc::SA_NODEFER),
     (0x0020, libc::SA_NOCLDWAIT),
     (SA_SIGINFO, libc::SA_SIGINFO),
 ];
@@ -211,6 +220,30 @@ pub fn mask_from_host(host: &libc::sigset_t) -> u32 {
             signal_to_host(*signum).is_some_and(|h| unsafe { libc::sigismember(host, h) } == 1)
         })
         .fold(0, |out, signum| out | darwin_bit(signum))
+}
+
+/// Block the Darwin signals in `mask` on this thread too, answering with what was
+/// blocked before. Async-signal-safe.
+pub fn block(mask: u32) -> u32 {
+    let wanted = mask_to_host(mask);
+    // SAFETY: filled in below.
+    let mut old: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: two live sets.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &wanted, &mut old) };
+    mask_from_host(&old)
+}
+
+/// Block exactly the Darwin signals in `mask` on this thread, leaving those only
+/// the host has as they are. Async-signal-safe.
+pub fn set_mask(mask: u32) {
+    // SAFETY: filled in below.
+    let mut host: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: live sets, or null for one not wanted.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &mut host);
+        mask_into_host(mask, &mut host);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &host, core::ptr::null_mut());
+    }
 }
 
 const SS_ONSTACK: i32 = 0x0001;
@@ -379,6 +412,16 @@ pub struct Siginfo {
 }
 
 impl Siginfo {
+    /// What the kernel reports for a signal the instruction at `addr` raised.
+    pub fn raised(darwin: i32, code: Code, addr: u64) -> Siginfo {
+        let info = Info {
+            code,
+            addr: addr as usize,
+            ..Default::default()
+        };
+        Siginfo::new(darwin, &info)
+    }
+
     pub(crate) fn new(darwin: i32, info: &Info) -> Siginfo {
         let status = match info.code {
             Code::Killed | Code::Dumped | Code::Stopped | Code::Trapped => {
@@ -450,14 +493,26 @@ fn code_to_darwin(code: Code) -> i32 {
     }
 }
 
+/// The context an `SA_SIGINFO` handler is given, in Darwin's layout for this CPU.
 #[repr(C)]
-struct Ucontext {
+pub struct Ucontext {
     onstack: i32,
     sigmask: u32,
     stack: Stack,
     link: u64,
     mcsize: u64,
     mcontext: *mut Mcontext,
+}
+
+impl Ucontext {
+    /// The Darwin signals blocked again once the handler returns.
+    pub fn sigmask(&self) -> u32 {
+        self.sigmask
+    }
+
+    pub fn set_sigmask(&mut self, mask: u32) {
+        self.sigmask = mask;
+    }
 }
 
 /// Darwin's `mcontext64`.
@@ -811,6 +866,16 @@ pub fn observe(darwin: i32, on: bool) -> Result<(), c_int> {
     Ok(())
 }
 
+/// Whether [`deliver`] interrupts recompiled code, which runs in floating-point modes
+/// that are not the host's.
+static GUEST_FP_MODES: AtomicBool = AtomicBool::new(false);
+
+/// Have every handler start in the host's default floating-point modes. A native guest's
+/// handler inherits the interrupted code's instead, as on Darwin.
+pub fn enter_handlers_in_default_fp_modes() {
+    GUEST_FP_MODES.store(true, Ordering::Release);
+}
+
 type Handler1 = extern "C" fn(c_int);
 type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 
@@ -818,24 +883,26 @@ type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 /// the signal: a store to a page the code cache write-protected. Zero when unset.
 static FAULT_FILTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, and
-/// return without delivering when it answers true. `filter` must be
-/// async-signal-safe.
-pub fn set_fault_filter(filter: fn(c_int, *mut libc::siginfo_t) -> bool) {
+/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, with
+/// the kernel's `siginfo_t` and context, and return without delivering when it
+/// answers true. `filter` must be async-signal-safe.
+pub fn set_fault_filter(filter: FaultFilter) {
     FAULT_FILTER.store(filter as usize, Ordering::Release);
 }
 
-fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
+/// See [`set_fault_filter`].
+pub type FaultFilter = fn(c_int, *mut libc::siginfo_t, *mut c_void) -> bool;
+
+fn filtered(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) -> bool {
     if host != libc::SIGSEGV && host != libc::SIGBUS {
         return false;
     }
-    type Filter = fn(c_int, *mut libc::siginfo_t) -> bool;
     match FAULT_FILTER.load(Ordering::Acquire) {
         0 => false,
         f => {
-            // SAFETY: only ever stored from a `Filter` by `set_fault_filter`.
-            let filter: Filter = unsafe { core::mem::transmute::<usize, Filter>(f) };
-            filter(host, info)
+            // SAFETY: only ever stored from a `FaultFilter` by `set_fault_filter`.
+            let filter: FaultFilter = unsafe { core::mem::transmute::<usize, FaultFilter>(f) };
+            filter(host, info, context)
         }
     }
 }
@@ -844,7 +911,10 @@ fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
 /// an `SA_SIGINFO` handler both structures, rebuilt in Darwin's numbering and
 /// layout. Async-signal-safe: no allocation, no locks.
 extern "C" fn deliver(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    if filtered(host, info) {
+    if GUEST_FP_MODES.load(Ordering::Relaxed) {
+        starnix::fp::enter_default_modes();
+    }
+    if filtered(host, info, context) {
         return;
     }
     let Some(darwin) = signal_from_host(host) else {
@@ -1098,6 +1168,20 @@ pub unsafe fn signal(darwin_signum: i32, handler: u64) -> u64 {
 pub unsafe fn fault_address(info: &libc::siginfo_t) -> u64 {
     // SAFETY: the caller's guarantee.
     unsafe { starnix::signal::info(info) }.addr as u64
+}
+
+/// The signal and code an x86-64 Darwin process receives for a memory fault the
+/// host raised as `host` with `code`.
+///
+/// xnu raises `SIGSEGV` for an access to an address with nothing mapped and
+/// `SIGBUS` for every other bad access.
+pub fn memory_fault(host: c_int, code: Code) -> Option<(i32, Code)> {
+    use starnix::signal::MemoryFault;
+    Some(match starnix::signal::memory_fault(host, code)? {
+        MemoryFault::Unmapped => (signum::SIGSEGV, Code::Unmapped),
+        MemoryFault::Refused => (signum::SIGBUS, Code::NoSuchAddress),
+        MemoryFault::Misaligned => (signum::SIGBUS, Code::Misaligned),
+    })
 }
 
 /// The program counter the kernel interrupted, or `None` where it cannot be

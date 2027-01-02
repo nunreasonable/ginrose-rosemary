@@ -3,6 +3,7 @@ mod common;
 mod depth_stencil;
 mod heap;
 pub(crate) mod sampler;
+pub(crate) mod surface;
 mod texture;
 mod vertex;
 
@@ -22,7 +23,7 @@ use vertex::*;
 
 pub(crate) use buffer::leaking;
 
-pub(crate) use buffer::{new_buffer, take_modified};
+pub(crate) use buffer::{new_borrowed_buffer, new_buffer, take_modified};
 pub(crate) use depth_stencil::{DepthStencilState, StencilState, new_depth_stencil_state};
 pub(crate) use heap::new_heap;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub(crate) use vertex::{
 };
 
 pub(crate) struct Buffer {
+    pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     /// For a buffer with host pages, `buffer` is null: the device reaches
     /// the bytes through [`Buffer::device_buffer`] and [`Buffer::device_range`].
@@ -53,6 +55,7 @@ pub(crate) struct Buffer {
 impl Default for SamplerDescriptor {
     fn default() -> Self {
         Self {
+            support_argument_buffers: false,
             min_filter: 0,
             mag_filter: 0,
             mip_filter: 0,
@@ -212,9 +215,8 @@ pub(crate) fn install() {
         "setLodMinClamp:" => set_sampler_clamp, c"v20@0:8f16";
         "setLodMaxClamp:" => set_sampler_clamp, c"v20@0:8f16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
-        // A Vulkan sampler can be bound anywhere a sampler can, so no
-        // sampler needs to be made differently for an argument buffer.
-        "setSupportArgumentBuffers:" => crate::no_op, c"v20@0:8c16";
+        "supportArgumentBuffers" => sampler::supports_arguments, c"B16@0:8";
+        "setSupportArgumentBuffers:" => sampler::set_support_arguments, c"v20@0:8B16";
     });
     for selector in [
         "setMinFilter:",
@@ -273,6 +275,7 @@ pub(crate) fn install() {
     let element = object::register::<VertexElement>(c"RosemaryMTLVertexElement");
     methods!(vertex, {
         "init" => vertex_descriptor_init, c"@16@0:8";
+        "reset" => vertex_descriptor_init, c"@16@0:8";
         "layouts" => vertex_layouts, c"@16@0:8";
         "attributes" => vertex_attributes, c"@16@0:8";
         "dealloc" => vertex_descriptor_dealloc, c"v16@0:8";

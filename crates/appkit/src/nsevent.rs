@@ -44,13 +44,18 @@ struct Event {
     delta: NSPoint,
     magnification: CGFloat,
     phase: u64,
-    /// The window the event is in, unretained: an event lives for one dispatch
-    /// and the window that made it outlives that.
+    /// The window the event is in, a zeroing weak reference: an event can wait
+    /// in the queue past its window's end.
     window: Id,
+    /// Whether the event was made in a window, which `window` stops saying once
+    /// that window is gone.
+    in_window: bool,
     /// `-characters`, kept as an object so `-length` and `-characterAtIndex:`
     /// answer without this module knowing what a string is. Owned: a key event
     /// can sit in the application's queue past the pool it was made in.
     characters: Id,
+    /// `-charactersIgnoringModifiers`, owned; null where it is `characters`.
+    unmodified: Id,
     key_code: u16,
     button: i64,
     clicks: i64,
@@ -58,7 +63,7 @@ struct Event {
     subtype: i16,
     data1: isize,
     data2: isize,
-    /// `-trackingArea`, unretained like `window`: the view that holds the area
+    /// `-trackingArea`, unretained: the view that holds the area
     /// outlives the dispatch the event is made for.
     tracking_area: Id,
     /// For a host key down, the text the host resolved for it, owned and
@@ -110,6 +115,9 @@ reader! {
     magnification -> CGFloat { |e| e.magnification },
     phase -> u64 { |e| e.phase },
     characters -> Id { |e| e.characters },
+    characters_ignoring_modifiers -> Id {
+        |e| if e.unmodified.is_null() { e.characters } else { e.unmodified }
+    },
     window -> Id { |e| e.window },
     is_a_repeat -> u8 { |e| e.repeat as u8 },
     subtype -> i16 { |e| e.subtype },
@@ -137,6 +145,28 @@ unsafe extern "C" fn zero(_receiver: Id, _sel: Sel) -> isize {
 /// never yields one), so callers get the NULL they already have to handle.
 unsafe extern "C" fn event_ref(_receiver: Id, _sel: Sel) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+unsafe extern "C" fn no_tilt(_receiver: Id, _sel: Sel) -> NSPoint {
+    NSPoint::default()
+}
+
+unsafe extern "C" fn no_pressure(_receiver: Id, _sel: Sel) -> f32 {
+    0.0
+}
+
+unsafe extern "C" fn no_touch_set(_receiver: Id, _sel: Sel) -> Id {
+    let set = objc::class::lookup(c"NSSet").expect("CoreFoundation's");
+    // SAFETY: `+set` is `id (Class, SEL)`.
+    unsafe {
+        let class = set as *const objc::class::Class as Id;
+        objc::msg_send!(class, objc::sel::get("set"); Id)
+    }
+}
+
+unsafe extern "C" fn no_touches(receiver: Id, sel: Sel, _phase: usize, _view: Id) -> Id {
+    // SAFETY: as declared; neither argument is read.
+    unsafe { no_touch_set(receiver, sel) }
 }
 
 unsafe extern "C" fn zero_double(_receiver: Id, _sel: Sel) -> CGFloat {
@@ -212,6 +242,17 @@ unsafe extern "C" fn double_click_interval(_class: Id, _sel: Sel) -> CGFloat {
     0.5
 }
 
+/// `+keyRepeatDelay` and `+keyRepeatInterval`, in seconds.
+///
+/// FIXME (ACCURACY): macOS's own defaults, not the user's keyboard settings.
+unsafe extern "C" fn key_repeat_delay(_class: Id, _sel: Sel) -> CGFloat {
+    0.5
+}
+
+unsafe extern "C" fn key_repeat_interval(_class: Id, _sel: Sel) -> CGFloat {
+    1.0 / 12.0
+}
+
 /// `+[NSEvent modifierFlags]`, which asks about the keyboard *now* rather than
 /// about an event. SDL is the only thing here that knows.
 unsafe extern "C" fn current_modifier_flags(_class: Id, _sel: Sel) -> u64 {
@@ -231,6 +272,7 @@ pub struct Fields {
     pub phase: u64,
     pub window: Id,
     pub characters: Id,
+    pub unmodified: Id,
     pub key_code: u16,
     pub button: i64,
     pub clicks: i64,
@@ -258,8 +300,10 @@ pub fn make(fields: Fields) -> Id {
         (*event).delta = fields.delta;
         (*event).magnification = fields.magnification;
         (*event).phase = fields.phase;
-        (*event).window = fields.window;
+        objc::arc::init_weak(&raw mut (*event).window, fields.window);
+        (*event).in_window = !fields.window.is_null();
         (*event).characters = objc::arc::retain(fields.characters);
+        (*event).unmodified = objc::arc::retain(fields.unmodified);
         (*event).key_code = fields.key_code;
         (*event).button = fields.button;
         (*event).clicks = fields.clicks;
@@ -279,7 +323,9 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: `-dealloc` is sent once, to an event of this module's layout,
     // with the last reference gone.
     unsafe {
+        objc::arc::destroy_weak(&raw mut (*event).window);
         objc::arc::release((*event).characters);
+        objc::arc::release((*event).unmodified);
         objc::arc::release((*event).text);
     }
     objc::arc::finalize(receiver);
@@ -327,6 +373,13 @@ pub fn kind_of(event: Id) -> u64 {
     unsafe { event_of(event) }.map_or(0, |e| e.kind)
 }
 
+/// Whether the window `event` was in is gone, and with it what the event's
+/// location is measured from.
+pub(crate) fn outlived_window(event: Id) -> bool {
+    // SAFETY: null or a live object this runtime allocated.
+    unsafe { event_of(event) }.is_some_and(|e| e.in_window && e.window.is_null())
+}
+
 /// The fields an event was built from, or `None` for anything else.
 pub fn fields_of(event: Id) -> Option<Fields> {
     // SAFETY: null or a live object this runtime allocated.
@@ -339,6 +392,7 @@ pub fn fields_of(event: Id) -> Option<Fields> {
         phase: e.phase,
         window: e.window,
         characters: e.characters,
+        unmodified: e.unmodified,
         key_code: e.key_code,
         button: e.button,
         clicks: e.clicks,
@@ -400,8 +454,8 @@ pub fn location_of(event: Id) -> NSPoint {
 }
 
 /// `-copyWithZone:`. An event is immutable, so its copy is the same object
-/// with one more owner - and the unretained window and tracking area it names
-/// stay as valid as they were in the original.
+/// with one more owner - and the unretained tracking area it names stays as
+/// valid as it was in the original.
 unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut c_void) -> Id {
     objc::arc::retain(receiver)
 }
@@ -508,6 +562,36 @@ unsafe extern "C" fn mouse_event(
         window: window_numbered(window_number),
         button: button_of_kind(kind),
         clicks: click_count as i64,
+        ..Fields::default()
+    })
+}
+
+/// `+[NSEvent keyEventWithType:location:modifierFlags:timestamp:windowNumber:
+/// context:characters:charactersIgnoringModifiers:isARepeat:keyCode:]`.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn key_event(
+    _class: Id,
+    _sel: Sel,
+    kind: u64,
+    location: NSPoint,
+    modifiers: u64,
+    _timestamp: CGFloat,
+    window_number: isize,
+    _context: Id,
+    characters: Id,
+    unmodified: Id,
+    repeat: u8,
+    key_code: u16,
+) -> Id {
+    make(Fields {
+        kind,
+        modifiers,
+        location,
+        window: window_numbered(window_number),
+        characters,
+        unmodified,
+        repeat: repeat != 0,
+        key_code,
         ..Fields::default()
     })
 }
@@ -668,6 +752,8 @@ pub(crate) fn install() {
         "pressedMouseButtons" => pressed_mouse_buttons, c"Q16@0:8";
         "eventWithCGEvent:" => event_with_cg_event, c"@24@0:8^{__CGEvent=}16";
         "doubleClickInterval" => double_click_interval, c"d16@0:8";
+        "keyRepeatDelay" => key_repeat_delay, c"d16@0:8";
+        "keyRepeatInterval" => key_repeat_interval, c"d16@0:8";
         "isMouseCoalescingEnabled" => is_mouse_coalescing_enabled, c"c16@0:8";
         "setMouseCoalescingEnabled:" => set_mouse_coalescing_enabled, c"v20@0:8c16";
         // Nothing here tracks a swipe, so scrolling never turns into one.
@@ -676,6 +762,8 @@ pub(crate) fn install() {
             => enter_exit_event, c"@96@0:8Q16{CGPoint=dd}24Q40d48q56@64q72q80^v88";
         "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"
             => other_event, c"@96@0:8Q16{CGPoint=dd}24Q40d48q56@64s72q80q88";
+        "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"
+            => key_event, c"@92@0:8Q16{CGPoint=dd}24Q40d48q56@64@72@80c88S90";
         "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"
             => mouse_event, c"@92@0:8Q16{CGPoint=dd}24Q40d48q56@64q72q80f88";
     });
@@ -692,7 +780,7 @@ pub(crate) fn install() {
         "scrollingDeltaX" => delta_x, c"d16@0:8";
         "scrollingDeltaY" => delta_y, c"d16@0:8";
         "characters" => characters, c"@16@0:8";
-        "charactersIgnoringModifiers" => characters, c"@16@0:8";
+        "charactersIgnoringModifiers" => characters_ignoring_modifiers, c"@16@0:8";
         "charactersByApplyingModifiers:" => characters_by_applying_modifiers, c"@24@0:8Q16";
         "window" => window, c"@16@0:8";
         "isARepeat" => is_a_repeat, c"c16@0:8";
@@ -717,6 +805,15 @@ pub(crate) fn install() {
         "_eventRef" => event_ref, c"^v16@0:8";
         "magnification" => magnification, c"d16@0:8";
         "deltaZ" => zero_double, c"d16@0:8";
+        "eventRef" => event_ref, c"^v16@0:8";
+        // A tablet's, a pressure trackpad's and a touch bar's: no such event is
+        // delivered here.
+        "tilt" => no_tilt, c"{CGPoint=dd}16@0:8";
+        "tangentialPressure" => no_pressure, c"f16@0:8";
+        "pointingDeviceType" => zero, c"Q16@0:8";
+        "stage" => zero, c"q16@0:8";
+        "touchesMatchingPhase:inView:" => no_touches, c"@32@0:8Q16@24";
+        "allTouches" => no_touch_set, c"@16@0:8";
         "timestamp" => timestamp, c"d16@0:8";
         "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
         "dealloc" => dealloc, c"v16@0:8";
@@ -726,6 +823,25 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_that_outlives_its_window_has_none() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSWindow").unwrap();
+        let window = objc::object::create_instance(class, 0);
+        let event = make(Fields {
+            kind: kind::KEY_DOWN,
+            window,
+            ..Fields::default()
+        });
+        assert_eq!(fields_of(event).unwrap().window, window);
+        objc::arc::release(window);
+        assert!(fields_of(event).unwrap().window.is_null());
+        assert!(outlived_window(event));
+        assert!(!outlived_window(make(Fields::default())));
+        // What the queue does with a key down as it hands it out.
+        crate::event::handing_out(event);
+    }
 
     #[test]
     fn an_event_reports_what_it_was_built_with() {
@@ -901,10 +1017,7 @@ mod tests {
         let event = make(Fields::default());
         let before = objc::arc::retain_count(event);
         // SAFETY: `-copy` is `id (id, SEL)`, inherited from `NSObject`.
-        let copy = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(event, objc::sel::get("copy"))
-        };
+        let copy = unsafe { objc::msg_send!(event, objc::sel::get("copy"); Id) };
         assert_eq!(copy, event);
         assert_eq!(objc::arc::retain_count(event), before + 1);
         objc::arc::release(copy);

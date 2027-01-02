@@ -11,7 +11,7 @@ use crate::define::methods;
 /// ever configured; nothing removes an entry, because `-dealloc` on a guest's
 /// own subclass is not this crate's call to see and a handful of text views is
 /// what a program has.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Flags {
     field_editor: bool,
     editable: bool,
@@ -19,6 +19,21 @@ struct Flags {
     /// Unretained, as every AppKit delegate is: the delegate owns the view.
     delegate: usize,
     text_storage: usize,
+    /// `-drawsBackground`, stored inverted because a text view does by default.
+    clear_background: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            field_editor: false,
+            editable: true,
+            selectable: true,
+            delegate: 0,
+            text_storage: 0,
+            clear_background: false,
+        }
+    }
 }
 
 /// State owned by an `NSTextField`, separate from the `NSTextView` AppKit uses
@@ -130,6 +145,57 @@ unsafe extern "C" fn delegate(receiver: Id, _sel: Sel) -> Id {
     get(receiver).delegate as Id
 }
 
+unsafe extern "C" fn set_draws_background(receiver: Id, _sel: Sel, on: u8) {
+    set(receiver, |f| f.clear_background = on == 0);
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn draws_background(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(!get(receiver).clear_background)
+}
+
+/// The system colour `name` in the current appearance, to draw with.
+fn system_color(name: &str) -> chrome::Color {
+    let (r, g, b, a) = crate::color::named_components(name).unwrap_or((0.0, 0.0, 0.0, 1.0));
+    chrome::Color {
+        r: r as f32,
+        g: g as f32,
+        b: b as f32,
+        a: a as f32,
+    }
+}
+
+/// What was set for `sel`, or the system colour a text view has until then.
+fn look_or(receiver: Id, sel: Sel, system: &str) -> Id {
+    // SAFETY: a `strong` property's getter.
+    let set = unsafe { crate::props::get_object(receiver, sel) };
+    match set.is_null() {
+        true => crate::color::named_color(system).unwrap_or(set),
+        false => set,
+    }
+}
+
+unsafe extern "C" fn text_color(receiver: Id, sel: Sel) -> Id {
+    look_or(receiver, sel, "textColor")
+}
+
+unsafe extern "C" fn background_color(receiver: Id, sel: Sel) -> Id {
+    look_or(receiver, sel, "textBackgroundColor")
+}
+
+/// A font or colour the text view draws with.
+unsafe extern "C" fn set_look(receiver: Id, sel: Sel, value: Id) {
+    // SAFETY: a `strong` property's setter.
+    unsafe { crate::props::set_retained(receiver, sel, value) };
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn set_alignment(receiver: Id, sel: Sel, alignment: usize) {
+    // SAFETY: an integer property's setter.
+    unsafe { crate::props::set_integer(receiver, sel, alignment) };
+    crate::backing::needs_display(receiver);
+}
+
 /// The appearance flags, which are only ever set. Nothing draws, so there is
 /// nothing for a caller to read back that this crate could be wrong about.
 unsafe extern "C" fn ignored_flag(_receiver: Id, _sel: Sel, _on: u8) {}
@@ -201,7 +267,7 @@ fn read(receiver: Id) -> Contents {
         .unwrap_or_default()
 }
 
-fn owner_of_editor(editor: Id) -> Option<Id> {
+pub(crate) fn owner_of_editor(editor: Id) -> Option<Id> {
     fields()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -398,18 +464,23 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let mut pixels = vec![0u8; width * height * 4];
     let mut canvas = chrome::Canvas::new(&mut pixels, width, height, width * 4, density as f32);
     let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
-    canvas.fill_rect(
-        chrome::Rect::new(0.0, 0.0, w, h),
-        chrome::Color::rgba(255, 255, 255, 1.0),
-    );
+    if !get(receiver).clear_background {
+        let page = crate::props::object(receiver, "backgroundColor") as usize;
+        canvas.fill_rect(
+            chrome::Rect::new(0.0, 0.0, w, h),
+            crate::label::color_of(page, system_color("textBackgroundColor")),
+        );
+    }
     let text = read(receiver).text;
     if !text.is_empty() {
-        if let Some((font, _)) = crate::label::chrome_font(std::ptr::null_mut()) {
+        let font = crate::props::object(receiver, "font");
+        if let Some((face, size)) = crate::label::chrome_font(font) {
+            let ink = crate::props::object(receiver, "textColor") as usize;
             let style = TextStyle {
-                font,
-                size: TEXT_SIZE as f32,
-                color: chrome::Color::rgba(0, 0, 0, 1.0),
-                alignment: 0,
+                font: face,
+                size: if font.is_null() { TEXT_SIZE } else { size } as f32,
+                color: crate::label::color_of(ink, system_color("textColor")),
+                alignment: crate::props::integer(receiver, "alignment") as isize,
             };
             // Visible is the clip view's height when the view is in one.
             // SAFETY: a view of this crate's.
@@ -473,11 +544,18 @@ fn draw_page_lines(
         if baseline + descent < 0.0 || baseline - ascent > h {
             continue;
         }
+        let spare = w - LINE_PADDING - style.font.measure(line, style.size);
+        // `NSTextAlignment` on macOS: right is 1 and centre 2.
+        let x = match style.alignment {
+            1 => spare,
+            2 => (spare + LINE_PADDING) / 2.0,
+            _ => LINE_PADDING,
+        };
         canvas.draw_text(
             line,
             &style.font,
             style.size,
-            chrome::Point::new(LINE_PADDING, baseline),
+            chrome::Point::new(x, baseline),
             style.color,
         );
     }
@@ -838,6 +916,48 @@ unsafe extern "C" fn delete_forward(receiver: Id, _sel: Sel, _sender: Id) {
     });
 }
 
+fn selection(state: &Contents) -> &str {
+    &state.text[byte_range(&state.text, state.selected)]
+}
+
+/// Write the selection to the general pasteboard; false, leaving the board
+/// alone, when nothing is selected, as AppKit has no writable types then.
+///
+/// FIXME (ACCURACY): plain text only; a rich text view also writes RTF.
+fn copy_selection(receiver: Id) -> bool {
+    let state = read(receiver);
+    let selection = selection(&state);
+    if selection.is_empty() {
+        return false;
+    }
+    crate::pasteboard::set_general_text_and_html(Some(selection.into()), None);
+    true
+}
+
+unsafe extern "C" fn copy(receiver: Id, _sel: Sel, _sender: Id) {
+    copy_selection(receiver);
+}
+
+unsafe extern "C" fn cut(receiver: Id, _sel: Sel, sender: Id) {
+    if get(receiver).editable && copy_selection(receiver) {
+        // SAFETY: `receiver` is a text view of this crate's.
+        unsafe { delete_backward(receiver, objc::sel::get("deleteBackward:"), sender) };
+    }
+}
+
+unsafe extern "C" fn validate_user_interface_item(receiver: Id, _sel: Sel, item: Id) -> u8 {
+    // SAFETY: a validated item answers `-action`, which is `SEL (id, SEL)`.
+    let action = unsafe { objc::msg_send!(item, objc::sel::get("action"); Sel) };
+    let cut = std::ptr::eq(action, objc::sel::get("cut:"));
+    if cut && !get(receiver).editable {
+        return 0;
+    }
+    if cut || std::ptr::eq(action, objc::sel::get("copy:")) {
+        return (!selection(&read(receiver)).is_empty()) as u8;
+    }
+    1
+}
+
 /// `-paste:`, the standard responder action for inserting plain text from the
 /// general pasteboard at the current selection.
 unsafe extern "C" fn paste(receiver: Id, _sel: Sel, _sender: Id) {
@@ -894,10 +1014,7 @@ unsafe extern "C" fn key_down(receiver: Id, _sel: Sel, event: Id) {
     }
     let sel = objc::sel::get("characters");
     // SAFETY: `-characters` is `id (id, SEL)` on an event this crate made.
-    let characters = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(event, sel)
-    };
+    let characters = unsafe { objc::msg_send!(event, sel; Id) };
     // SAFETY: null or an `NSString`.
     let text =
         String::from_utf8_lossy(&unsafe { foundation::string::bytes(characters) }).into_owned();
@@ -1219,10 +1336,7 @@ unsafe extern "C" fn field_set_object_value(receiver: Id, sel: Sel, value: Id) {
     let text = match value.is_null() {
         true => std::ptr::null_mut(),
         // SAFETY: `-description` is `id (id, SEL)` on any object.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("description"))
-        },
+        false => unsafe { objc::msg_send!(value, objc::sel::get("description"); Id) },
     };
     // SAFETY: the same receiver, and a string or nil.
     unsafe { field_set_string_value(receiver, sel, text) }
@@ -1250,10 +1364,7 @@ unsafe extern "C" fn field_set_attributed_string_value(receiver: Id, sel: Sel, v
     let copy = match value.is_null() {
         true => std::ptr::null_mut(),
         // SAFETY: `-copy` is `id (id, SEL)`.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("copy"))
-        },
+        false => unsafe { objc::msg_send!(value, objc::sel::get("copy"); Id) },
     };
     // The field's text was just set from `value`, which is what keeps it.
     objc::arc::set_associated_with_policy(receiver, attributed_key(), copy, 1);
@@ -1354,10 +1465,7 @@ unsafe extern "C" fn current_editor(receiver: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     }
     // SAFETY: `-firstResponder` is `id (id, SEL)` on this window.
-    let first = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(window, objc::sel::get("firstResponder"))
-    };
+    let first = unsafe { objc::msg_send!(window, objc::sel::get("firstResponder"); Id) };
     if first == editor {
         editor
     } else {
@@ -1792,7 +1900,17 @@ pub(crate) fn install() {
         "setRichText:" => ignored_flag, c"v20@0:8c16";
         "setImportsGraphics:" => ignored_flag, c"v20@0:8c16";
         "setUsesFontPanel:" => ignored_flag, c"v20@0:8c16";
-        "setDrawsBackground:" => ignored_flag, c"v20@0:8c16";
+        "setDrawsBackground:" => set_draws_background, c"v20@0:8c16";
+        "drawsBackground" => draws_background, c"c16@0:8";
+        "setFont:" => set_look, c"v24@0:8@16";
+        "font" => crate::props::get_object, c"@16@0:8";
+        "setTextColor:" => set_look, c"v24@0:8@16";
+        "textColor" => text_color, c"@16@0:8";
+        "setBackgroundColor:" => set_look, c"v24@0:8@16";
+        "backgroundColor" => background_color, c"@16@0:8";
+        "setAlignment:" => set_alignment, c"v24@0:8q16";
+        "alignment" => crate::props::get_integer, c"q16@0:8";
+        "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "setHorizontallyResizable:" => ignored_flag, c"v20@0:8c16";
         "setVerticallyResizable:" => ignored_flag, c"v20@0:8c16";
         "string" => string, c"@16@0:8";
@@ -1813,7 +1931,12 @@ pub(crate) fn install() {
             c"v56@0:8@16{_NSRange=QQ}24{_NSRange=QQ}40";
         "deleteBackward:" => delete_backward, c"v24@0:8@16";
         "deleteForward:" => delete_forward, c"v24@0:8@16";
+        "copy:" => copy, c"v24@0:8@16";
+        "cut:" => cut, c"v24@0:8@16";
         "paste:" => paste, c"v24@0:8@16";
+        "validateUserInterfaceItem:" => validate_user_interface_item, c"c24@0:8@16";
+        // A menu asks this first, and `NSObject`'s own always answers YES.
+        "validateMenuItem:" => validate_user_interface_item, c"c24@0:8@16";
         "selectAll:" => select_all, c"v24@0:8@16";
         "moveLeft:" => move_left, c"v24@0:8@16";
         "moveRight:" => move_right, c"v24@0:8@16";
@@ -1841,7 +1964,6 @@ pub(crate) fn install() {
         "placeholderAttributedString" => crate::props::get_object, c"@16@0:8";
         "setPlaceholderAttributedString:" => set_placeholder_attributed_string,
             c"v24@0:8@16";
-        "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
     });
     let container = objc::class::lookup(c"NSTextContainer").expect("declared before its methods");
     crate::props::properties!(container, {
@@ -1890,11 +2012,7 @@ mod tests {
         let view = objc::object::create_instance(class, 0);
         let send = |receiver: Id, name: &str| -> Id {
             // SAFETY: getters that are `id (id, SEL)`.
-            unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(receiver, objc::sel::get(name))
-            }
+            unsafe { objc::msg_send!(receiver, objc::sel::get(name); Id) }
         };
         let container = send(view, "textContainer");
         assert!(!container.is_null());
@@ -1960,7 +2078,7 @@ mod tests {
                 std::mem::transmute(objc::msg::entry());
             set(container, objc::sel::get("setSize:"), size);
             let get: unsafe extern "C" fn(Id, Sel) -> NSSize =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<NSSize>());
             get(container, objc::sel::get("size"))
         };
         assert_eq!((read.width, read.height), (size.width, size.height));
@@ -2074,8 +2192,7 @@ mod tests {
     fn send_view(receiver: Id, sel: &str, argument: Id) {
         // SAFETY: `void (id, SEL, id)`, as each selector this is used with is.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(sel), argument);
+            objc::msg_send!(receiver, objc::sel::get(sel), argument => Id; ());
         }
     }
 
@@ -2097,10 +2214,7 @@ mod tests {
         });
         let catcher = objc::object::create_instance(class, 0);
         // SAFETY: `-init` is `id (id, SEL)`.
-        let catcher = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(catcher, objc::sel::get("init"))
-        };
+        let catcher = unsafe { objc::msg_send!(catcher, objc::sel::get("init"); Id) };
         // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
         let label = unsafe {
             let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
@@ -2245,10 +2359,8 @@ mod tests {
         let view = text_view();
         let board_class =
             objc::class::ptr(objc::class::lookup(c"NSPasteboard").expect("NSPasteboard")) as Id;
-        let general = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(board_class, objc::sel::get("generalPasteboard"))
-        };
+        let general =
+            unsafe { objc::msg_send!(board_class, objc::sel::get("generalPasteboard"); Id) };
         let text = foundation::string::from_str(" pasted ");
         let ty = foundation::string::from_str("public.utf8-plain-text");
         unsafe {
@@ -2274,6 +2386,103 @@ mod tests {
             paste(view, objc::sel::get("paste:"), std::ptr::null_mut());
         }
         assert_eq!(read(view).text, "before pasted after");
+    }
+
+    fn text_view_selecting(text: &str, location: usize, length: usize) -> Id {
+        let view = text_view();
+        unsafe {
+            set_string(
+                view,
+                objc::sel::get("setString:"),
+                foundation::string::from_str(text),
+            );
+            set_selected_range(
+                view,
+                objc::sel::get("setSelectedRange:"),
+                NSRange { location, length },
+            );
+        }
+        view
+    }
+
+    #[test]
+    fn copy_writes_only_a_nonempty_selection_and_leaves_the_text() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let view = text_view_selecting("hello world", 6, 5);
+        let caret = text_view_selecting("other", 0, 0);
+        unsafe {
+            copy(view, objc::sel::get("copy:"), std::ptr::null_mut());
+            copy(caret, objc::sel::get("copy:"), std::ptr::null_mut());
+        }
+        assert_eq!(
+            crate::pasteboard::general_text().as_deref(),
+            Some(b"world".as_slice())
+        );
+        assert_eq!(read(view).text, "hello world");
+    }
+
+    #[test]
+    fn cut_moves_the_selection_to_the_general_pasteboard() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let view = text_view_selecting("hello world", 6, 5);
+        unsafe { cut(view, objc::sel::get("cut:"), std::ptr::null_mut()) };
+        assert_eq!(
+            crate::pasteboard::general_text().as_deref(),
+            Some(b"world".as_slice())
+        );
+        assert_eq!(read(view).text, "hello ");
+    }
+
+    #[test]
+    fn read_only_selection_allows_copy_but_cut_changes_neither_text_nor_clipboard() {
+        if !sdl3::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let view = text_view_selecting("abcdef", 1, 2);
+        crate::pasteboard::set_general_text_and_html(Some(b"previous".to_vec()), None);
+        // SAFETY: a live text view and its declared selectors.
+        unsafe {
+            set_editable(view, objc::sel::get("setEditable:"), 0);
+            assert!(menu_enables("copy:", view));
+            assert!(!menu_enables("cut:", view));
+            cut(view, objc::sel::get("cut:"), std::ptr::null_mut());
+        }
+        assert_eq!(read(view).text, "abcdef");
+        assert_eq!(selection(&read(view)), "bc");
+        assert_eq!(
+            crate::pasteboard::general_text().as_deref(),
+            Some(b"previous".as_slice())
+        );
+    }
+
+    fn menu_enables(action: &str, target: Id) -> bool {
+        let make = |class| objc::object::create_instance(objc::class::lookup(class).unwrap(), 0);
+        let (menu, item) = (make(c"NSMenu"), make(c"NSMenuItem"));
+        let sel = objc::sel::get;
+        // SAFETY: a new menu and item, and the prototype each selector declares.
+        unsafe {
+            objc::msg_send!(menu, sel("init"); Id);
+            objc::msg_send!(item, sel("init"); Id);
+            objc::msg_send!(item, sel("setAction:"), sel(action) => Sel; ());
+            objc::msg_send!(item, sel("setTarget:"), target => Id; ());
+            objc::msg_send!(menu, sel("addItem:"), item => Id; ());
+        }
+        crate::menu::is_item_enabled(item)
+    }
+
+    #[test]
+    fn a_menu_enables_copy_and_cut_only_with_a_selection() {
+        let selecting = text_view_selecting("hello world", 6, 5);
+        let caret = text_view_selecting("hello world", 6, 0);
+        for action in ["copy:", "cut:"] {
+            assert!(menu_enables(action, selecting));
+            assert!(!menu_enables(action, caret));
+        }
+        assert!(menu_enables("paste:", caret));
     }
 
     #[test]

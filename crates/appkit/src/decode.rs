@@ -77,8 +77,7 @@ unsafe fn send_init_frame(object: Id, frame: NSRect) -> Id {
 /// The selector must name a method taking one object and returning nothing.
 unsafe fn send_object(receiver: Id, selector: &str, argument: Id) {
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), argument);
+        objc::msg_send!(receiver, objc::sel::get(selector), argument => Id; ());
     }
 }
 
@@ -325,10 +324,7 @@ fn menu_item(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
         return None;
     };
     // SAFETY: `-init` is `id (id, SEL)`.
-    let item = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(object, objc::sel::get("init"))
-    };
+    let item = unsafe { objc::msg_send!(object, objc::sel::get("init"); Id) };
     if item.is_null() {
         return None;
     }
@@ -454,6 +450,16 @@ fn window_template(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
     if let Some(visibility) = integer(builder, uid, "NSWindowTitleVisibility") {
         // SAFETY: `-setTitleVisibility:` takes one `NSInteger`.
         unsafe { send_integer(window, "setTitleVisibility:", visibility as usize) };
+    }
+    if let Some(name) = text(builder, uid, "NSFrameAutosaveName") {
+        let name = foundation::string::from_str(name);
+        // SAFETY: `-setFrameAutosaveName:` is `BOOL (id, SEL, NSString *)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            f(window, objc::sel::get("setFrameAutosaveName:"), name);
+        }
+        objc::arc::release(name);
     }
     Some(window)
 }
@@ -787,10 +793,7 @@ fn collection_details(builder: &mut dyn Builder, uid: Uid, view: Id) {
 fn grid_layout(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
     let layout = allocate("NSCollectionViewGridLayout")?;
     // SAFETY: `-init` is `id (id, SEL)`.
-    let layout = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(layout, objc::sel::get("init"))
-    };
+    let layout = unsafe { objc::msg_send!(layout, objc::sel::get("init"); Id) };
     for (key, selector) in [
         ("NSMinimumItemSize", "setMinimumItemSize:"),
         ("NSMaximumItemSize", "setMaximumItemSize:"),
@@ -819,10 +822,7 @@ fn grid_layout(builder: &mut dyn Builder, uid: Uid) -> Option<Id> {
 fn controller(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
     let controller = allocate(class_name)?;
     // SAFETY: `-init` is `id (id, SEL)`.
-    let controller = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(controller, objc::sel::get("init"))
-    };
+    let controller = unsafe { objc::msg_send!(controller, objc::sel::get("init"); Id) };
     if let Some(name) = text(builder, uid, "NSObjectClassName").map(str::to_string) {
         match std::ffi::CString::new(name.as_str())
             .ok()
@@ -1581,6 +1581,12 @@ fn view(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
         return None;
     }
 
+    if let Some(cell) = builder.archive().field_object(uid, "NSCell")
+        && let Some(name) = builder.archive().class_name(cell)
+    {
+        crate::cell::install_custom_cell(view, &made_as(builder, cell, name));
+    }
+
     if builder
         .archive()
         .field(uid, "NSViewWantsBestResolutionOpenGLSurface")
@@ -1827,7 +1833,8 @@ mod tests {
     fn send<R>(receiver: Id, selector: &str) -> R {
         // SAFETY: every selector this reads is a nullary accessor of `NSView`'s.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> R = std::mem::transmute(objc::msg::entry());
+            let f: unsafe extern "C" fn(Id, Sel) -> R =
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector))
         }
     }

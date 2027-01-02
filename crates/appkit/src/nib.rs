@@ -256,7 +256,14 @@ unsafe extern "C" fn nib_instantiate(
     1
 }
 
+// Since macOS 10.6, overrides may call [super awakeFromNib].
+unsafe extern "C" fn awake_from_nib(_object: Id, _sel: objc::sel::Sel) {}
+
 pub(crate) fn install() {
+    let object = objc::class::lookup(c"NSObject").expect("Foundation registered NSObject");
+    methods!(object, {
+        "awakeFromNib" => awake_from_nib, c"v16@0:8";
+    });
     let nib = objc::class::lookup(c"NSNib").expect("declared before its methods");
     methods!(nib, {
         "initWithNibData:bundle:" => nib_init_with_data, c"@32@0:8@16@24";
@@ -393,11 +400,9 @@ fn shared_application_for(name: &str) -> Option<Id> {
         if std::ptr::eq(current, application) {
             // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
             let app = unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(
+                objc::msg_send!(
                     objc::class::ptr(class) as Id,
-                    objc::sel::get("sharedApplication"),
+                    objc::sel::get("sharedApplication"); Id
                 )
             };
             return (!app.is_null()).then_some(app);
@@ -636,12 +641,10 @@ impl Builder<'_> {
             // SAFETY: `-makeKeyAndOrderFront:` is `void (id, SEL, id)`, which
             // every window this loader built answers.
             unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                    std::mem::transmute(objc::msg::entry());
-                f(
+                objc::msg_send!(
                     window,
                     objc::sel::get("makeKeyAndOrderFront:"),
-                    std::ptr::null_mut(),
+                    std::ptr::null_mut() => Id; ()
                 );
             }
         }
@@ -676,9 +679,11 @@ impl Builder<'_> {
                     // SAFETY: `-addConstraint:` is `void (id, SEL, NSLayoutConstraint *)`,
                     // which every view answers.
                     unsafe {
-                        let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                            std::mem::transmute(objc::msg::entry());
-                        f(view, objc::sel::get("addConstraint:"), constraint);
+                        objc::msg_send!(
+                            view,
+                            objc::sel::get("addConstraint:"),
+                            constraint => Id; ()
+                        );
                     }
                 }
             }
@@ -696,10 +701,6 @@ impl Builder<'_> {
     /// `NSOpenGLContext` in `-awakeFromNib`, so without it the view exists, the
     /// window exists, and the runner prints `Nil context detected` and never
     /// draws.
-    ///
-    /// Only objects that implement it, and the owner only if it does: Apple
-    /// sends it to whatever responds, and `-[NSObject awakeFromNib]` does not
-    /// exist to inherit.
     fn awake(&mut self) {
         let sel = objc::sel::get("awakeFromNib");
         let mut targets: Vec<Id> = self.loaded.objects.values().copied().collect();
@@ -1123,9 +1124,18 @@ mod tests {
         // SAFETY: every selector this reads is a nullary accessor.
         unsafe {
             let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> R =
-                std::mem::transmute(objc::msg::entry());
+                std::mem::transmute(objc::msg::entry_returning::<R>());
             f(receiver, objc::sel::get(selector))
         }
+    }
+
+    #[test]
+    fn nib_objects_inherit_awake_from_nsobject() {
+        delegate_class();
+        let class = objc::class::lookup(c"RosemaryTestNibDelegate").unwrap();
+        let object = objc::object::create_instance(class, 0);
+        send::<()>(object, "awakeFromNib");
+        objc::arc::release(object);
     }
 
     /// Each view's archived constraints are installed on it, with Interface
@@ -1299,11 +1309,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         // SAFETY: `-delegate` is `id (id, SEL)` on `NSApplication`.
-        let delegate = unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(owner, objc::sel::get("delegate"))
-        };
+        let delegate = unsafe { objc::msg_send!(owner, objc::sel::get("delegate"); Id) };
         assert!(!delegate.is_null(), "the delegate outlet was not set");
         // SAFETY: a live object this runtime allocated.
         let class = unsafe { objc::object::class_of(delegate) }.expect("a class");
@@ -1460,11 +1466,7 @@ mod tests {
         crate::bootstrap();
         let class = objc::class::ptr(objc::class::lookup(c"NSApplication").expect("NSApplication"));
         // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
-        let app = unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(class as Id, objc::sel::get("sharedApplication"))
-        };
+        let app = unsafe { objc::msg_send!(class as Id, objc::sel::get("sharedApplication"); Id) };
         let path = write("menu", MENU_NIB);
         let loaded = load(&path, app).expect("a nib");
         let _ = std::fs::remove_file(&path);

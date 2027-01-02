@@ -1,8 +1,8 @@
+use crate::guest::{Arch, GuestContext};
 use core::fmt;
 
 use machish::memory::AddressSpace;
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::core::abi::CallAbi;
 pub use microlift::function_traits::{DynamicSymbol, FunctionArgumentType as ArgType};
 
@@ -28,8 +28,13 @@ pub fn guest_call_abi() -> CallAbi {
 /// *per intercepted call* purely to ask where the arguments are.
 pub fn guest_call_abi_ref() -> &'static CallAbi {
     #[dynamic]
-    static ABI: CallAbi = CallAbi::sysv_amd64();
-    &ABI
+    static X86_64: CallAbi = CallAbi::sysv_amd64();
+    #[dynamic]
+    static ARM64: CallAbi = CallAbi::apple_aapcs64();
+    match crate::guest::arch() {
+        Arch::X86_64 => &X86_64,
+        Arch::Arm64 => &ARM64,
+    }
 }
 
 /// Anything that stops an intercepted call from being made.
@@ -215,7 +220,7 @@ pub fn call_import(
     symbol: &str,
     tag: u64,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     call_import_with(symbol, tag, host, ctx, mem, &NoCallbacks)
@@ -226,7 +231,7 @@ pub fn call_import_with(
     symbol: &str,
     tag: u64,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -251,6 +256,7 @@ enum Route {
     Unsatisfied,
     Shim(crate::shims::Resolved),
     Call(&'static FunctionAbi),
+    Aggregate(&'static table::AggregateAbi),
     /// Described, but variadic and with no shim to read its arguments.
     Variadic,
     Refused(&'static str),
@@ -269,6 +275,7 @@ pub fn plan(symbol: &str, tag: u64, host: u64) -> Plan {
         match table::lookup(tag, symbol) {
             Lookup::Known(abi) if abi.variadic => Route::Variadic,
             Lookup::Known(abi) => Route::Call(abi),
+            Lookup::Aggregate(abi) => Route::Aggregate(abi),
             Lookup::Refused(reason) => Route::Refused(reason),
             Lookup::Unknown => Route::Unknown,
         }
@@ -281,11 +288,12 @@ pub fn plan(symbol: &str, tag: u64, host: u64) -> Plan {
 
 /// Service one call to `symbol` as `plan`, which [`plan`] made for the same
 /// `symbol` and `host`.
+#[inline]
 pub fn call_planned(
     plan: Plan,
     symbol: &str,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
@@ -299,16 +307,20 @@ pub fn call_planned(
 }
 
 /// [`call_planned`], without the trace around it.
+#[inline]
 fn call_route(
     route: Route,
     symbol: &str,
     host: u64,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
     match route {
         Route::Shim(shim) => shim.call(ctx, mem, callbacks),
+        Route::Aggregate(abi) => {
+            marshal::call_shapes(symbol, &abi.shapes, host, ctx, mem, &marshal::Verbatim)
+        }
         Route::Call(abi) => marshal::call_with(symbol, abi, host, ctx, mem, callbacks),
         Route::Unsatisfied => Err(AbiError::Unsatisfied {
             symbol: symbol.to_string(),
@@ -328,6 +340,11 @@ fn call_route(
 
 /// How a guest function pointer becomes something the host can call.
 pub trait Callbacks {
+    /// The guest entry to call directly when no host thunk is needed.
+    fn guest_target(&self, _va: u64) -> Option<u64> {
+        None
+    }
+
     /// What to pass the host in place of the guest's function-pointer argument `va`,
     /// while servicing `symbol`.
     fn substitute(&self, symbol: &str, va: u64) -> Result<u64>;
@@ -436,49 +453,139 @@ pub enum Classification {
     Unknown,
 }
 
+/// These host calls can run a guest handler while waiting or raising a signal, as host
+/// Objective-C methods can. They hold no runtime locks and require a published register
+/// context.
+const INTERRUPTIBLE: &[&str] = &[
+    "CFRunLoopRun",
+    "CFRunLoopRunInMode",
+    "NSApplicationMain",
+    "ReceiveNextEvent",
+    "accept",
+    "connect",
+    "dispatch_group_wait",
+    "dispatch_semaphore_wait",
+    "dispatch_sync_f",
+    "flock",
+    "kevent",
+    "kevent64",
+    "kill",
+    "mach_msg",
+    "mach_msg_overwrite",
+    "mach_msg_receive",
+    "mach_wait_until",
+    "nanosleep",
+    "os_sync_wait_on_address",
+    "os_sync_wait_on_address_with_timeout",
+    "pause",
+    "poll",
+    "pselect",
+    "pthread_cond_timedwait",
+    "pthread_cond_timedwait_relative_np",
+    "pthread_cond_wait",
+    "pthread_join",
+    "pthread_kill",
+    "pwrite",
+    "raise",
+    "select",
+    "sem_wait",
+    "semaphore_timedwait",
+    "semaphore_timedwait_signal",
+    "semaphore_wait",
+    "semaphore_wait_signal",
+    "semop",
+    "send",
+    "sendmsg",
+    "sendto",
+    "sigsuspend",
+    "sigwait",
+    "sleep",
+    "tcdrain",
+    "ulock_wait",
+    "ulock_wait2",
+    "usleep",
+    "wait",
+    "wait4",
+    "waitid",
+    "waitpid",
+    "write",
+    "writev",
+];
+
+/// Keep registers visible across other calls. Wrappers such as `shims::fill`
+/// choose the point at which a handler can safely run.
+const NEEDS_CONTEXT: &[&str] = &[
+    "fsync",
+    "open",
+    "openat",
+    "pread",
+    "pthread_sigmask",
+    "pthread_yield_np",
+    "read",
+    "readv",
+    "recv",
+    "recvfrom",
+    "recvmsg",
+    "sched_yield",
+    "sigprocmask",
+];
+
 /// Decide how `symbol` will be reached, without calling anything.
 pub fn classify(tag: u64, symbol: &str) -> Classification {
-    // A shimmed symbol is slow whatever its signature says, because
-    // [`crate::ImportPolicy`] refuses to promote one.
-    if crate::shims::is_shimmed(symbol) {
-        let Some(abi) = promotable_abi(symbol) else {
-            return Classification::Slow;
-        };
-        return match guest_call_abi().can_fast_call(abi.types) && marshal::is_marshallable(abi) {
-            true => Classification::Fast,
-            false => Classification::Slow,
-        };
-    }
-    match table::lookup(tag, symbol) {
+    let lookup = table::lookup(tag, symbol);
+    let name = symbol.trim_start_matches('_');
+    match lookup {
+        _ if crate::shims::is_shimmed(symbol) => {
+            if promotable_abi(symbol).is_some_and(can_inline) {
+                Classification::Fast
+            } else {
+                Classification::Slow
+            }
+        }
+        Lookup::Aggregate(abi) if abi.fast.is_some() => Classification::Fast,
+        Lookup::Aggregate(_) => Classification::Slow,
         Lookup::Known(abi) if abi.variadic => Classification::Slow,
         // A fast import is inlined by the lifter, which passes the guest's
         // registers straight through - including the function pointer that has
         // to become a thunk first.
         Lookup::Known(abi) if !abi.callbacks.is_empty() => Classification::Slow,
         Lookup::Known(abi) if abi.reenters_guest || abi.reads_caller => Classification::Slow,
-        Lookup::Known(abi) => {
-            if guest_call_abi().can_fast_call(abi.types) && marshal::is_marshallable(abi) {
-                Classification::Fast
-            } else {
-                Classification::Slow
-            }
+        Lookup::Known(_) if INTERRUPTIBLE.contains(&name) || NEEDS_CONTEXT.contains(&name) => {
+            Classification::Slow
         }
+        Lookup::Known(abi) if can_inline(abi) => Classification::Fast,
+        Lookup::Known(_) => Classification::Slow,
         Lookup::Refused(reason) => Classification::Refused(reason),
         Lookup::Unknown => Classification::Unknown,
     }
+}
+
+fn can_inline(abi: &FunctionAbi) -> bool {
+    !marshal::has_anonymous_arguments(abi)
+        && guest_call_abi_ref().can_fast_call(abi.types)
+        && marshal::is_marshallable(abi)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PromotedAbi {
+    Scalar(&'static FunctionAbi),
+    Aggregate(
+        &'static str,
+        &'static std::sync::Arc<microlift::core::aggregate::AggregateSignature>,
+    ),
 }
 
 /// An import as an inlined native call
 #[derive(Clone, Copy, Debug)]
 pub struct Promotion {
     /// The signature microlift reproduces, built from the entry's own row.
-    pub abi: &'static FunctionAbi,
+    pub abi: PromotedAbi,
     /// The address to call: the host's own, or a substituting function of this
     /// runtime's.
     pub address: u64,
 }
 
-/// `name` as an inlined native call, if this host has a table that says so.
+/// A shim that can be called directly at this resolution.
 pub fn promotion(name: &str, resolved: u64) -> Option<Promotion> {
     crate::objc::fast::promotion(name, resolved)
         .or_else(|| crate::shims::function(name)?.promotion(resolved))
@@ -494,8 +601,12 @@ pub fn site_promotion(site: &crate::program::ImportSite) -> Option<Promotion> {
         return promotion(&site.symbol, site.resolved);
     }
     match table::lookup(site.tag, &site.symbol) {
+        Lookup::Aggregate(abi) => Some(Promotion {
+            abi: PromotedAbi::Aggregate(abi.name, abi.fast.as_ref()?),
+            address: site.resolved,
+        }),
         Lookup::Known(abi) => Some(Promotion {
-            abi,
+            abi: PromotedAbi::Scalar(abi),
             address: site.resolved,
         }),
         _ => None,
@@ -527,11 +638,55 @@ pub fn fast_import(
     site: &crate::program::ImportSite,
     promotion: &Promotion,
 ) -> microlift::core::FastImport {
-    microlift::core::FastImport::new(
-        provider(site, promotion),
-        dynamic_symbol(promotion.abi, promotion.address),
-        guest_call_abi(),
-    )
+    use microlift::core::FastImport;
+    let provider = provider(site, promotion);
+    match promotion.abi {
+        PromotedAbi::Scalar(abi) => match extending_signature(abi) {
+            Some(signature) => FastImport::aggregate_with_abi(
+                provider,
+                abi.name,
+                promotion.address as usize,
+                signature,
+                guest_call_abi(),
+            ),
+            None => FastImport::new(
+                provider,
+                dynamic_symbol(abi, promotion.address),
+                guest_call_abi(),
+            ),
+        },
+        PromotedAbi::Aggregate(name, signature) => FastImport::aggregate_with_abi(
+            provider,
+            name,
+            promotion.address as usize,
+            signature.clone(),
+            guest_call_abi(),
+        ),
+    }
+}
+
+/// The signature to call `abi` with when it takes an argument narrower than 32 bits.
+///
+/// The host's callee expects the caller to have extended those, and of Microlift's two
+/// lowerings only the one for struct signatures does.
+fn extending_signature(
+    abi: &FunctionAbi,
+) -> Option<std::sync::Arc<microlift::core::aggregate::AggregateSignature>> {
+    use microlift::core::aggregate::{AggregateSignature, Shape};
+    let narrow = |ty: &ArgType| {
+        matches!(
+            ty,
+            ArgType::SignedByte
+                | ArgType::UnsignedByte
+                | ArgType::SignedHalfword
+                | ArgType::UnsignedHalfword
+        )
+    };
+    if !abi.types.iter().skip(1).any(narrow) {
+        return None;
+    }
+    let shapes: Vec<Shape> = abi.types.iter().copied().map(Shape::Scalar).collect();
+    AggregateSignature::new(&shapes).map(std::sync::Arc::new)
 }
 
 /// The `DynamicSymbol` microlift wants for a fast import.
@@ -542,5 +697,29 @@ pub fn dynamic_symbol(abi: &FunctionAbi, host: u64) -> DynamicSymbol {
         arg_types: abi.types.to_vec(),
         is_ellipsis_function: abi.variadic,
         has_execution_side_effects: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microlift::core::FastImport;
+    use microlift::cranelift_codegen::ir::ArgumentExtension;
+
+    fn known(symbol: &str) -> &'static FunctionAbi {
+        match table::lookup(0, symbol) {
+            Lookup::Known(abi) => abi,
+            _ => panic!("{symbol} has no signature"),
+        }
+    }
+
+    #[test]
+    fn a_direct_call_extends_its_narrow_arguments() {
+        let signature = extending_signature(known("_FSFindFolder")).expect("a narrow argument");
+        let host = FastImport::aggregate("", "FSFindFolder", 0, signature).host_signature();
+        let extensions: Vec<_> = host.params.iter().map(|param| param.extension).collect();
+        use ArgumentExtension::{None, Sext, Uext};
+        assert_eq!(extensions, [Sext, None, Uext, None]);
+        assert!(extending_signature(known("_strlen")).is_none());
     }
 }

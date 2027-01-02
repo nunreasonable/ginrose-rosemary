@@ -36,6 +36,7 @@ struct Table {
     background: usize,
     /// The row last asked to be visible.
     visible_row: Option<isize>,
+    requires_selection: bool,
     /// Selected rows, ascending.
     selected: Vec<isize>,
     /// Unretained, as a control's target is.
@@ -62,6 +63,7 @@ struct Table {
 struct Column {
     /// Retained string, or zero.
     identifier: usize,
+    min_width: f64,
     width: f64,
     /// Retained font, or zero for the system font.
     font: usize,
@@ -348,10 +350,7 @@ fn value(receiver: Id, column: Id, row: isize) -> String {
         return String::new();
     }
     // SAFETY: `-description` is `id (id, SEL)` on every object.
-    let text = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(object, objc::sel::get("description"))
-    };
+    let text = unsafe { objc::msg_send!(object, objc::sel::get("description"); Id) };
     // SAFETY: a string, or nil.
     String::from_utf8_lossy(&unsafe { foundation::string::bytes(text) }).into_owned()
 }
@@ -425,6 +424,9 @@ enum Origin {
 fn change_selection(receiver: Id, mut selected: Vec<isize>, origin: Origin) {
     let count = rows(receiver);
     selected.retain(|row| (0..count).contains(row));
+    if selected.is_empty() && count > 0 && table(receiver).requires_selection {
+        return;
+    }
     selected.sort_unstable();
     selected.dedup();
     if table(receiver).selected == selected {
@@ -470,8 +472,7 @@ fn change_selection(receiver: Id, mut selected: Vec<isize>, origin: Origin) {
         let notification = foundation::notification::make(name, receiver, std::ptr::null_mut());
         // SAFETY: `void (id, SEL, NSNotification *)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(delegate, changed, notification);
+            objc::msg_send!(delegate, changed, notification => Id; ());
         }
     }
     foundation::notification::post(name, receiver, std::ptr::null_mut());
@@ -490,6 +491,21 @@ fn index_set_of(rows: &[isize]) -> Id {
             add(set, objc::sel::get("addIndex:"), *row as usize);
         }
         set
+    }
+}
+
+unsafe extern "C" fn allows_empty_selection(receiver: Id, _sel: Sel) -> u8 {
+    (!table(receiver).requires_selection) as u8
+}
+
+unsafe extern "C" fn set_allows_empty_selection(receiver: Id, _sel: Sel, allows: u8) {
+    update_table(receiver, |t| t.requires_selection = allows == 0);
+}
+
+unsafe extern "C" fn reload_indexes(receiver: Id, _sel: Sel, rows: Id, columns: Id) {
+    // FIXME (ACCURACY): the view cache currently rebuilds all rows together.
+    if !index_set_members(rows).is_empty() && !index_set_members(columns).is_empty() {
+        reload(receiver);
     }
 }
 
@@ -591,9 +607,9 @@ unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, event: Id) {
     // `NSInteger`, and `-convertPoint:fromView:` is the view's own.
     let (point, clicks) = unsafe {
         let location: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let convert: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<NSPoint>());
         let count: unsafe extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc::msg::entry());
         (
             convert(
@@ -782,8 +798,42 @@ unsafe extern "C" fn column_title(receiver: Id, _sel: Sel) -> Id {
     }
 }
 
+unsafe extern "C" fn column_cell(receiver: Id, sel: Sel) -> Id {
+    let header = sel == objc::sel::get("headerCell");
+    let existing = unsafe { crate::props::get_object(receiver, sel) };
+    if !existing.is_null() {
+        return existing;
+    }
+    let name = if header {
+        c"NSTableHeaderCell"
+    } else {
+        c"NSTextFieldCell"
+    };
+    let cell = objc::object::create_instance(objc::class::lookup(name).unwrap(), 0);
+    let title = if header {
+        unsafe { column_title(receiver, sel) }
+    } else {
+        std::ptr::null_mut()
+    };
+    let cell = send_id_id(cell, "initTextCell:", title);
+    unsafe { crate::props::set_retained(receiver, sel, cell) };
+    objc::arc::release(cell);
+    cell
+}
+
+unsafe extern "C" fn column_min_width(receiver: Id, _sel: Sel) -> f64 {
+    column(receiver).min_width
+}
+
+unsafe extern "C" fn column_set_min_width(receiver: Id, _sel: Sel, width: f64) {
+    update_column(receiver, |c| {
+        c.min_width = width;
+        c.width = c.width.max(width);
+    });
+}
+
 unsafe extern "C" fn column_set_width(receiver: Id, _sel: Sel, width: f64) {
-    update_column(receiver, |c| c.width = width);
+    update_column(receiver, |c| c.width = width.max(c.min_width));
 }
 
 unsafe extern "C" fn column_width(receiver: Id, _sel: Sel) -> f64 {
@@ -955,10 +1005,7 @@ fn set_row_highlight_style(row_view: Id, style: isize) {
 
 fn send_id(receiver: Id, sel: &str) -> Id {
     // SAFETY: `id (id, SEL)`, as each selector this is used with is.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(sel))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(sel); Id) }
 }
 
 fn send_id_id(receiver: Id, sel: &str, argument: Id) -> Id {
@@ -1524,7 +1571,7 @@ fn make_rows(receiver: Id) {
                     // so a subclass's placement is used.
                     let frame = unsafe {
                         let f: unsafe extern "C" fn(Id, Sel, isize, isize) -> NSRect =
-                            std::mem::transmute(objc::msg::entry());
+                            std::mem::transmute(objc::msg::entry_stret());
                         f(
                             receiver,
                             objc::sel::get("frameOfCellAtColumn:row:"),
@@ -1741,6 +1788,11 @@ pub(crate) fn install() {
         "reloadData" => reload_data, c"v16@0:8";
         "noteNumberOfRowsChanged" => reload_data, c"v16@0:8";
         "scrollRowToVisible:" => scroll_row_to_visible, c"v24@0:8q16";
+        "allowsEmptySelection" => allows_empty_selection, c"c16@0:8";
+        "setAllowsEmptySelection:" => set_allows_empty_selection, c"v20@0:8c16";
+        "reloadDataForRowIndexes:columnIndexes:" => reload_indexes, c"v32@0:8@16@24";
+        "autosaveName" => crate::props::get_object, c"@16@0:8";
+        "setAutosaveName:" => crate::props::set_copied, c"v24@0:8@16";
         "selectedRow" => selected_row, c"q16@0:8";
         "numberOfSelectedRows" => number_of_selected_rows, c"q16@0:8";
         "isRowSelected:" => is_row_selected, c"c24@0:8q16";
@@ -1792,6 +1844,14 @@ pub(crate) fn install() {
         "identifier" => column_identifier, c"@16@0:8";
         "setTitle:" => column_set_title, c"v24@0:8@16";
         "title" => column_title, c"@16@0:8";
+        "dataCell" => column_cell, c"@16@0:8";
+        "headerCell" => column_cell, c"@16@0:8";
+        "setDataCell:" => crate::props::set_retained, c"v24@0:8@16";
+        "setHeaderCell:" => crate::props::set_retained, c"v24@0:8@16";
+        "isEditable" => crate::props::get_bool, c"c16@0:8";
+        "setEditable:" => crate::props::set_bool, c"v20@0:8c16";
+        "minWidth" => column_min_width, c"d16@0:8";
+        "setMinWidth:" => column_set_min_width, c"v24@0:8d16";
         "setWidth:" => column_set_width, c"v24@0:8d16";
         "width" => column_width, c"d16@0:8";
     });

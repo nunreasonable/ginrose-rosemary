@@ -106,6 +106,32 @@ fn a_program_compiled_ahead_of_time_runs_from_its_cache() {
 }
 
 #[test]
+fn an_arm64_run_uses_the_cache_built_for_its_slice() {
+    let flags = ["-arch", "arm64"];
+    let Some(path) = common::build_x86_64("aot-universal", common::LINK_C, &flags) else {
+        skip!("cannot build universal fixtures")
+    };
+    let dir = cache("aot-cache-universal");
+    const ARM64: &str = "--emulated=arm64";
+    let built = common::driver_command()
+        .env("ROSEMARY_AOT_CACHE", &dir)
+        .args(["aot", ARM64, &path])
+        .output()
+        .expect("running the driver");
+    let err = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{err}");
+    let run = common::driver_command()
+        .env("ROSEMARY_AOT_CACHE", &dir)
+        .env("ROSEMARY_AOT_BACKGROUND", "0")
+        .env("ROSEMARY_TRACE_VM", "1")
+        .args(["run", ARM64, &path])
+        .output()
+        .expect("running the driver");
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(published(&err) > 0, "{err}");
+}
+
+#[test]
 fn a_run_with_nothing_cached_builds_the_cache_in_the_background() {
     let Some(path) = common::build_x86_64("aot-background", common::LINK_C, &[]) else {
         skip!("cannot build x86_64 fixtures")
@@ -134,7 +160,7 @@ fn an_image_a_run_dlopened_is_compiled_and_runs_from_its_cache() {
         skip!("cannot build x86_64 fixtures")
     };
     let plugin = Path::new(&path).with_file_name("libplugin.dylib");
-    let plugin = std::fs::canonicalize(plugin).expect("the fixture's plugin");
+    let plugin = libc::os::fs::canonicalize(plugin).expect("the fixture's plugin");
     let plugin = plugin.to_str().expect("a UTF-8 fixture path");
     let dir = cache("aot-cache-dlopen");
     let quiet = [("ROSEMARY_AOT_BACKGROUND", "0")];
@@ -177,6 +203,7 @@ fn an_image_a_run_dlopened_is_compiled_and_runs_from_its_cache() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn a_profiled_run_from_the_cache_names_the_images_own_addresses() {
     let Some(path) = common::profile_fixture() else {
         skip!("cannot build x86_64 fixtures")

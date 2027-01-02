@@ -24,9 +24,9 @@
 //! before it happens, and refuses from then on.
 //!
 //! Only arenas recorded by [`crate::shims::vmmap`] take part. Image code is not
-//! memory the guest writes, and a write the kernel makes on the guest's behalf
-//! (a `read(2)` into an arena) returns `EFAULT` rather than faulting - acceptable
-//! for code memory, which no guest fills that way.
+//! memory the guest writes. A write the kernel makes on the guest's behalf (a
+//! `read(2)` into an arena) returns `EFAULT` rather than faulting, so
+//! [`crate::shims::fill`] keeps those off the pages [`refuses_kernel`] names.
 //!
 //! FIXME (ACCURACY): only the executable view's pages are guarded. A write
 //! through another mapping of the same shared pages - a W^X JIT's writable
@@ -45,6 +45,8 @@ const QUEUED: u32 = 4;
 /// Not readable on the host: unmapped, or mapped or protected without
 /// `PROT_READ`. A copy of it is refused rather than faulted on.
 const REVOKED: u32 = 8;
+/// A translation was once lifted from it, so it may be guarded at any moment.
+const HELD_CODE: u32 = 16;
 
 /// Host pages tracked. 16 bytes each, allocated zeroed on first use and touched
 /// only where pages hash, so the untouched majority costs no memory.
@@ -66,10 +68,15 @@ static TABLE: AtomicPtr<Page> = AtomicPtr::new(std::ptr::null_mut());
 /// Log2 of the host page size, set with the table.
 static PAGE_SHIFT: AtomicU32 = AtomicU32::new(0);
 
-/// Head of the pending list, as an index plus one. Pushed with a CAS from the
-/// handler, taken whole with a swap by a drain - which is what keeps it free of
+/// Head of the pending list, as an index plus one, in the low half; drains that
+/// took pages and have not yet retired what was lifted from them in the high
+/// half, so [`dirty`] stays true until they have. Pushed with a CAS from the
+/// handler, the list taken whole by a drain - which is what keeps it free of
 /// ABA: nothing ever pops a single node.
-static PENDING: AtomicU32 = AtomicU32::new(0);
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+const HEAD: u64 = u32::MAX as u64;
+const ONE_DRAIN: u64 = HEAD + 1;
 
 /// The lowest and highest page ever tracked, so an unmap far from any arena
 /// costs two loads.
@@ -87,8 +94,7 @@ fn init() -> &'static [Page] {
     if let Some(t) = table() {
         return t;
     }
-    // SAFETY: `sysconf` has no preconditions.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let size = starnix::system::page_size();
     PAGE_SHIFT.store(size.trailing_zeros(), Ordering::Relaxed);
     let layout = std::alloc::Layout::array::<Page>(CAPACITY).expect("page table layout");
     // SAFETY: a non-zero layout; zeroed memory is a table of empty slots.
@@ -207,7 +213,7 @@ fn set_protection(table: &'static [Page], slot: &'static Page, prot: i32) {
     let state = slot
         .state
         .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            Some((state & QUEUED) | bits)
+            Some((state & (QUEUED | HELD_CODE)) | bits)
         });
     if state.is_ok_and(|state| state & GUARDED != 0) {
         queue(table, slot);
@@ -228,13 +234,14 @@ fn queue(table: &'static [Page], slot: &'static Page) {
         return;
     }
     // SAFETY: `slot` is an element of `table`.
-    let index = unsafe { (slot as *const Page).offset_from(table.as_ptr()) } as u32 + 1;
-    let mut head = PENDING.load(Ordering::Acquire);
+    let index = unsafe { (slot as *const Page).offset_from(table.as_ptr()) } as u64 + 1;
+    let mut seen = PENDING.load(Ordering::Acquire);
     loop {
-        slot.next.store(head, Ordering::Relaxed);
-        match PENDING.compare_exchange_weak(head, index, Ordering::AcqRel, Ordering::Acquire) {
+        slot.next.store((seen & HEAD) as u32, Ordering::Relaxed);
+        let pushed = (seen & !HEAD) | index;
+        match PENDING.compare_exchange_weak(seen, pushed, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return,
-            Err(seen) => head = seen,
+            Err(now) => seen = now,
         }
     }
 }
@@ -275,10 +282,12 @@ pub fn before_write(address: u64, len: u64) {
     }
 }
 
-/// Whether any page is waiting for a drain. One relaxed load, for the run loop.
+/// Whether any page is waiting for a drain, or a drain has yet to retire what
+/// it took. One load, for the run loop: a thread that sees neither has already
+/// seen everything retired, and may trust its own tables after catching up.
 #[inline(always)]
 pub fn dirty() -> bool {
-    PENDING.load(Ordering::Relaxed) != 0
+    PENDING.load(Ordering::Acquire) != 0
 }
 
 /// A fault at `addr`: whether it was a store to a guarded arena page, now
@@ -344,6 +353,7 @@ pub fn guard(ranges: &[std::ops::Range<u64>]) {
 }
 
 fn protect(slot: &Page, at: u64, shift: u32) {
+    slot.state.fetch_or(HELD_CODE, Ordering::AcqRel);
     if slot.state.load(Ordering::Acquire) & WRITABLE == 0 {
         return;
     }
@@ -378,16 +388,35 @@ impl Pending {
     }
 }
 
+/// The pages one drain took off the list. [`dirty`] answers true until it is
+/// dropped, which must be after what was lifted from them is [retired](retire).
+pub struct Drain(Vec<Pending>);
+
+impl Drain {
+    pub fn pages(&self) -> &[Pending] {
+        &self.0
+    }
+}
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(ONE_DRAIN, Ordering::Release);
+    }
+}
+
 /// Every queued page, off the list. Called with the cache's write lock held.
 ///
 /// A page is left as it is - writable - unless the caller guards it, so a page
 /// no translation lives on any more is not faulted on again as a JIT fills it.
-pub fn take_pending() -> Vec<Pending> {
-    let Some(table) = table() else {
-        return Vec::new();
-    };
+pub fn take_pending() -> Drain {
+    let taken = PENDING.update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        (word & !HEAD) + ONE_DRAIN
+    });
     let mut out = Vec::new();
-    let mut at = PENDING.swap(0, Ordering::AcqRel);
+    let Some(table) = table() else {
+        return Drain(out);
+    };
+    let mut at = (taken & HEAD) as u32;
     while at != 0 {
         let slot = &table[at as usize - 1];
         // Read before the flag is cleared: once it is, a handler may push the
@@ -396,7 +425,7 @@ pub fn take_pending() -> Vec<Pending> {
         slot.state.fetch_and(!QUEUED, Ordering::AcqRel);
         out.push(Pending(slot));
     }
-    out
+    Drain(out)
 }
 
 /// Every address retired so far, in order. Threads replay it from their own
@@ -428,6 +457,12 @@ pub fn retracted_since(cursor: usize) -> Option<(Vec<u64>, usize)> {
     }
     let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     Some((log[cursor.min(log.len())..].to_vec(), log.len()))
+}
+
+/// Whether [`retracted_since`] has anything for `cursor`.
+#[inline(always)]
+pub fn retracted_any(cursor: usize) -> bool {
+    LOGGED.load(Ordering::Acquire) != cursor
 }
 
 /// The bytes one translation was lifted from, kept to tell a write that changed
@@ -496,6 +531,29 @@ pub fn tracked(start: u64, len: u64) -> bool {
         return false;
     };
     pages_of(start, start.saturating_add(len)).all(|p| find(table, p).is_some())
+}
+
+/// Whether the guest may write all of `[start, start + len)`, and a guard may still
+/// refuse the kernel a write there on its behalf.
+pub fn refuses_kernel(start: u64, len: u64) -> bool {
+    let Some(table) = table() else {
+        return false;
+    };
+    if len == 0 || tracked_pages(start, len).is_empty() {
+        return false;
+    }
+    let mut held_code = false;
+    for page in pages_of(start, start.saturating_add(len)) {
+        let Some((_, slot)) = find(table, page) else {
+            return false;
+        };
+        let state = slot.state.load(Ordering::Acquire);
+        if state & WRITABLE == 0 {
+            return false;
+        }
+        held_code |= state & HELD_CODE != 0;
+    }
+    held_code
 }
 
 /// A copy out of arena memory in progress: the thread making it, or zero, and
@@ -643,10 +701,14 @@ mod tests {
     use super::*;
 
     fn map(len: usize) -> *mut u8 {
-        // SAFETY: a fresh anonymous mapping.
+        map_near(std::ptr::null_mut(), len)
+    }
+
+    fn map_near(hint: *mut libc::c_void, len: usize) -> *mut u8 {
+        // SAFETY: a fresh anonymous mapping; the address is only a hint.
         let p = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                hint,
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANON,
@@ -676,12 +738,28 @@ mod tests {
         // Other tests may have queued pages of their own.
         let pending = take_pending();
         let mine = pending
+            .pages()
             .iter()
             .find(|q| q.start() == p as u64)
             .expect("the faulted page is queued");
         mine.guard();
         // Re-guarded by the drain.
         assert!(on_fault(p as u64));
+    }
+
+    #[test]
+    fn a_drain_is_dirty_until_it_has_retired_what_it_took() {
+        let _ = init();
+        let size = page_size() as usize;
+        let p = map(size);
+        track(p as u64, size as u64, libc::PROT_READ | libc::PROT_WRITE);
+        requeue(std::slice::from_ref(&(p as u64..p as u64 + 8)));
+        let drain = take_pending();
+        assert!(drain.pages().iter().any(|q| q.start() == p as u64));
+        // The list is empty now, and a thread that skipped draining on that
+        // would run what this drain has yet to retire.
+        assert!(dirty());
+        drop(drain);
     }
 
     #[test]
@@ -712,9 +790,13 @@ mod tests {
 
     #[test]
     fn an_unmapped_range_has_changed_as_a_whole() {
+        // Far from where the host puts a mapping it chooses the address of, or
+        // another test's could take the place of the unmapped one.
+        const FAR: usize = 0x2000_0000_0000;
         let _ = init();
         let size = page_size() as usize;
-        let p = map(size);
+        let p = map_near(FAR as *mut libc::c_void, size);
+        assert_eq!(p as usize, FAR, "the host did not take the hint");
         track(p as u64, size as u64, libc::PROT_READ | libc::PROT_EXEC);
         let ranges = vec![(p as u64, vec![0u8; 16].into_boxed_slice())];
         assert!(changed(&ranges).is_empty());
@@ -781,5 +863,26 @@ mod tests {
         track(p, size as u64, libc::PROT_READ | libc::PROT_EXEC);
         assert!(reading(p, 8, |_| revoke(p, size as u64)).is_some());
         unsafe { libc::munmap(p as *mut libc::c_void, size) };
+    }
+
+    #[test]
+    fn the_kernel_is_refused_only_writable_pages_that_held_code() {
+        let _ = init();
+        let size = page_size();
+        let p = map(size as usize * 2) as u64;
+        assert!(!refuses_kernel(p, size * 2), "not an arena");
+
+        track(p, size * 2, libc::PROT_READ | libc::PROT_WRITE);
+        assert!(!refuses_kernel(p, size * 2), "no translation yet");
+
+        guard(std::slice::from_ref(&(p..p + 8)));
+        assert!(refuses_kernel(p + size - 4, 8));
+        assert!(!refuses_kernel(p + size, size), "the page beside it");
+
+        assert!(on_fault(p));
+        assert!(refuses_kernel(p, 8), "a drain may guard it again");
+
+        track(p, size, libc::PROT_READ);
+        assert!(!refuses_kernel(p, 8), "the guest made it read-only");
     }
 }

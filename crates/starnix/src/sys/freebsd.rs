@@ -2,6 +2,8 @@
 
 pub mod signal;
 
+pub(crate) use crate::sandbox::none as sandbox;
+
 /// No call reaches this process's memory through the kernel more directly
 /// than a pipe does.
 pub mod memory {
@@ -13,13 +15,15 @@ pub mod memory {
     /// `MAP_ALIGNED_SUPER` only makes promotion possible; it promises nothing.
     pub const HUGE_2MB: Option<crate::memory::HugePages> = None;
 
-    pub fn object() -> std::io::Result<std::os::fd::OwnedFd> {
-        use std::os::fd::FromRawFd;
+    pub(crate) use crate::memory::no_dma_buf as dma_buf;
+
+    pub fn object() -> std::io::Result<libc::os::fd::OwnedFd> {
+        use libc::os::fd::FromRawFd;
         // SAFETY: a NUL-terminated name, which only labels the object.
         match unsafe { libc::memfd_create(c"rosemary-memory-object".as_ptr(), libc::MFD_CLOEXEC) } {
             -1 => Err(std::io::Error::last_os_error()),
             // SAFETY: a descriptor the call just opened.
-            fd => Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }),
+            fd => Ok(unsafe { libc::os::fd::OwnedFd::from_raw_fd(fd) }),
         }
     }
 
@@ -33,17 +37,22 @@ pub mod memory {
     }
 }
 
-use std::ffi::{CStr, c_char, c_void};
+pub(crate) use crate::files::unsupported as files;
+
+use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::io;
-use std::os::fd::RawFd;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::os::{
+    fd::RawFd,
+    unix::{ffi::OsStrExt, fs::MetadataExt},
+};
+use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::{kinfo, sysctl};
 use crate::process::{
-    Audit, Descriptor, Footprint, Identity, Process, Region, State, Thread, Usage,
+    Audit, Descriptor, FileId, Footprint, Identity, InUse, Process, Region, State, Thread, Usage,
 };
 use crate::socket::Peer;
 use crate::system::{CpuTicks, Memory, Swap, page_size};
@@ -79,15 +88,6 @@ fn kinfo_procs(flavor: libc::c_int, pid: i32) -> Option<Vec<libc::kinfo_proc>> {
 
 fn kinfo_proc(pid: i32) -> Option<libc::kinfo_proc> {
     kinfo_procs(libc::KERN_PROC_PID, pid)?.into_iter().next()
-}
-
-fn text(chars: &[c_char]) -> String {
-    let bytes: Vec<u8> = chars
-        .iter()
-        .map(|&c| c as u8)
-        .take_while(|&b| b != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn state(stat: c_char) -> State {
@@ -159,6 +159,15 @@ fn boot_time() -> Option<libc::timeval> {
     sysctl::by_name::<libc::timeval>(c"kern.boottime")
 }
 
+/// [`Footprint::phys_footprint`], as far as `kinfo_proc` tells.
+// FIXME (ACCURACY): clean file pages are charged and swapped-out memory is not,
+// because `ki_rssize` is one total. `KERN_PROC_VMMAP` counts resident pages per
+// mapping, but names a private file mapping's dirty pages after the file, and is
+// the walk `REGION_COUNT_REUSE_ENV` exists to avoid.
+fn footprint_from(resident_size: u64) -> u64 {
+    resident_size
+}
+
 pub fn footprint(pid: i32) -> Option<Footprint> {
     let proc = kinfo_proc(pid)?;
     let resident_size = (proc.ki_rssize.max(0) as u64).saturating_mul(page_size());
@@ -166,7 +175,7 @@ pub fn footprint(pid: i32) -> Option<Footprint> {
         virtual_size: proc.ki_size as u64,
         resident_size,
         resident_peak: (proc.ki_rusage.ru_maxrss.max(0) as u64 * 1024).max(resident_size),
-        shared_size: 0,
+        phys_footprint: footprint_from(resident_size),
     })
 }
 
@@ -184,9 +193,7 @@ pub fn usage(pid: i32) -> Option<Usage> {
         virtual_size: proc.ki_size as u64,
         resident_size,
         resident_peak: (usage.ru_maxrss.max(0) as u64 * 1024).max(resident_size),
-        // Neither the share of resident memory nor bytes moved is counted;
-        // `ru_inblock` and `ru_oublock` are operations, not bytes.
-        shared_size: 0,
+        phys_footprint: footprint_from(resident_size),
         user_ns: timeval_ns(usage.ru_utime),
         system_ns: timeval_ns(usage.ru_stime),
         minor_faults: usage.ru_minflt.max(0) as u64,
@@ -199,6 +206,8 @@ pub fn usage(pid: i32) -> Option<Usage> {
             .filter(|thread| thread.state == State::Running)
             .count() as u32,
         regions,
+        // Bytes moved are not counted; `ru_inblock` and `ru_oublock` are
+        // operations, not bytes.
         read_bytes: 0,
         write_bytes: 0,
         start_ns,
@@ -210,14 +219,35 @@ pub fn threads(pid: i32) -> Option<Vec<Thread>> {
     Some(
         procs
             .iter()
-            .map(|proc| Thread {
-                tid: proc.ki_tid,
+            .map(|proc| {
+                // SAFETY: i8 and u8 have the same alignment (one byte) and are POD types.
+                let ki_tdname = CStr::from_bytes_until_nul(unsafe {
+                    slice::from_raw_parts(proc.ki_tdname.as_ptr().cast(), proc.ki_tdname.len())
+                })
+                .unwrap_or(c"")
+                .to_bytes();
+                let ki_moretdname = CStr::from_bytes_until_nul(unsafe {
+                    slice::from_raw_parts(
+                        proc.ki_moretdname.as_ptr().cast(),
+                        proc.ki_moretdname.len(),
+                    )
+                })
+                .unwrap_or(c"")
+                .to_bytes();
                 // A long name spills from `ki_tdname` into `ki_moretdname`.
-                name: text(&proc.ki_tdname) + &text(&proc.ki_moretdname),
-                user_ns: timeval_ns(proc.ki_rusage.ru_utime),
-                system_ns: timeval_ns(proc.ki_rusage.ru_stime),
-                state: state(proc.ki_stat),
-                nice: proc.ki_nice as i32,
+                let mut name_buf = Vec::with_capacity(ki_tdname.len() + ki_moretdname.len());
+                name_buf.extend(ki_tdname);
+                name_buf.extend(ki_moretdname);
+                let name = String::from_utf8_lossy_owned(name_buf);
+
+                Thread {
+                    tid: proc.ki_tid,
+                    name,
+                    user_ns: timeval_ns(proc.ki_rusage.ru_utime),
+                    system_ns: timeval_ns(proc.ki_rusage.ru_stime),
+                    state: state(proc.ki_stat),
+                    nice: proc.ki_nice as i32,
+                }
             })
             .collect(),
     )
@@ -235,9 +265,29 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
     sysctl::bytes(&proc_mib(libc::KERN_PROC_ARGS, pid)).ok()
 }
 
-pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, crate::process::me()))?;
+pub fn descriptors(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let bytes = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))?;
     kinfo::descriptors(&bytes)
+}
+
+/// FIXME (ACCURACY): `KERN_PROC_FILEDESC` holds the endpoints, unread here.
+pub fn internet_socket(_pid: i32, _fd: i32) -> Option<crate::socket::InternetSocket> {
+    None
+}
+
+pub fn unix_socket(_pid: i32, _fd: i32) -> Option<crate::socket::UnixSocket> {
+    None
+}
+
+/// The files `KERN_PROC_VMMAP` shows mapped.
+fn mapped_files(bytes: &[u8]) -> Vec<FileId> {
+    vmentries(bytes)
+        .filter_map(|ent| {
+            (ent.kve_type == libc::KVME_TYPE_VNODE
+                && ent.kve_status & libc::KF_ATTR_VALID as u16 != 0)
+                .then_some((ent.kve_vn_fsid, ent.kve_vn_fileid))
+        })
+        .collect()
 }
 
 /// `KERN_PROC_VMMAP`'s packed records.
@@ -362,6 +412,11 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+/// FIXME (ACCURACY): `kern.cp_times` has them, but is not read.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    None
+}
+
 pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<libc::c_int>(c"kern.smp.cores")
         .filter(|&cores| cores > 0)
@@ -417,7 +472,7 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
             &mut len,
         )
     };
-    if rc != 0 || cred.cr_version != libc::XUCRED_VERSION {
+    if rc != 0 || cred.cr_version != libc::XUCRED_VERSION || cred.cr_ngroups < 1 {
         return None;
     }
     // SAFETY: the union's only live member; FreeBSD before 13 leaves it zero.
@@ -425,11 +480,31 @@ pub fn peer(fd: RawFd) -> Option<Peer> {
     Some(Peer {
         pid: (pid > 0).then_some(pid),
         uid: cred.cr_uid,
+        gid: cred.cr_groups[0],
     })
 }
 
-pub fn in_use(_pid: i32) -> Option<crate::process::InUse> {
-    None
+pub fn in_use(pid: i32) -> Option<InUse> {
+    let kinfo::VNodes {
+        mut directories,
+        mut open,
+    } = sysctl::bytes(&proc_mib(libc::KERN_PROC_FILEDESC, pid))
+        .ok()
+        .and_then(|b| kinfo::vnodes(&b).ok())?;
+    let mut mapped = sysctl::bytes(&proc_mib(libc::KERN_PROC_VMMAP, pid))
+        .as_deref()
+        .map(mapped_files)
+        .unwrap_or_default();
+
+    for v in [&mut directories, &mut open, &mut mapped] {
+        v.sort_unstable();
+        v.dedup();
+    }
+    Some(InUse {
+        directories,
+        open,
+        mapped,
+    })
 }
 
 pub fn fd_path(fd: RawFd) -> Option<PathBuf> {
@@ -441,8 +516,14 @@ pub fn fd_path(fd: RawFd) -> Option<PathBuf> {
     if unsafe { libc::fcntl(fd, libc::F_KINFO, &raw mut info) } != 0 {
         return None;
     }
-    let path = text(&info.kf_path);
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    // SAFETY: `c_char` and `u8` have the same alignment (one byte) and are
+    // valid for the duration of this borrow.
+    let kf_path =
+        unsafe { slice::from_raw_parts(info.kf_path.as_ptr().cast(), info.kf_path.len()) };
+    let path = Path::new(OsStr::from_bytes(
+        CStr::from_bytes_until_nul(kf_path).ok()?.to_bytes(),
+    ));
+    (!path.is_empty()).then(|| path.to_path_buf())
 }
 
 pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
@@ -451,6 +532,19 @@ pub fn fd_target(fd: RawFd) -> Option<PathBuf> {
 
 pub fn folds_case(_directory: &std::ffi::CStr) -> bool {
     false
+}
+
+pub fn full_path(_: &std::path::Path) -> io::Result<std::path::PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+// `posix_fallocate` is all there is, and it grows the file.
+pub fn reserve(_: RawFd, _: libc::off_t, _: libc::off_t) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub fn reflink(_: &std::path::Path, _: &std::path::Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 pub fn errno_location() -> *mut libc::c_int {
@@ -477,7 +571,7 @@ fn xattr_name(name: &CStr) -> io::Result<&CStr> {
         Some(rest) if rest.len() > 1 => {
             Ok(CStr::from_bytes_with_nul(rest).map_err(|_| io::ErrorKind::InvalidInput)?)
         }
-        _ => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        _ => Err(libc::os::error::from_errno(libc::EOPNOTSUPP)),
     }
 }
 
@@ -517,7 +611,7 @@ fn xattr_get(file: XattrFile<'_>, name: &CStr, buf: &mut [u8]) -> io::Result<usi
         return Ok(length);
     }
     if length > buf.len() {
-        return Err(io::Error::from_raw_os_error(libc::ERANGE));
+        return Err(libc::os::error::from_errno(libc::ERANGE));
     }
     // SAFETY: a buffer of its own length.
     xattr_result(unsafe { xattr_read(file, name, buf.as_mut_ptr().cast(), buf.len()) })
@@ -591,6 +685,11 @@ pub fn xattr_is_missing(error: &io::Error) -> bool {
 
 pub fn enter_total_store_order() -> bool {
     false
+}
+
+/// Pages are the granule here.
+pub fn protection_granule() -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

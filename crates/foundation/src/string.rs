@@ -62,6 +62,20 @@ pub unsafe fn bytes(receiver: Id) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// The receiver's characters as UTF-16 code units, unpaired surrogates
+/// included, or empty for something that is not a string.
+///
+/// # Safety
+///
+/// `receiver` must be null or an object this runtime allocated.
+pub unsafe fn utf16(receiver: Id) -> Vec<u16> {
+    if let Some(string) = unsafe { corefoundation::string::as_string(receiver as CFTypeRef) } {
+        return string.utf16();
+    }
+    // SAFETY: the caller's guarantee.
+    unsafe { subclass_units(receiver) }.unwrap_or_default()
+}
+
 /// The characters of an `NSString` whose class is not this runtime's - a
 /// guest's own subclass, such as a bridge's proxy for its language's strings -
 /// asked through the two methods every subclass implements, as a class
@@ -1010,6 +1024,26 @@ unsafe extern "C" fn range_of_character(receiver: Id, sel: Sel, set: Id) -> NSRa
     unsafe { range_of_character_options(receiver, sel, set, 0) }
 }
 
+/// `-rangeOfComposedCharacterSequenceAtIndex:`. Past the end is Apple's range
+/// exception, which fails here by name.
+unsafe extern "C" fn range_of_composed_character(receiver: Id, _sel: Sel, index: usize) -> NSRange {
+    // SAFETY: an `NSString`.
+    let length = unsafe { api::CFStringGetLength(receiver as CFTypeRef) };
+    if index >= length as usize {
+        objc::fail!(
+            "-[NSString rangeOfComposedCharacterSequenceAtIndex:]: index {index} past the end of {length}"
+        );
+    }
+    // SAFETY: an `NSString`, and an index inside it.
+    let range = unsafe {
+        api::CFStringGetRangeOfComposedCharactersAtIndex(receiver as CFTypeRef, index as isize)
+    };
+    NSRange {
+        location: range.location as usize,
+        length: range.length as usize,
+    }
+}
+
 /// Replace `range` of a mutable string's UTF-16 units with `insertion`.
 /// Past the end is Apple's range exception, which fails here by name.
 unsafe fn splice(receiver: Id, selector: &str, range: NSRange, insertion: &[u16]) {
@@ -1048,6 +1082,24 @@ unsafe extern "C" fn insert_string_at_index(receiver: Id, _sel: Sel, other: Id, 
             &insertion,
         )
     };
+}
+
+unsafe extern "C" fn replacing_characters(
+    receiver: Id,
+    _sel: Sel,
+    range: NSRange,
+    other: Id,
+) -> Id {
+    // SAFETY: both arguments are strings.
+    let (mut text, insertion) = unsafe { (units(receiver), units(other)) };
+    let end = range.location.saturating_add(range.length);
+    if end > text.len() {
+        objc::fail!(
+            "-[NSString stringByReplacingCharactersInRange:withString:]: invalid range {range:?}"
+        );
+    }
+    text.splice(range.location..end, insertion);
+    unit_slice(&text, 0, text.len())
 }
 
 unsafe extern "C" fn replace_characters_in_range(
@@ -1370,13 +1422,24 @@ unsafe extern "C" fn get_characters(receiver: Id, sel: Sel, buffer: *mut u16) {
     }
 }
 
+/// A copy of the receiver through one of CF's case mappings, autoreleased.
+unsafe fn recased(receiver: Id, locale: Id, map: unsafe extern "C" fn(CFTypeRef, CFTypeRef)) -> Id {
+    // SAFETY: an `NSString`, a locale or nil, and the copy this makes of it.
+    unsafe {
+        let copy = api::CFStringCreateMutableCopy(std::ptr::null(), 0, receiver as CFTypeRef);
+        map(copy, locale as CFTypeRef);
+        api::CFAutorelease(copy) as Id
+    }
+}
+
 unsafe extern "C" fn lowercase(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: an `NSString`.
-    let mut whole = unsafe { bytes(receiver) };
-    whole.make_ascii_lowercase();
-    let s = corefoundation::string::from_bytes(&whole, false);
-    // SAFETY: a fresh object.
-    unsafe { api::CFAutorelease(s) as Id }
+    // SAFETY: an `NSString`; nil is Unicode's own mapping.
+    unsafe { recased(receiver, std::ptr::null_mut(), api::CFStringLowercase) }
+}
+
+unsafe extern "C" fn lowercase_with_locale(receiver: Id, _sel: Sel, locale: Id) -> Id {
+    // SAFETY: an `NSString`, and a locale or nil.
+    unsafe { recased(receiver, locale, api::CFStringLowercase) }
 }
 
 /// The receiver in a Unicode normalization form, autoreleased.
@@ -1405,22 +1468,79 @@ unsafe extern "C" fn decomposed_compatibility(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn uppercase(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: an `NSString`.
-    let mut whole = unsafe { bytes(receiver) };
-    whole.make_ascii_uppercase();
-    let s = corefoundation::string::from_bytes(&whole, false);
-    // SAFETY: a fresh object.
-    unsafe { api::CFAutorelease(s) as Id }
+    // SAFETY: an `NSString`; nil is Unicode's own mapping.
+    unsafe { recased(receiver, std::ptr::null_mut(), api::CFStringUppercase) }
 }
 
-unsafe extern "C" fn compare(receiver: Id, _sel: Sel, other: Id) -> isize {
+/// `-capitalizedString`: each word's first letter raised, the rest lowered.
+/// An apostrophe does not end a word.
+unsafe extern "C" fn capitalized(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an `NSString`.
+    let text = String::from_utf8_lossy(&unsafe { bytes(receiver) }).into_owned();
+    let mut out = String::with_capacity(text.len());
+    let mut inside = false;
+    for c in text.chars() {
+        match inside {
+            true => out.extend(c.to_lowercase()),
+            false => out.extend(c.to_uppercase()),
+        }
+        inside = c.is_alphanumeric() || (inside && matches!(c, '\'' | '\u{2019}'));
+    }
+    objc::arc::autorelease(from_str(&out))
+}
+
+unsafe extern "C" fn uppercase_with_locale(receiver: Id, _sel: Sel, locale: Id) -> Id {
+    // SAFETY: an `NSString`, and a locale or nil.
+    unsafe { recased(receiver, locale, api::CFStringUppercase) }
+}
+
+/// `NSLiteralSearch`: do not take canonically equivalent characters as equal.
+const LITERAL_SEARCH: usize = 2;
+
+/// `NSStringCompareOptions` as `CFStringCompareFlags`, which say the opposite
+/// about canonical equivalence and agree on the rest.
+fn compare_flags(options: usize) -> u64 {
+    match options & LITERAL_SEARCH {
+        0 => options as u64 | corefoundation::api::COMPARE_NONLITERAL,
+        _ => (options & !LITERAL_SEARCH) as u64,
+    }
+}
+
+unsafe extern "C" fn compare(receiver: Id, sel: Sel, other: Id) -> isize {
     // SAFETY: two `NSString`s, or nil.
     let (a, b) = unsafe { (bytes(receiver), bytes(other)) };
-    match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
+    match a.is_ascii() && b.is_ascii() {
+        true => a.cmp(&b) as isize,
+        // SAFETY: as above.
+        false => unsafe { compare_options(receiver, sel, other, 0) },
     }
+}
+
+/// `-compare:options:`
+unsafe extern "C" fn compare_options(receiver: Id, _sel: Sel, other: Id, options: usize) -> isize {
+    // SAFETY: two `NSString`s, or nil.
+    let (a, b) = unsafe { (utf16(receiver), utf16(other)) };
+    corefoundation::api::compare_units(&a, &b, compare_flags(options)) as isize
+}
+
+/// `-compare:options:range:`, the range being of the receiver.
+unsafe extern "C" fn compare_options_range(
+    receiver: Id,
+    _sel: Sel,
+    other: Id,
+    options: usize,
+    range: NSRange,
+) -> isize {
+    // SAFETY: two `NSString`s, or nil.
+    let (a, b) = unsafe { (utf16(receiver), utf16(other)) };
+    let end = range.location.checked_add(range.length);
+    let Some(compared) = end.and_then(|end| a.get(range.location..end)) else {
+        objc::fail!(
+            "NSRangeException: -[NSString compare:options:range:]: {range:?} past length {}",
+            a.len()
+        );
+    };
+    corefoundation::api::compare_units(compared, &b, compare_flags(options)) as isize
 }
 
 fn ordering(order: std::cmp::Ordering) -> isize {
@@ -1552,6 +1672,21 @@ fn numeric_order(a: &str, b: &str) -> std::cmp::Ordering {
 unsafe extern "C" fn int_value(receiver: Id, _sel: Sel) -> i32 {
     // SAFETY: an `NSString`.
     parse_leading(&unsafe { bytes(receiver) }).map_or(0, |v| v as i32)
+}
+
+/// `-boolValue`: past spaces, a sign and zeros, whether the next character is
+/// one of `YyTt1-9`.
+unsafe extern "C" fn bool_value(receiver: Id, _sel: Sel) -> bool {
+    // SAFETY: an `NSString`.
+    let text = unsafe { bytes(receiver) };
+    let text = String::from_utf8_lossy(&text);
+    let text = text.trim_start();
+    text.strip_prefix(['+', '-'])
+        .unwrap_or(text)
+        .trim_start_matches('0')
+        .starts_with([
+            'Y', 'y', 'T', 't', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+        ])
 }
 
 unsafe extern "C" fn integer_value(receiver: Id, _sel: Sel) -> i64 {
@@ -1981,6 +2116,8 @@ pub(crate) fn install() {
         "copyWithZone:" => copy, c"@24@0:8^v16";
         "mutableCopy" => mutable_copy, c"@16@0:8";
         "rangeOfString:" => range_of_string, c"{_NSRange=QQ}24@0:8@16";
+        "rangeOfComposedCharacterSequenceAtIndex:" => range_of_composed_character,
+            c"{_NSRange=QQ}24@0:8Q16";
         "rangeOfCharacterFromSet:" => range_of_character, c"{_NSRange=QQ}24@0:8@16";
         "rangeOfCharacterFromSet:options:" => range_of_character_options, c"{_NSRange=QQ}32@0:8@16Q24";
         "rangeOfCharacterFromSet:options:range:" => range_of_character_in_range,
@@ -1996,11 +2133,19 @@ pub(crate) fn install() {
         "componentsSeparatedByCharactersInSet:" => components_separated_by_characters, c"@24@0:8@16";
         "lowercaseString" => lowercase, c"@16@0:8";
         "uppercaseString" => uppercase, c"@16@0:8";
+        "capitalizedString" => capitalized, c"@16@0:8";
+        "localizedLowercaseString" => lowercase, c"@16@0:8";
+        "localizedUppercaseString" => uppercase, c"@16@0:8";
+        "localizedCapitalizedString" => capitalized, c"@16@0:8";
+        "lowercaseStringWithLocale:" => lowercase_with_locale, c"@24@0:8@16";
+        "uppercaseStringWithLocale:" => uppercase_with_locale, c"@24@0:8@16";
         "precomposedStringWithCanonicalMapping" => precomposed_canonical, c"@16@0:8";
         "decomposedStringWithCanonicalMapping" => decomposed_canonical, c"@16@0:8";
         "precomposedStringWithCompatibilityMapping" => precomposed_compatibility, c"@16@0:8";
         "decomposedStringWithCompatibilityMapping" => decomposed_compatibility, c"@16@0:8";
         "compare:" => compare, c"q24@0:8@16";
+        "compare:options:" => compare_options, c"q32@0:8@16Q24";
+        "compare:options:range:" => compare_options_range, c"q48@0:8@16Q24{_NSRange=QQ}32";
         "caseInsensitiveCompare:" => case_insensitive_compare, c"q24@0:8@16";
         "localizedCaseInsensitiveCompare:" => case_insensitive_compare, c"q24@0:8@16";
         "localizedCompare:" => localized_compare, c"q24@0:8@16";
@@ -2008,6 +2153,7 @@ pub(crate) fn install() {
         "isLike:" => is_like, c"B24@0:8@16";
         "isCaseSensitiveLike:" => is_like, c"B24@0:8@16";
         "isCaseInsensitiveLike:" => is_case_insensitive_like, c"B24@0:8@16";
+        "boolValue" => bool_value, c"B16@0:8";
         "intValue" => int_value, c"i16@0:8";
         "integerValue" => integer_value, c"q16@0:8";
         "longLongValue" => integer_value, c"q16@0:8";
@@ -2041,6 +2187,7 @@ pub(crate) fn install() {
         "stringByAddingPercentEncodingWithAllowedCharacters:" => adding_percent_encoding, c"@24@0:8@16";
         "stringByTrimmingCharactersInSet:" => trimming_characters, c"@24@0:8@16";
         "stringByAppendingString:" => append_string, c"@24@0:8@16";
+        "stringByReplacingCharactersInRange:withString:" => replacing_characters, c"@40@0:8{_NSRange=QQ}16@32";
         "stringByReplacingOccurrencesOfString:withString:"
             => replacing_occurrences, c"@32@0:8@16@24";
     });
@@ -2097,6 +2244,50 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_mapping_is_unicodes_unless_a_locale_has_its_own() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSLocale").expect("NSLocale");
+        // SAFETY: `+localeWithLocaleIdentifier:` is `id (Class, SEL, id)`.
+        let locale = unsafe {
+            objc::msg_send!(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("localeWithLocaleIdentifier:"),
+                from_str("tr_TR") => Id; Id
+            )
+        };
+        let (none, sel) = (std::ptr::null_mut(), objc::sel::get("description"));
+        // SAFETY: strings, and a locale or nil.
+        unsafe {
+            assert_eq!(
+                bytes(lowercase(from_str("\u{c9}TE"), sel)),
+                "\u{e9}te".as_bytes()
+            );
+            assert_eq!(
+                bytes(uppercase_with_locale(from_str("i\u{df}"), sel, none)),
+                b"ISS"
+            );
+            assert_eq!(
+                bytes(uppercase_with_locale(from_str("i\u{df}"), sel, locale)),
+                "\u{130}SS".as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn a_composed_character_covers_its_combining_marks() {
+        crate::bootstrap();
+        // SAFETY: a string, and an index inside it.
+        let range = unsafe {
+            range_of_composed_character(
+                from_str("ae\u{301}b"),
+                objc::sel::get("rangeOfComposedCharacterSequenceAtIndex:"),
+                2,
+            )
+        };
+        assert_eq!((range.location, range.length), (1, 2));
+    }
 
     #[test]
     fn standard_compare_orders_numbers_by_value_and_ignores_case() {

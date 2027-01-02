@@ -48,6 +48,10 @@ const FORWARDED: &[&str] = &[
     "setTag:",
     "stringValue",
     "setStringValue:",
+    "placeholderString",
+    "setPlaceholderString:",
+    "showsBorderOnlyWhileMouseInside",
+    "setShowsBorderOnlyWhileMouseInside:",
     "objectValue",
     "setObjectValue:",
     "intValue",
@@ -131,6 +135,8 @@ const FORWARDED: &[&str] = &[
     "setImagePosition:",
     "imageScaling",
     "setImageScaling:",
+    "userInterfaceLayoutDirection",
+    "setUserInterfaceLayoutDirection:",
     "allowsMixedState",
     "setAllowsMixedState:",
     "nextState",
@@ -205,6 +211,31 @@ fn kind_of(control: Id) -> &'static objc::class::Class {
         })
         .map_or(c"NSActionCell", |(_, cell)| *cell);
     objc::class::lookup(class_name).expect("declared in crate::classes")
+}
+
+/// A nib may provide a subclass with its own drawing and tracking methods.
+pub(crate) fn install_custom_cell(control: Id, name: &str) {
+    if !is_a(control, c"NSControl") {
+        return;
+    }
+    let Some(class) = std::ffi::CString::new(name)
+        .ok()
+        .and_then(|n| objc::class::lookup(&n))
+    else {
+        return;
+    };
+    let base = kind_of(control);
+    if std::ptr::eq(class, base) || !class.chain().any(|c| std::ptr::eq(c, base)) {
+        return;
+    }
+    let cell = objc::object::create_instance(class, 0);
+    // SAFETY: the archived subclass inherits the control's cell layout.
+    unsafe { (*(cell as *mut Cell)).control = control };
+    forget(control);
+    cells()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(control as usize, cell as usize);
 }
 
 /// The control's cell, made on first use and owned by the control.
@@ -336,8 +367,7 @@ unsafe extern "C" fn init_image_cell(receiver: Id, _sel: Sel, image: Id) -> Id {
 unsafe fn send_object(receiver: Id, selector: &str, value: Id) {
     // SAFETY: the caller's obligation.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), value);
+        objc::msg_send!(receiver, objc::sel::get(selector), value => Id; ());
     }
 }
 
@@ -405,6 +435,10 @@ fn copy_configuration(from: Id, to: Id) {
         ("imagePosition", "setImagePosition:"),
         ("bezelStyle", "setBezelStyle:"),
         ("alignment", "setAlignment:"),
+        (
+            "userInterfaceLayoutDirection",
+            "setUserInterfaceLayoutDirection:",
+        ),
         ("lineBreakMode", "setLineBreakMode:"),
         ("maximumNumberOfLines", "setMaximumNumberOfLines:"),
         ("controlSize", "setControlSize:"),
@@ -485,7 +519,7 @@ unsafe extern "C" fn cell_size_for_bounds(
     // SAFETY: `-intrinsicContentSize` is `NSSize (id, SEL)` on every view.
     let size = unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<foundation::geometry::NSSize>());
         f(control, objc::sel::get("intrinsicContentSize"))
     };
     foundation::geometry::NSSize {
@@ -1066,6 +1100,11 @@ pub(crate) fn install() {
         "focusRingMaskBoundsForFrame:inView:" => focus_ring_mask_bounds,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
     });
+    let slider = objc::class::lookup(c"NSSliderCell").unwrap();
+    methods!(slider, {
+        "defaultValue" => crate::props::get_double, c"d16@0:8";
+        "setDefaultValue:" => crate::props::set_double, c"v24@0:8d16";
+    });
     let combo_cell = objc::class::lookup(c"NSComboBoxCell").expect("declared before its methods");
     methods!(combo_cell, {
         "_buttonCell" => combo_button_cell, c"@16@0:8";
@@ -1167,7 +1206,9 @@ mod tests {
             send_word(copy, "setStringValue:", long as usize);
             let measure = |cell: Id| {
                 let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
-                    std::mem::transmute(objc::msg::entry());
+                    std::mem::transmute(
+                        objc::msg::entry_returning::<foundation::geometry::NSSize>(),
+                    );
                 f(cell, objc::sel::get("cellSize"))
             };
             assert!(measure(copy).width > measure(cell).width);
@@ -1198,6 +1239,33 @@ mod tests {
             assert_eq!(foundation::string::bytes(title), b"Remember me");
         }
         objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_button_and_its_cell_share_a_layout_direction() {
+        crate::bootstrap();
+        const GETTER: &str = "userInterfaceLayoutDirection";
+        const SETTER: &str = "setUserInterfaceLayoutDirection:";
+        let class = objc::class::lookup(c"NSButton").expect("NSButton");
+        let button = objc::object::create_instance(class, 0);
+        // SAFETY: each selector is one a button and its cell answer, with the
+        // argument and return types used here.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            assert_eq!(send(cell, GETTER), 0);
+            send_word(cell, SETTER, 1);
+            assert_eq!(send(cell, GETTER), 1);
+            assert_eq!(send(button, GETTER), 1);
+            let copy = send(cell, "copy") as Id;
+            assert_eq!(send(copy, GETTER), 1);
+            objc::arc::release(copy);
+            send_word(button, SETTER, 0);
+            assert_eq!(send(cell, GETTER), 0);
+            // Only right to left itself is right to left.
+            send_word(cell, SETTER, 7);
+            assert_eq!(send(cell, GETTER), 0);
+        }
+        objc::arc::release(button);
     }
 
     #[test]
@@ -1252,6 +1320,20 @@ mod tests {
             );
         }
         objc::arc::release(made);
+    }
+
+    #[test]
+    fn a_custom_slider_cell_keeps_its_control_and_class() {
+        crate::bootstrap();
+        let base = objc::class::lookup(c"NSSliderCell").unwrap();
+        let class = objc::class::allocate_pair(Some(base), c"TestNibSliderCell", 0).unwrap();
+        objc::class::register_pair(class);
+        let slider = objc::object::create_instance(objc::class::lookup(c"NSSlider").unwrap(), 0);
+        super::install_custom_cell(slider, "TestNibSliderCell");
+        let cell = super::cell_of(slider);
+        assert!(super::is_a(cell, c"TestNibSliderCell"));
+        assert_eq!(super::control_of(cell), slider);
+        objc::arc::release(slider);
     }
 
     #[test]

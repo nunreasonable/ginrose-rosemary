@@ -119,6 +119,9 @@ struct ClassData {
     registered: AtomicUsize,
     /// Whether `+initialize` has been sent; see [`ensure_initialized`].
     initialized: AtomicBool,
+    /// Whether the class or an ancestor was registered with C++ ivars to
+    /// construct, which allocating an instance then does.
+    constructs: AtomicBool,
     /// For a metaclass, the class it is the metaclass of.
     instances: AtomicPtr<Class>,
     /// `class_getVersion`'s answer.
@@ -230,6 +233,8 @@ const OUTSIDE_SHARDS: usize = 64;
 /// every pointer asked about - is answered without hashing.
 static OUTSIDE_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OUTSIDE_HI: AtomicUsize = AtomicUsize::new(0);
+/// Heap objects fall inside the bounds above; this keeps them off the locks.
+static OUTSIDE_FILTER: crate::address::AddressFilter = crate::address::AddressFilter::new();
 
 fn outside(p: usize) -> &'static RwLock<crate::address::AddressMap<()>> {
     &OUTSIDE[(crate::address::mix(p as u64) >> 58) as usize % OUTSIDE_SHARDS]
@@ -237,6 +242,7 @@ fn outside(p: usize) -> &'static RwLock<crate::address::AddressMap<()>> {
 
 fn note_outside(class: &'static Class) {
     let p = std::ptr::from_ref(class) as usize;
+    OUTSIDE_FILTER.insert(p);
     outside(p)
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -265,6 +271,7 @@ pub fn is_known(p: *const Class) -> bool {
     }
     let p = p as usize;
     (OUTSIDE_LO.load(Ordering::Acquire)..OUTSIDE_HI.load(Ordering::Acquire)).contains(&p)
+        && OUTSIDE_FILTER.may_contain(p)
         && outside(p)
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -318,6 +325,7 @@ impl Class {
             is_meta,
             registered: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
+            constructs: AtomicBool::new(false),
             instances: AtomicPtr::new(std::ptr::null_mut()),
             // What Apple's runtime starts a class at when it realizes one.
             version: AtomicI32::new(if is_meta { 7 } else { 0 }),
@@ -509,6 +517,11 @@ impl Class {
             next = current.superclass();
             Some(current)
         })
+    }
+
+    /// Whether an instance has C++ ivars that allocating it constructs.
+    pub(crate) fn constructs(&self) -> bool {
+        self.data().constructs.load(Ordering::Acquire)
     }
 
     /// The method this class itself declares for `sel`, ignoring superclasses.
@@ -860,6 +873,9 @@ pub fn ensure_initialized(class: &'static Class) {
     }
 }
 
+/// What the compiler names the method that constructs a class's C++ ivars.
+pub(crate) const CONSTRUCT: &str = ".cxx_construct";
+
 #[cold]
 fn initialize(class: &'static Class) {
     let class = match class.is_meta() {
@@ -1131,6 +1147,11 @@ pub fn register_pair(class: &'static Class) {
             class.name_str()
         );
     }
+    // Before the class can be instantiated. A constructor added any later is
+    // never run, as with Apple's, which goes by what the compiler emitted.
+    let constructs = class.superclass().is_some_and(Class::constructs)
+        || class.own_method(crate::sel::get(CONSTRUCT)).is_some();
+    class.data().constructs.store(constructs, Ordering::Release);
     if class.data().registered.swap(1, Ordering::AcqRel) != 0 {
         return;
     }

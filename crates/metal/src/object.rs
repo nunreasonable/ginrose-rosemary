@@ -16,7 +16,8 @@ pub(crate) fn register<T>(name: &CStr) -> &'static Class {
     corefoundation::base::register_counted_inline(name, None, size_of::<Object<T>>(), false)
 }
 
-/// Allocate one instance of a declared class and install its body.
+/// Allocate one instance of a declared class and install its body. Never
+/// null: see [`make_with`].
 pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
     make_with(name, move || body)
 }
@@ -24,6 +25,10 @@ pub(crate) fn make<T>(name: &CStr, body: T) -> Id {
 /// [`make`] with a body built only once its memory exists, so that a large one,
 /// such as an encoder's kilobytes of binding tables, is written straight into the
 /// instance rather than built elsewhere and copied in.
+///
+/// A failed allocation aborts, as Apple's `+alloc` does through its bad-alloc
+/// handler: a body often holds Vulkan objects and references only its class's
+/// `-dealloc` knows how to give back, so it cannot simply be dropped.
 pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
     let class = objc::class::lookup(name).expect("Metal is bootstrapped");
     assert!(
@@ -34,7 +39,10 @@ pub(crate) fn make_with<T>(name: &CStr, body: impl FnOnce() -> T) -> Id {
     // Not zeroed first: the body is written whole below.
     let object = objc::object::create_instance_unzeroed(class) as *mut Object<T>;
     if object.is_null() {
-        return std::ptr::null_mut();
+        std::alloc::handle_alloc_error(
+            std::alloc::Layout::from_size_align(class.instance_size(), align_of::<Object<T>>())
+                .expect("an instance size the runtime accepted"),
+        );
     }
     // SAFETY: a fresh instance of the layout `register::<T>` declared, whose
     // body is uninitialized memory this call establishes without dropping.
@@ -64,6 +72,15 @@ pub(crate) unsafe fn init<T>(receiver: Id, body: T) {
 pub(crate) unsafe fn body<'a, T>(receiver: Id) -> &'a mut T {
     // SAFETY: the caller guarantees the receiver's layout.
     unsafe { &mut (*(receiver as *mut Object<T>)).body }
+}
+
+/// Where the body of an object is, for one whose parts different threads use.
+///
+/// # Safety
+/// As [`body`]'s, without claiming access to any of it.
+pub(crate) unsafe fn body_ptr<T>(receiver: Id) -> *mut T {
+    // SAFETY: the caller guarantees the receiver's layout.
+    unsafe { std::ptr::addr_of_mut!((*(receiver as *mut Object<T>)).body) }
 }
 
 /// Read a live body's fields without claiming exclusive access.
