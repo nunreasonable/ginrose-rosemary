@@ -1,25 +1,72 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// `char **environ` as the guest sees it: the *variable*, whose address is what
 /// is published and what `_NSGetEnviron` answers with.
 static ENVIRON: AtomicPtr<*mut c_char> = AtomicPtr::new(std::ptr::null_mut());
 
+/// The variable the environment lives in: [`ENVIRON`], or the main executable's
+/// own once [`adopt_program_variable`] has handed it over.
+static VARIABLE: AtomicPtr<AtomicPtr<*mut c_char>> =
+    AtomicPtr::new(std::ptr::addr_of!(ENVIRON).cast_mut());
+
+fn variable() -> &'static AtomicPtr<*mut c_char> {
+    // SAFETY: either `ENVIRON` or a process-lifetime variable that
+    // `adopt_program_variable`'s caller vouched for.
+    unsafe { &*VARIABLE.load(Ordering::Acquire) }
+}
+
 // Serialize our API calls, but keep the published vector authoritative:
 // guests can replace it, edit its entries, or lend strings through `putenv`.
 // Direct guest edits must not race environment API calls.
-static INITIALIZED: Mutex<bool> = Mutex::new(false);
+static LOCK: EnvironLock = EnvironLock {
+    held: Mutex::new(false),
+    released: Condvar::new(),
+};
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Build the block, once.
+/// Darwin's environment lock. Guests hold it across `environ_lock_np` and
+/// `environ_unlock_np`, two calls a scoped guard cannot span.
+struct EnvironLock {
+    held: Mutex<bool>,
+    released: Condvar,
+}
+
+impl EnvironLock {
+    fn acquire(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held {
+            held = self.released.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held = true;
+    }
+
+    fn release(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.released.notify_one();
+    }
+}
+
+/// The environment lock, held until dropped.
+struct Held;
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        LOCK.release();
+    }
+}
+
+/// Take the environment lock, building the block first if it has not been.
 ///
 /// Called by every entry point below rather than from a start-up hook: a guest
 /// can read `environ` before anything else runs, and a block that is empty
 /// until something initialises it is a guest that sees no environment at all.
-fn block() -> std::sync::MutexGuard<'static, bool> {
-    let mut initialized = INITIALIZED.lock().unwrap_or_else(|e| e.into_inner());
-    if *initialized {
-        return initialized;
+fn block() -> Held {
+    LOCK.acquire();
+    let held = Held;
+    if INITIALIZED.load(Ordering::Relaxed) {
+        return held;
     }
     let entries = handed_off().unwrap_or_else(|| {
         let host: Vec<_> = std::env::vars_os().collect();
@@ -34,8 +81,19 @@ fn block() -> std::sync::MutexGuard<'static, bool> {
         .map(CString::into_raw)
         .collect();
     publish(&entries);
-    *initialized = true;
-    initialized
+    INITIALIZED.store(true, Ordering::Relaxed);
+    held
+}
+
+/// `void environ_lock_np(void)`: the lock `getenv` and its siblings take, so
+/// calling one of them while holding it deadlocks, as it does on Darwin.
+pub extern "C" fn environ_lock_np() {
+    std::mem::forget(block());
+}
+
+/// `void environ_unlock_np(void)`
+pub extern "C" fn environ_unlock_np() {
+    LOCK.release();
 }
 
 /// The variables a guest is asked to start with, one `NAME=VALUE` per line.
@@ -80,7 +138,7 @@ fn initial(
     baseline: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     app: bool,
 ) -> Vec<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let host_value = |name: &[u8]| {
         host.iter()
             .find(|(n, _)| n.as_bytes() == name)
@@ -135,7 +193,7 @@ pub const FORWARD_VAR: &str = "ROSEMARY_FORWARD_ENV_VARS";
 
 /// Whether the guest's `name` crosses into a child runtime's environment.
 pub fn is_forwarded(name: &[u8]) -> bool {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let list = std::env::var_os(FORWARD_VAR).unwrap_or_default();
     allows(list.as_bytes(), name)
 }
@@ -154,6 +212,36 @@ fn allows(list: &[u8], name: &[u8]) -> bool {
 
 /// A Mac's default `PATH`: `/etc/paths`, in its order.
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The variables this runtime set for the host frameworks in this process, as
+/// `NAME=VALUE`. They describe this guest, so a child must not inherit them.
+static HOST_ONLY: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+
+/// Set `name` for the host frameworks in this process, unless the user has.
+pub fn set_host_only(name: &str, value: &str) {
+    if std::env::var_os(name).is_some() {
+        return;
+    }
+    let Ok(entry) = CString::new(format!("{name}={value}")) else {
+        return;
+    };
+    // SAFETY: called from start-up, before any of the guest's code runs, and
+    // macOS's `setenv` takes the lock its `getenv` does.
+    unsafe { std::env::set_var(name, value) };
+    HOST_ONLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(entry);
+}
+
+/// Whether `entry` is one [`set_host_only`] added.
+pub fn is_host_only(entry: &CStr) -> bool {
+    HOST_ONLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|ours| ours.as_c_str() == entry)
+}
 
 /// How a parent guest's block reaches a child it execs: the count here, and
 /// each entry as `ROSEMARY_GUEST_ENVIRON_<n>`.
@@ -181,7 +269,7 @@ pub fn is_hand_off(name: &[u8]) -> bool {
 /// `su -`'s `HOME=/var/root`, `env -i`'s nothing at all - is what its child
 /// must start with.
 fn handed_off() -> Option<Vec<Vec<u8>>> {
-    use std::os::unix::ffi::OsStringExt;
+    use libc::os::ffi::OsStringExt;
     let count: usize = std::env::var(HAND_OFF_COUNT).ok()?.parse().ok()?;
     Some(
         (0..count)
@@ -212,13 +300,14 @@ pub unsafe fn hand_off(envp: *const *const c_char) -> Vec<CString> {
 
 /// The guest's value for a [`BASELINE`] name.
 ///
-/// In identity mode that is this host's, if it has one: with no prefix the
-/// guest's paths are this host's, and correcting them would only make them
-/// wrong.
+/// In identity mode that is this host's, if it has one: the guest's paths are
+/// this host's, and correcting them would only make them wrong. With no prefix
+/// on a host whose paths are not, it is the host's in the guest's spelling.
 pub(crate) fn guest_value(name: &str) -> Option<std::ffi::OsString> {
-    if prefix::ns::current().is_none() {
+    if prefix::ns::table().is_identity() {
         return std::env::var_os(name);
     }
+    let rooted = prefix::ns::current().is_some();
     let value = match name {
         // Where the guest's files go.
         "HOME" => prefix::ns::home().to_string(),
@@ -232,9 +321,21 @@ pub(crate) fn guest_value(name: &str) -> Option<std::ffi::OsString> {
         }
         // Darwin's is per-session and ends in a separator, which a program that
         // concatenates rather than joining depends on.
-        "TMPDIR" => "/tmp/".to_string(),
+        "TMPDIR" if rooted => "/tmp/".to_string(),
+        "TMPDIR" => {
+            let host = prefix::ns::to_guest(&libc::os::fs::temp_dir())?;
+            format!("{}/", host.display())
+        }
         // Directories in the guest's namespace, not this machine's.
-        "PATH" => DEFAULT_PATH.to_string(),
+        "PATH" if rooted => DEFAULT_PATH.to_string(),
+        "PATH" => std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter_map(|directory| {
+                prefix::ns::to_guest(&directory)?
+                    .to_str()
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(":"),
         // A shell sets this to the directory it started the program in. It is
         // the same directory `getcwd` reports, so it gets the same spelling.
         "PWD" => prefix::ns::to_guest(&std::env::current_dir().ok()?)?
@@ -276,13 +377,13 @@ fn publish(entries: &[*mut c_char]) {
     let mut vector = entries.to_vec();
     vector.push(std::ptr::null_mut());
     let leaked = Box::leak(vector.into_boxed_slice());
-    ENVIRON.store(leaked.as_mut_ptr(), Ordering::Release);
+    variable().store(leaked.as_mut_ptr(), Ordering::Release);
 }
 
 /// Read the live block while the environment lock is held.
 fn pointers() -> Vec<*mut c_char> {
     let mut entries = Vec::new();
-    let mut at = ENVIRON.load(Ordering::Acquire);
+    let mut at = variable().load(Ordering::Acquire);
     if !at.is_null() {
         // SAFETY: the published block, including guest replacements, must be
         // null-terminated and live until the next environment mutation.
@@ -300,7 +401,33 @@ fn pointers() -> Vec<*mut c_char> {
 pub fn environ_slot() -> *mut *mut *mut c_char {
     // Built now if it has not been, so that the address is of a live block.
     drop(block());
-    std::ptr::addr_of!(ENVIRON) as *mut *mut *mut c_char
+    variable().as_ptr()
+}
+
+/// Move the environment into `slot`, the `environ` a `crt1`-linked executable
+/// defines for itself and names in its `__program_vars`.
+///
+/// dyld does this before the first initializer: such an executable's `start`
+/// and its flat-namespace importers read that variable, not libSystem's, and
+/// `_NSGetEnviron` answers with it from then on.
+///
+/// # Safety
+///
+/// `slot` is an aligned, writable `char **` that lives as long as the process.
+pub unsafe fn adopt_program_variable(slot: *mut *mut *mut c_char) {
+    #[cfg(target_os = "macos")]
+    if !crate::libc_backend::using_builtin() {
+        // FIXME (ACCURACY): the host libc keeps answering with its own
+        // variable, so the guest's later writes to this one go unseen by it.
+        // SAFETY: the caller's promise, and the host's process-lifetime slot.
+        unsafe { *slot = *libc::_NSGetEnviron() };
+        return;
+    }
+    let _guard = block();
+    // SAFETY: the caller's promise; every access to it goes through an atomic.
+    let adopted: &'static AtomicPtr<*mut c_char> = unsafe { AtomicPtr::from_ptr(slot) };
+    adopted.store(variable().load(Ordering::Acquire), Ordering::Release);
+    VARIABLE.store(std::ptr::from_ref(adopted).cast_mut(), Ordering::Release);
 }
 
 /// The slot used by the selected guest libc, including native macOS libc.
@@ -623,7 +750,7 @@ pub unsafe extern "C" fn _copyenv(env: *mut *mut c_char) -> *mut *mut c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "getenv" => getenv,
         "setenv" => setenv,
         "unsetenv" => unsetenv,
@@ -631,6 +758,8 @@ exports::exports! {
         "_setenvp" => _setenvp,
         "_unsetenvp" => _unsetenvp,
         "_copyenv" => _copyenv,
+        "environ_lock_np" => environ_lock_np,
+        "environ_unlock_np" => environ_unlock_np,
     }
 }
 
@@ -952,6 +1081,42 @@ mod tests {
         unsafe { unsetenv(name.as_ptr()) };
     }
 
+    /// A `crt1` executable's own `environ` holds the block once adopted, and
+    /// stays the variable both the runtime and the guest write through.
+    #[test]
+    fn an_adopted_program_variable_holds_the_environment() {
+        if !crate::libc_backend::using_builtin() {
+            return;
+        }
+        let before = unique("BEFORE_ADOPTION");
+        let after = unique("AFTER_ADOPTION");
+        // SAFETY: NUL-terminated strings this test owns.
+        unsafe { assert_eq!(setenv(before.as_ptr(), c"1".as_ptr(), 1), 0) };
+        let slot: &'static mut *mut *mut c_char = Box::leak(Box::new(std::ptr::null_mut()));
+        let slot: *mut *mut *mut c_char = slot;
+        // SAFETY: a leaked, aligned `char **`.
+        unsafe { adopt_program_variable(slot) };
+        assert_eq!(environ_slot(), slot);
+        // SAFETY: the adopted slot holds a live, null-terminated block.
+        unsafe {
+            assert!(
+                !(*slot).is_null(),
+                "the executable's `environ` is still null"
+            );
+            assert!(!getenv(before.as_ptr()).is_null());
+            assert_eq!(setenv(after.as_ptr(), c"2".as_ptr(), 1), 0);
+            let seen = vector_entries(*slot)
+                .iter()
+                .any(|&e| CStr::from_ptr(e).to_bytes().starts_with(after.to_bytes()));
+            assert!(
+                seen,
+                "a later setenv did not reach the executable's `environ`"
+            );
+            unsetenv(before.as_ptr());
+            unsetenv(after.as_ptr());
+        }
+    }
+
     /// The child of a rewritten `exec` gets the guest's block entry by entry,
     /// including a value with a newline and an empty block.
     #[test]
@@ -1000,5 +1165,26 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    /// `environ_lock_np` holds the lock `setenv` takes until it is unlocked.
+    #[test]
+    fn environ_lock_np_holds_off_other_threads() {
+        let name = unique("ENVIRON_LOCK");
+        environ_lock_np();
+        let setter = {
+            let name = name.clone();
+            std::thread::spawn(move || {
+                // SAFETY: NUL-terminated strings.
+                unsafe { setenv(name.as_ptr(), c"set".as_ptr(), 1) }
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!setter.is_finished(), "setenv waits for the lock");
+        environ_unlock_np();
+        assert_eq!(setter.join().unwrap(), 0);
+        // SAFETY: a NUL-terminated name.
+        let value = unsafe { getenv(name.as_ptr()) };
+        assert_eq!(unsafe { CStr::from_ptr(value) }, c"set");
     }
 }

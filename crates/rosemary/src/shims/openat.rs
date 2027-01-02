@@ -1,10 +1,9 @@
+#[cfg(target_os = "macos")]
+use darwin::ipcname;
 use machish::resolve::SyntheticDylib;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{GuestMemory, Result};
-
-use super::set_int_return;
+use crate::guest::GuestContext;
 
 /// `int open(const char *path, int flags, unsigned mode)`, as the guest's own `open`
 /// with the ellipsis spelled out.
@@ -131,6 +130,18 @@ pub unsafe extern "C" fn sem_open_with_mode(
     let Some(host_oflag) = host_flags(oflag) else {
         return DARWIN_SEM_FAILED;
     };
+    // SAFETY: the caller's string.
+    #[cfg(target_os = "macos")]
+    let host_name = unsafe { ipcname::host_name(name, ipcname::SEMAPHORE_NAME_MAX) };
+    #[cfg(target_os = "macos")]
+    let name = ipcname::pointer(&host_name);
+    // SAFETY: the caller's string.
+    #[cfg(not(target_os = "macos"))]
+    let Some(host_name) = (unsafe { darwin::shm::host_name(name) }) else {
+        return DARWIN_SEM_FAILED;
+    };
+    #[cfg(not(target_os = "macos"))]
+    let name = host_name.as_ptr();
     // Decided by the guest's flags; made with the host's.
     let sem = match darwin::fcntl::creates(oflag) {
         // SAFETY: the caller's guarantee, above. The mode is narrowed to the
@@ -152,6 +163,28 @@ pub unsafe extern "C" fn sem_open_with_mode(
         true => DARWIN_SEM_FAILED,
         false => sem,
     }
+}
+
+/// `int shm_open(const char *name, int oflag, mode_t mode)`, with the ellipsis
+/// spelled out.
+///
+/// # Safety
+///
+/// As [`sem_open_with_mode`].
+#[cfg(target_os = "macos")]
+pub unsafe extern "C" fn shm_open_with_mode(
+    name: *const libc::c_char,
+    oflag: libc::c_int,
+    mode: libc::c_uint,
+) -> libc::c_int {
+    // SAFETY: the caller's string.
+    let name = unsafe { ipcname::host_name(name, ipcname::SHARED_MEMORY_NAME_MAX) };
+    let mode = match darwin::fcntl::creates(oflag) {
+        true => mode as libc::mode_t,
+        false => 0,
+    };
+    // SAFETY: a NUL-terminated name or null, which the kernel refuses.
+    unsafe { libc::shm_open(ipcname::pointer(&name), oflag, mode as libc::c_uint) }
 }
 
 /// Darwin's `SEM_FAILED`, which is `(sem_t *)-1` where glibc's is null.
@@ -184,6 +217,35 @@ unsafe extern "C" fn native_openat(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" fn native_sem_open(
+    name: *const libc::c_char,
+    flags: i32,
+    mut args: ...
+) -> *mut libc::sem_t {
+    let (mode, value) = if darwin::fcntl::creates(flags) {
+        unsafe {
+            (
+                args.next_arg::<libc::c_uint>(),
+                args.next_arg::<libc::c_uint>(),
+            )
+        }
+    } else {
+        (0, 0)
+    };
+    unsafe { sem_open_with_mode(name, flags, mode, value) }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe extern "C" fn native_shm_open(name: *const libc::c_char, flags: i32, mut args: ...) -> i32 {
+    let mode = if darwin::fcntl::creates(flags) {
+        unsafe { args.next_arg::<libc::c_uint>() }
+    } else {
+        0
+    };
+    unsafe { shm_open_with_mode(name, flags, mode) }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe extern "C" fn native_fcntl(fd: i32, command: i32, mut args: ...) -> i32 {
     let arg = if !takes_third_argument(command) || matches!(command, 63 | 74 | 77 | 85 | 107) {
         0
@@ -212,10 +274,17 @@ darwin::stack_args! {
     native_shm_open = shm_open, 2, 1;
 }
 
-/// Claim `_open`, `_openat`, `_sem_open` and, natively on an AAPCS64 host,
-/// `_shm_open` for this module's wrappers.
+/// Claim `_open`, `_openat`, `_sem_open` and, on macOS or natively on an
+/// AAPCS64 host, `_shm_open` for this module's wrappers.
 pub(crate) fn provide(lib: &mut SyntheticDylib) {
-    for name in ["open", "openat", "sem_open", "shm_open", "fcntl"] {
+    for name in [
+        "open",
+        "openat",
+        "sem_open",
+        "shm_open",
+        "fcntl",
+        "sandbox_check",
+    ] {
         // The fcntl wrapper only exists for Apple arm64's variadic ABI.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let skip = name == "fcntl" && !crate::trampoline::running_natively();
@@ -242,7 +311,9 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
         return match name {
             "open" => Some(native_open as *const () as u64),
             "openat" => Some(native_openat as *const () as u64),
-            "sem_open" => Some(libc::sem_open as *const () as u64),
+            "sem_open" => Some(native_sem_open as *const () as u64),
+            "shm_open" => Some(native_shm_open as *const () as u64),
+            "sandbox_check" => Some(darwin::sandbox::native_sandbox_check as *const () as u64),
             "fcntl" if !darwin::libc_backend::using_builtin() => {
                 Some(libc::fcntl as *const () as u64)
             }
@@ -266,16 +337,18 @@ pub(crate) fn host_substitute(name: &str) -> Option<u64> {
         "open" => Some(open_with_mode as *const () as u64),
         "openat" => Some(openat_with_mode as *const () as u64),
         "sem_open" => Some(sem_open_with_mode as *const () as u64),
+        #[cfg(target_os = "macos")]
+        "shm_open" => Some(shm_open_with_mode as *const () as u64),
         _ => None,
     }
 }
 
 /// `int fcntl(int fd, int cmd, ...)`
-pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let fd = ctx.rdi as i32;
-    let cmd = ctx.rsi as i32;
+pub fn fcntl(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    let fd = ctx.arg(0) as i32;
+    let cmd = ctx.arg(1) as i32;
     let arg = if takes_third_argument(cmd) {
-        ctx.rdx
+        ctx.variadic_arg(2, 2, symbol, mem)?
     } else {
         0
     };
@@ -285,7 +358,7 @@ pub fn fcntl(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemor
     // take no third argument are passed a zero rather than whatever the guest
     // last left in `rdx`, which is the same care `ioctl` takes for `IOC_VOID`.
     let rc = unsafe { host_fcntl(fd, cmd, arg as usize) };
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
@@ -391,8 +464,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("a temp directory");
         let path = dir.join("existing");
         std::fs::write(&path, b"x").expect("a file to open");
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .expect("a mode of its own");
+        libc::os::fs::set_mode(&path, 0o600).expect("a mode of its own");
         let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
 
         // SAFETY: as above; the third argument is the stale register this shim
@@ -402,7 +474,7 @@ mod tests {
         // SAFETY: a descriptor this test just opened.
         unsafe { libc::close(fd) };
 
-        assert_eq!(permissions(&path), 0o600);
+        assert_eq!(permissions(&path), libc::os::fs::kept_mode(0o600, false));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -487,16 +559,35 @@ mod tests {
         }
     }
 
-    /// The point of the whole rewrite, asked of the classifier the lifter reads: each
-    /// is `Fast`, which is what makes the call an inlined one.
+    /// Darwin's names are flat, so one may hold a separator past the first.
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn both_names_classify_as_fast_imports() {
-        for name in ["_open", "_openat", "_sem_open"] {
+    fn a_semaphore_name_may_hold_a_separator() {
+        let name = format!("/rosemary/sem-test-{}", std::process::id());
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: a live name, and a semaphore this test owns.
+        unsafe {
+            let made = sem_open_with_mode(name.as_ptr(), O_CREAT | O_EXCL, 0o600, 1);
+            assert_ne!(made, DARWIN_SEM_FAILED);
+            let found = sem_open_with_mode(name.as_ptr(), 0, 0, 0);
+            assert_ne!(found, DARWIN_SEM_FAILED);
+            libc::sem_close(found);
+            libc::sem_close(made);
+            assert_eq!(darwin::namedsem::sem_unlink(name.as_ptr()), 0);
             assert_eq!(
-                crate::abi::classify(0, name),
-                crate::abi::Classification::Fast,
-                "{name} must be a fast import"
+                sem_open_with_mode(name.as_ptr(), 0, 0, 0),
+                DARWIN_SEM_FAILED
             );
+        }
+    }
+
+    /// None is a shim, and `sem_open`, which never waits, is an inlined call. The
+    /// other two can, so a signal handler may have to run during one.
+    #[test]
+    fn opens_classify_by_whether_they_can_be_interrupted() {
+        use crate::abi::Classification::{Fast, Slow};
+        for (name, expected) in [("_open", Slow), ("_openat", Slow), ("_sem_open", Fast)] {
+            assert_eq!(crate::abi::classify(0, name), expected, "{name}");
             assert!(
                 !super::super::is_shimmed(name),
                 "{name} is no longer a shim"
@@ -530,8 +621,8 @@ mod tests {
 
     /// A file's permission bits.
     fn permissions(path: &std::path::Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
+        use libc::os::fs::PermissionsExt;
+        libc::os::fs::metadata(path)
             .expect("the file exists")
             .permissions()
             .mode()

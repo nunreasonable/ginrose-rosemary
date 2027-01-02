@@ -167,7 +167,7 @@ impl Dialog {
         }
 
         let transparent = sdl3::video::is_wayland();
-        let alert = Alert {
+        let mut alert = Alert {
             message: request.message.clone(),
             informative: request.informative.clone(),
             rich_informative: request.rich_informative.clone(),
@@ -210,6 +210,10 @@ impl Dialog {
             }
             return None;
         };
+        if !transparent {
+            alert.rounded =
+                sdl3::video::round_corners(window, f64::from(theme.alert_corner_radius));
+        }
         let parent = parent();
         if modal && !parent.is_null() {
             sdl3::video::set_window_modal_for(window, parent);
@@ -369,7 +373,9 @@ impl Dialog {
                     return Outcome::Answered(answer);
                 }
             }
-            Event::WindowResized { window, .. } | Event::WindowBackingChanged { window }
+            Event::WindowResized { window, .. }
+            | Event::WindowBackingChanged { window }
+            | Event::WindowExposed { window }
                 if ours(window) =>
             {
                 self.paint();
@@ -392,10 +398,6 @@ impl Dialog {
             | Event::WindowState { window }
             | Event::WindowHitTest { window }
                 if ours(window) => {}
-            Event::Other(sdl3::video::event_type::WINDOW_EXPOSED) => {
-                self.paint();
-                return Outcome::Passed;
-            }
             Event::Other(sdl3::video::event_type::SYSTEM_THEME_CHANGED) => {
                 self.theme = theme();
                 self.paint();
@@ -442,9 +444,10 @@ fn dump(id: u32, surface: &sdl3::video::Presentation, pixels: &[u8]) {
 }
 
 /// The window a dialog is modal for: the key window, or any of the program's.
-fn parent() -> sdl3::Window {
+pub(crate) fn parent() -> sdl3::Window {
     // SDL leaves a child of a hidden window unmapped, so a program that
-    // ordered its only window out before alerting would get no dialog at all.
+    // ordered its only window out before alerting would get no dialog at all,
+    // and a Cocoa sheet on a hidden window shows the window again.
     let shown = |window: sdl3::Window| {
         !window.is_null() && sdl3::video::window_flags(window) & sdl3::video::flags::HIDDEN == 0
     };
@@ -632,7 +635,7 @@ fn modal_loop(dialog: &mut Dialog) -> (usize, bool) {
         crate::script::run();
         // Modal input restrictions do not suspend SDL surface creation or
         // completion of Metal readbacks on the video thread.
-        crate::event::service_modal_presentation();
+        crate::event::service_presentation_only();
         let scripted = MODAL.with_borrow_mut(|modal| modal.as_mut()?.1.pop_front());
         let Some(event) = scripted.or_else(|| sdl3::video::wait(50)) else {
             continue;

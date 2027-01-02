@@ -133,7 +133,7 @@ pub(super) fn signed_integer_argument(items: &[Item<'_>]) -> bool {
 }
 
 /// The items following a string key, up to the end of the descriptor.
-fn keyed<'a, 'b>(items: &'a [Item<'b>], key: &str) -> &'a [Item<'b>] {
+pub(super) fn keyed<'a, 'b>(items: &'a [Item<'b>], key: &str) -> &'a [Item<'b>] {
     items
         .iter()
         .position(|item| matches!(item, Item::Text(text) if *text == key))
@@ -148,7 +148,7 @@ pub(super) fn user_location(items: &[Item<'_>]) -> Option<u32> {
             .strip_prefix("user(locn")
             .and_then(|rest| rest.strip_suffix(')'))
             .and_then(|digits| digits.parse().ok()),
-        Item::Number(_) => None,
+        Item::Number(_) | Item::Node(_) => None,
     })
 }
 
@@ -188,6 +188,7 @@ pub(super) fn builtin(tag: &str) -> Option<Builtin> {
         "air.sample_id" => Builtin::SampleId,
         "air.sample_mask" => Builtin::SampleMask,
         "air.depth" => Builtin::Depth,
+        "air.stencil" => Builtin::Stencil,
         "air.render_target_array_index" => Builtin::RenderTargetArrayIndex,
         "air.viewport_array_index" => Builtin::ViewportArrayIndex,
         "air.thread_position_in_grid" => Builtin::ThreadPositionInGrid,
@@ -273,6 +274,12 @@ pub(super) fn output_binding(
             Some(Item::Number(index)) => Ok(StageBinding::RenderTarget {
                 index: u32::try_from(*index)
                     .map_err(|_| semantic("AIR render target index does not fit in 32 bits"))?,
+                source: match items.get(2) {
+                    Some(Item::Number(source)) => u32::try_from(*source).map_err(|_| {
+                        semantic("AIR render target source does not fit in 32 bits")
+                    })?,
+                    _ => 0,
+                },
             }),
             _ => Err(semantic("AIR render target has no index")),
         },

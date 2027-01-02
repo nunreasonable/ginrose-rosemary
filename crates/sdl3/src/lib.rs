@@ -3,8 +3,12 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
+mod cocoa;
 pub mod compositor;
 pub mod desktop;
+#[cfg(not(windows))]
+mod glx;
 #[cfg(any(test, feature = "test-support"))]
 pub mod isolated;
 pub mod keycodes;
@@ -12,8 +16,12 @@ pub mod mouse;
 pub mod pointer;
 pub mod tray;
 pub mod wayland;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub mod wayland_mask;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod wayland_overlay;
+#[cfg(windows)]
+mod wgl;
 pub mod x11_mask;
 
 pub mod init {
@@ -21,6 +29,14 @@ pub mod init {
     pub const AUDIO: u32 = 0x0000_0010;
     pub const JOYSTICK: u32 = 0x0000_0200;
     pub const GAMEPAD: u32 = 0x0000_2000;
+}
+
+/// SDL's own function `name`, for C code built against SDL's headers that
+/// cannot go through this crate's wrappers.
+pub fn symbol(name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: a handle from `dlopen` and a NUL-terminated name.
+    let found = unsafe { libc::dlsym(library()?, name.as_ptr()) };
+    (!found.is_null()).then_some(found)
 }
 
 /// Open a URL with the desktop's registered handler.
@@ -235,8 +251,9 @@ struct Api {
     SDL_GetGamepads: Option<unsafe extern "C" fn(*mut c_int) -> *mut JoystickId>,
     SDL_OpenGamepad: Option<unsafe extern "C" fn(JoystickId) -> Gamepad>,
     SDL_CloseGamepad: Option<unsafe extern "C" fn(Gamepad)>,
-    SDL_GetGamepadName: Option<unsafe extern "C" fn(Gamepad) -> *const c_char>,
-    SDL_GetGamepadVendor: Option<unsafe extern "C" fn(Gamepad) -> u16>,
+    SDL_GetGamepadNameForID: Option<unsafe extern "C" fn(JoystickId) -> *const c_char>,
+    SDL_GetGamepadVendorForID: Option<unsafe extern "C" fn(JoystickId) -> u16>,
+    SDL_GetRealGamepadTypeForID: Option<unsafe extern "C" fn(JoystickId) -> c_int>,
     SDL_GetGamepadProperties: Option<unsafe extern "C" fn(Gamepad) -> PropertiesId>,
     SDL_GetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetGamepadAxis: Option<unsafe extern "C" fn(Gamepad, c_int) -> i16>,
@@ -250,8 +267,10 @@ struct Api {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SDL_Metal_GetLayer: Option<unsafe extern "C" fn(*mut c_void) -> *mut c_void>,
     SDL_CreateWindow: Option<unsafe extern "C" fn(*const c_char, c_int, c_int, u64) -> Window>,
-    SDL_CreatePopupWindow:
-        Option<unsafe extern "C" fn(Window, c_int, c_int, c_int, c_int, u64) -> Window>,
+    SDL_IsMainThread: Option<unsafe extern "C" fn() -> bool>,
+    SDL_RunOnMainThread:
+        Option<unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void), *mut c_void, bool) -> bool>,
+    SDL_CreateWindowWithProperties: Option<unsafe extern "C" fn(PropertiesId) -> Window>,
     SDL_GetWindowParent: Option<unsafe extern "C" fn(Window) -> Window>,
     SDL_DestroyWindow: Option<unsafe extern "C" fn(Window)>,
     SDL_SetWindowTitle: Option<unsafe extern "C" fn(Window, *const c_char) -> bool>,
@@ -260,6 +279,9 @@ struct Api {
     SDL_SetWindowSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_GetWindowSizeInPixels: Option<unsafe extern "C" fn(Window, *mut c_int, *mut c_int) -> bool>,
     SDL_GetWindowPosition: Option<unsafe extern "C" fn(Window, *mut c_int, *mut c_int) -> bool>,
+    SDL_GetWindowBordersSize: Option<
+        unsafe extern "C" fn(Window, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> bool,
+    >,
     SDL_SetWindowPosition: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowOpacity: Option<unsafe extern "C" fn(Window, f32) -> bool>,
     SDL_GetWindowOpacity: Option<unsafe extern "C" fn(Window) -> f32>,
@@ -274,6 +296,7 @@ struct Api {
     SDL_MinimizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_MaximizeWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_RestoreWindow: Option<unsafe extern "C" fn(Window) -> bool>,
+    SDL_SyncWindow: Option<unsafe extern "C" fn(Window) -> bool>,
     SDL_SetWindowMinimumSize: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_ShowWindowSystemMenu: Option<unsafe extern "C" fn(Window, c_int, c_int) -> bool>,
     SDL_SetWindowHitTest:
@@ -313,6 +336,7 @@ struct Api {
     SDL_GL_SetAttribute: Option<unsafe extern "C" fn(c_int, c_int) -> bool>,
     SDL_GL_ResetAttributes: Option<unsafe extern "C" fn()>,
     SDL_GL_SetSwapInterval: Option<unsafe extern "C" fn(c_int) -> bool>,
+    SDL_GL_GetSwapInterval: Option<unsafe extern "C" fn(*mut c_int) -> bool>,
     SDL_GL_GetProcAddress: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
     SDL_GL_ExtensionSupported: Option<unsafe extern "C" fn(*const c_char) -> bool>,
 
@@ -320,6 +344,7 @@ struct Api {
     /// see [`video::egl`]. Absent on an SDL whose GL is not EGL-backed.
     SDL_EGL_GetCurrentDisplay: Option<unsafe extern "C" fn() -> *mut c_void>,
     SDL_EGL_GetCurrentConfig: Option<unsafe extern "C" fn() -> *mut c_void>,
+    SDL_EGL_GetWindowSurface: Option<unsafe extern "C" fn(Window) -> *mut c_void>,
     SDL_EGL_GetProcAddress: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
 
     SDL_GetPrimaryDisplay: Option<unsafe extern "C" fn() -> u32>,
@@ -334,7 +359,6 @@ struct Api {
     SDL_GetFullscreenDisplayModes:
         Option<unsafe extern "C" fn(u32, *mut c_int) -> *mut *mut DisplayMode>,
 
-    SDL_PollEvent: Option<unsafe extern "C" fn(*mut Event) -> bool>,
     SDL_WaitEventTimeout: Option<unsafe extern "C" fn(*mut Event, i32) -> bool>,
     SDL_PushEvent: Option<unsafe extern "C" fn(*mut Event) -> bool>,
     SDL_PeepEvents: Option<unsafe extern "C" fn(*mut Event, c_int, c_int, u32, u32) -> c_int>,
@@ -359,6 +383,7 @@ struct Api {
     SDL_SetWindowMouseRect: Option<unsafe extern "C" fn(Window, *const Rect) -> bool>,
     SDL_GetWindowMouseRect: Option<unsafe extern "C" fn(Window) -> *const Rect>,
     SDL_GetModState: Option<unsafe extern "C" fn() -> u16>,
+    SDL_GetKeyboardState: Option<unsafe extern "C" fn(*mut c_int) -> *const bool>,
     SDL_GetKeyFromScancode: Option<unsafe extern "C" fn(u32, u16, bool) -> u32>,
     SDL_SetHint: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> bool>,
     SDL_GetHint: Option<unsafe extern "C" fn(*const c_char) -> *const c_char>,
@@ -366,6 +391,13 @@ struct Api {
     SDL_GetSystemTheme: Option<unsafe extern "C" fn() -> c_int>,
     SDL_GetCurrentVideoDriver: Option<unsafe extern "C" fn() -> *const c_char>,
     SDL_GetWindowProperties: Option<unsafe extern "C" fn(Window) -> PropertiesId>,
+    SDL_GetGlobalProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_CreateProperties: Option<unsafe extern "C" fn() -> PropertiesId>,
+    SDL_DestroyProperties: Option<unsafe extern "C" fn(PropertiesId)>,
+    SDL_SetPointerProperty:
+        Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> bool>,
+    SDL_SetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> bool>,
+    SDL_SetBooleanProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, bool) -> bool>,
     SDL_GetNumberProperty: Option<unsafe extern "C" fn(PropertiesId, *const c_char, i64) -> i64>,
     SDL_GetPointerProperty:
         Option<unsafe extern "C" fn(PropertiesId, *const c_char, *mut c_void) -> *mut c_void>,
@@ -404,6 +436,8 @@ fn library() -> Option<*mut c_void> {
     static HANDLE: OnceLock<usize> = OnceLock::new();
     let handle = *HANDLE.get_or_init(|| {
         for name in [
+            #[cfg(windows)]
+            c"SDL3.dll",
             c"libSDL3.so.0",
             c"libSDL3.so",
             c"libSDL3.0.dylib",
@@ -496,8 +530,9 @@ fn api() -> Option<&'static Api> {
             SDL_GetGamepads,
             SDL_OpenGamepad,
             SDL_CloseGamepad,
-            SDL_GetGamepadName,
-            SDL_GetGamepadVendor,
+            SDL_GetGamepadNameForID,
+            SDL_GetGamepadVendorForID,
+            SDL_GetRealGamepadTypeForID,
             SDL_GetGamepadProperties,
             SDL_GetBooleanProperty,
             SDL_GetGamepadAxis,
@@ -507,7 +542,7 @@ fn api() -> Option<&'static Api> {
             SDL_Metal_DestroyView,
             SDL_Metal_GetLayer,
             SDL_CreateWindow,
-            SDL_CreatePopupWindow,
+            SDL_CreateWindowWithProperties,
             SDL_GetWindowParent,
             SDL_DestroyWindow,
             SDL_SetWindowTitle,
@@ -516,6 +551,7 @@ fn api() -> Option<&'static Api> {
             SDL_SetWindowSize,
             SDL_GetWindowSizeInPixels,
             SDL_GetWindowPosition,
+            SDL_GetWindowBordersSize,
             SDL_SetWindowPosition,
             SDL_SetWindowOpacity,
             SDL_GetWindowOpacity,
@@ -530,6 +566,7 @@ fn api() -> Option<&'static Api> {
             SDL_MinimizeWindow,
             SDL_MaximizeWindow,
             SDL_RestoreWindow,
+            SDL_SyncWindow,
             SDL_SetWindowMinimumSize,
             SDL_ShowWindowSystemMenu,
             SDL_SetWindowHitTest,
@@ -553,6 +590,8 @@ fn api() -> Option<&'static Api> {
             SDL_Vulkan_DestroySurface,
             SDL_GL_LoadLibrary,
             SDL_GL_CreateContext,
+            SDL_IsMainThread,
+            SDL_RunOnMainThread,
             SDL_GL_DestroyContext,
             SDL_GL_MakeCurrent,
             SDL_GL_GetCurrentContext,
@@ -561,10 +600,12 @@ fn api() -> Option<&'static Api> {
             SDL_GL_SetAttribute,
             SDL_GL_ResetAttributes,
             SDL_GL_SetSwapInterval,
+            SDL_GL_GetSwapInterval,
             SDL_GL_GetProcAddress,
             SDL_GL_ExtensionSupported,
             SDL_EGL_GetCurrentDisplay,
             SDL_EGL_GetCurrentConfig,
+            SDL_EGL_GetWindowSurface,
             SDL_EGL_GetProcAddress,
             SDL_GetPrimaryDisplay,
             SDL_GetDisplays,
@@ -576,7 +617,6 @@ fn api() -> Option<&'static Api> {
             SDL_GetDisplayForWindow,
             SDL_GetDisplayName,
             SDL_GetFullscreenDisplayModes,
-            SDL_PollEvent,
             SDL_WaitEventTimeout,
             SDL_PushEvent,
             SDL_PeepEvents,
@@ -601,6 +641,7 @@ fn api() -> Option<&'static Api> {
             SDL_SetWindowMouseRect,
             SDL_GetWindowMouseRect,
             SDL_GetModState,
+            SDL_GetKeyboardState,
             SDL_GetKeyFromScancode,
             SDL_SetHint,
             SDL_GetHint,
@@ -608,6 +649,12 @@ fn api() -> Option<&'static Api> {
             SDL_GetSystemTheme,
             SDL_GetCurrentVideoDriver,
             SDL_GetWindowProperties,
+            SDL_GetGlobalProperties,
+            SDL_CreateProperties,
+            SDL_DestroyProperties,
+            SDL_SetPointerProperty,
+            SDL_SetNumberProperty,
+            SDL_SetBooleanProperty,
             SDL_GetNumberProperty,
             SDL_GetPointerProperty,
             SDL_OpenAudioDeviceStream,
@@ -635,7 +682,10 @@ pub fn available() -> bool {
 }
 
 pub fn refusal() -> &'static str {
-    "this host has no SDL3: install it from your package manager"
+    match cfg!(windows) {
+        true => "this host has no SDL3: put SDL3.dll beside rosemary.exe",
+        false => "this host has no SDL3: install it from your package manager",
+    }
 }
 
 /// SDL's last error, for a diagnostic.
@@ -768,7 +818,7 @@ pub fn pump() {
     }
     if let Some(pump) = api().and_then(|a| a.SDL_PumpEvents) {
         // Dispatching configure and frame events can commit a window.
-        let _commits = crate::compositor::guard();
+        let _commits = crate::compositor::pump_guard();
         // SAFETY: takes nothing, and this is a thread allowed to service the
         // queue.
         unsafe { pump() };
@@ -937,18 +987,48 @@ macro_rules! getter {
     };
 }
 
-getter!(/// The USB vendor id, or zero for a device that reports none.
-    vendor, SDL_GetJoystickVendor, u16, 0);
-getter!(/// The USB product id.
-    product, SDL_GetJoystickProduct, u16, 0);
-getter!(/// The device's version, which is the third word of a HID GUID.
-    version, SDL_GetJoystickProductVersion, u16, 0);
-getter!(/// How many axes it has.
-    axes, SDL_GetNumJoystickAxes, c_int, 0);
-getter!(/// How many buttons it has.
-    buttons, SDL_GetNumJoystickButtons, c_int, 0);
-getter!(/// How many hats it has.
-    hats, SDL_GetNumJoystickHats, c_int, 0);
+getter!(
+    /// The USB vendor id, or zero for a device that reports none.
+    vendor,
+    SDL_GetJoystickVendor,
+    u16,
+    0
+);
+getter!(
+    /// The USB product id.
+    product,
+    SDL_GetJoystickProduct,
+    u16,
+    0
+);
+getter!(
+    /// The device's version, which is the third word of a HID GUID.
+    version,
+    SDL_GetJoystickProductVersion,
+    u16,
+    0
+);
+getter!(
+    /// How many axes it has.
+    axes,
+    SDL_GetNumJoystickAxes,
+    c_int,
+    0
+);
+getter!(
+    /// How many buttons it has.
+    buttons,
+    SDL_GetNumJoystickButtons,
+    c_int,
+    0
+);
+getter!(
+    /// How many hats it has.
+    hats,
+    SDL_GetNumJoystickHats,
+    c_int,
+    0
+);
 
 /// One axis, in SDL's own `-32768..32767`.
 ///
@@ -1116,35 +1196,56 @@ pub unsafe fn close_gamepad(gamepad: Gamepad) {
     }
 }
 
-/// A gamepad's display name, or empty.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_name(gamepad: Gamepad) -> String {
-    let Some(get) = api().and_then(|a| a.SDL_GetGamepadName) else {
-        return String::new();
-    };
-    // SAFETY: the caller's obligation; SDL owns the NUL-terminated string.
-    let text = unsafe { get(gamepad) };
-    if text.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    }
+/// SDL's `SDL_GamepadType`: the hardware family a gamepad belongs to.
+pub mod gamepad_type {
+    pub const UNKNOWN: i32 = 0;
+    pub const STANDARD: i32 = 1;
+    pub const XBOX360: i32 = 2;
+    pub const XBOXONE: i32 = 3;
+    pub const PS3: i32 = 4;
+    pub const PS4: i32 = 5;
+    pub const PS5: i32 = 6;
+    pub const NINTENDO_SWITCH_PRO: i32 = 7;
+    pub const NINTENDO_SWITCH_JOYCON_LEFT: i32 = 8;
+    pub const NINTENDO_SWITCH_JOYCON_RIGHT: i32 = 9;
+    pub const NINTENDO_SWITCH_JOYCON_PAIR: i32 = 10;
+    pub const GAMECUBE: i32 = 11;
 }
 
-/// A gamepad's USB vendor id, or zero when SDL does not know it.
-///
-/// # Safety
-///
-/// As [`close_gamepad`].
-pub unsafe fn gamepad_vendor(gamepad: Gamepad) -> u16 {
-    match api().and_then(|a| a.SDL_GetGamepadVendor) {
-        Some(get) => unsafe { get(gamepad) },
-        None => 0,
+/// What SDL knows about an attached gamepad without opening it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GamepadIdentity {
+    pub name: String,
+    pub vendor: u16,
+    /// The [`gamepad_type`] of the hardware, ignoring any mapping override.
+    pub real_type: i32,
+}
+
+/// Identify `id`, one of [`gamepads`], without opening it.
+pub fn gamepad_identity(id: JoystickId) -> GamepadIdentity {
+    let api = api();
+    let name = api
+        .and_then(|a| a.SDL_GetGamepadNameForID)
+        // SAFETY: SDL accepts any instance id and owns the returned string.
+        .map(|get| unsafe { get(id) })
+        .filter(|text| !text.is_null())
+        .map(|text| {
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    // SAFETY: both accept any instance id and answer zero for an unknown one.
+    let vendor = api
+        .and_then(|a| a.SDL_GetGamepadVendorForID)
+        .map_or(0, |get| unsafe { get(id) });
+    let real_type = api
+        .and_then(|a| a.SDL_GetRealGamepadTypeForID)
+        .map_or(gamepad_type::UNKNOWN, |get| unsafe { get(id) });
+    GamepadIdentity {
+        name,
+        vendor,
+        real_type,
     }
 }
 
@@ -1233,9 +1334,174 @@ pub unsafe fn gamepad_button(gamepad: Gamepad, button: c_int) -> bool {
     }
 }
 
-/// The desktop clipboard, as UTF-8 text.
+/// The desktop clipboard: any MIME type to write, UTF-8 text to read.
 pub mod clipboard {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub const TEXT: &str = "text/plain;charset=utf-8";
+    /// [`TEXT`] and the other names X11 and Wayland programs ask for it by, as
+    /// `SDL_SetClipboardText` offers them.
+    const TEXT_NAMES: [&str; 5] = [TEXT, "text/plain", "UTF8_STRING", "TEXT", "STRING"];
+
+    type Read = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+
+    /// The current offer's serial and `read`. SDL gets the serial as `userdata`,
+    /// so that a callback for a replaced offer finds nothing, not a freed one.
+    static OFFER: Mutex<Option<(usize, Arc<Read>)>> = Mutex::new(None);
+
+    thread_local! {
+        static SERVING: Cell<bool> = const { Cell::new(false) };
+        /// Set while reading the desktop clipboard, to refuse our own offer.
+        /// Another thread can make one after the caller checked [`owned`], and
+        /// its `read` may need a lock the caller holds.
+        static READING: Cell<bool> = const { Cell::new(false) };
+        /// The bytes last handed to SDL, which copies them once the callback
+        /// returns.
+        static SERVED: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// Whether the desktop still holds this process's [`offer`].
+    pub fn owned() -> bool {
+        OFFER.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Whether this thread is inside an offer's `read`. SDL is using the offer
+    /// then, so it must not be replaced.
+    pub fn serving() -> bool {
+        SERVING.get()
+    }
+
+    fn within<T>(flag: &'static std::thread::LocalKey<Cell<bool>>, call: impl FnOnce() -> T) -> T {
+        let outer = flag.replace(true);
+        let done = call();
+        flag.set(outer);
+        done
+    }
+
+    /// Runs on the thread that offers, or that services SDL's events when
+    /// another program pastes.
+    unsafe extern "C" fn data(
+        serial: *mut c_void,
+        mime: *const c_char,
+        size: *mut usize,
+    ) -> *const c_void {
+        // SAFETY: SDL passes a writable size and one of the offered types.
+        let mime = unsafe {
+            *size = 0;
+            CStr::from_ptr(mime)
+        };
+        let offer = OFFER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let offer = offer.filter(|(current, _)| *current == serial as usize && !READING.get());
+        let (Some((_, read)), Ok(mime)) = (offer, mime.to_str()) else {
+            return std::ptr::null();
+        };
+        // A guest callback behind `read` may wait for a thread that presents.
+        let bytes = crate::compositor::outside_pump(|| within(&SERVING, || read(mime)));
+        let Some(mut bytes) = bytes else {
+            return std::ptr::null();
+        };
+        // SAFETY: as above.
+        unsafe { *size = bytes.len() };
+        // SDL's Cocoa and X11 backends read some types as a C string.
+        bytes.push(0);
+        let served = bytes.as_ptr().cast();
+        SERVED.set(bytes);
+        served
+    }
+
+    extern "C" fn cleanup(serial: *mut c_void) {
+        let mut offer = OFFER.lock().unwrap_or_else(|e| e.into_inner());
+        offer.take_if(|(current, _)| *current == serial as usize);
+    }
+
+    /// Offer `types` to other programs. `read` answers for one of them when it
+    /// is pasted.
+    // FIXME (ACCURACY): SDL's Windows backend, and Cocoa's for `text/uri-list`,
+    // call `read` during this call, so a promise is kept when it is copied.
+    // FIXME (ACCURACY): SDL's Windows backend takes the first `text/` type for
+    // plain text, so HTML offered without text is pasted as its markup.
+    pub fn offer(
+        types: &[&str],
+        read: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> bool {
+        type Set = unsafe extern "C" fn(
+            unsafe extern "C" fn(*mut c_void, *const c_char, *mut usize) -> *const c_void,
+            extern "C" fn(*mut c_void),
+            *mut c_void,
+            *const *const c_char,
+            usize,
+        ) -> bool;
+        static SERIAL: AtomicUsize = AtomicUsize::new(1);
+
+        let has_text = types.contains(&TEXT);
+        // FIXME (ACCURACY): the virtual desktop's protocol carries only text,
+        // and carries it now rather than when it is pasted.
+        if crate::desktop::active() {
+            return has_text
+                && within(&SERVING, || read(TEXT))
+                    .is_some_and(|text| !text.is_empty() && set_text(&text));
+        }
+        // Backends that keep one text type take the first.
+        let text: &[&str] = if has_text { &TEXT_NAMES } else { &[] };
+        let others = types.iter().filter(|ty| !text.contains(ty));
+        let names = text.iter().chain(others).map(|name| CString::new(*name));
+        let Ok(names) = names.collect::<Result<Vec<_>, _>>() else {
+            return false;
+        };
+        let list: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        // SAFETY: SDL3 declares this exact prototype.
+        let Some(set) =
+            library().and_then(|handle| unsafe { entry::<Set>(handle, "SDL_SetClipboardData") })
+        else {
+            return false;
+        };
+        let read = move |mime: &str| read(if text.contains(&mime) { TEXT } else { mime });
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        *OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some((serial, Arc::new(read)));
+        let serial = serial as *mut c_void;
+        // SAFETY: SDL copies the type names during the call, and the callbacks
+        // look the serial up rather than follow it.
+        let took = unsafe { set(data, cleanup, serial, list.as_ptr(), list.len()) };
+        if !took {
+            cleanup(serial);
+        }
+        took
+    }
+
+    /// Offer plain text that is already stored, and nothing else.
+    pub fn offer_text(text: &[u8]) -> bool {
+        // SDL's Cocoa backend stores a lone text type at once, so that it
+        // outlives this process, but takes `userdata` for the text itself.
+        if cfg!(target_os = "macos") {
+            return set_text(text);
+        }
+        let text = text.to_vec();
+        offer(&[TEXT], move |_| Some(text.clone()))
+    }
+
+    /// One offered type's bytes, as a program pasting it gets them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn data_for_test(mime: &str) -> Option<Vec<u8>> {
+        type Get = unsafe extern "C" fn(*const c_char, *mut usize) -> *mut c_void;
+        let mime = CString::new(mime).ok()?;
+        let free = api()?.SDL_free?;
+        let mut size = 0;
+        // SAFETY: SDL3 declares this exact prototype, and answers null or an
+        // allocation of `size` bytes that `SDL_free` accepts.
+        unsafe {
+            let get = entry::<Get>(library()?, "SDL_GetClipboardData")?;
+            let data = get(mime.as_ptr(), &mut size);
+            if data.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec();
+            free(data);
+            Some(bytes)
+        }
+    }
 
     pub fn set_text(text: &[u8]) -> bool {
         if let Some(done) = crate::desktop::set_clipboard(text) {
@@ -1257,6 +1523,7 @@ pub mod clipboard {
         unsafe { set(text.as_ptr()) }
     }
 
+    /// The desktop's text, or `None` if it is this process's own [`offer`].
     pub fn text() -> Option<Vec<u8>> {
         if let Some(text) = crate::desktop::clipboard() {
             return text;
@@ -1269,14 +1536,15 @@ pub mod clipboard {
         let free = api()?.SDL_free?;
         // SAFETY: SDL returns either null or a NUL-terminated allocation that
         // `SDL_free` owns and accepts.
-        let text = unsafe { get() };
+        let text = within(&READING, || unsafe { get() });
         if text.is_null() {
             return None;
         }
         // SAFETY: as above; copy before giving the allocation back to SDL.
         let bytes = unsafe { CStr::from_ptr(text).to_bytes().to_vec() };
         unsafe { free(text.cast()) };
-        Some(bytes)
+        // SDL spells a refusal as empty text, which is not what is on offer.
+        (!bytes.is_empty() || !owned()).then_some(bytes)
     }
 
     /// Whether SDL currently has a text payload. This distinguishes an empty
@@ -1289,7 +1557,107 @@ pub mod clipboard {
         // SAFETY: SDL3 declares this exact prototype.
         let has =
             unsafe { entry::<unsafe extern "C" fn() -> bool>(handle, "SDL_HasClipboardText")? };
-        Some(unsafe { has() })
+        Some(within(&READING, || unsafe { has() }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const IMAGE: &str = "image/png";
+
+        fn run_here() -> bool {
+            let here = crate::isolated::run_here_with_dummy_video();
+            assert!(!here || video::init_video());
+            here
+        }
+
+        #[test]
+        fn a_replaced_offer_gives_nothing() {
+            if !run_here() {
+                return;
+            }
+            let serial = || OFFER.lock().unwrap().as_ref().unwrap().0;
+            let paste = |serial: usize| {
+                let mut size = usize::MAX;
+                // SAFETY: a type and a writable size, as SDL passes them.
+                let bytes =
+                    unsafe { data(serial as *mut c_void, c"image/png".as_ptr(), &mut size) };
+                (!bytes.is_null(), size)
+            };
+            assert!(offer(&[IMAGE], |_| Some(b"old".to_vec())));
+            let old = serial();
+            assert!(offer(&[IMAGE], |_| Some(b"newer".to_vec())));
+            assert_eq!(paste(old), (false, 0));
+            assert_eq!(paste(serial()), (true, b"newer".len()));
+        }
+
+        #[test]
+        fn a_refused_offer_is_not_owned() {
+            if !run_here() {
+                return;
+            }
+            assert!(!offer(&[], |_| None));
+            assert!(!owned());
+        }
+
+        #[test]
+        fn served_bytes_end_in_an_uncounted_nul() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&["text/uri-list"], |_| Some(b"file:///a".to_vec())));
+            assert_eq!(data_for_test("text/uri-list").unwrap(), b"file:///a");
+            assert_eq!(SERVED.take(), b"file:///a\0");
+        }
+
+        #[test]
+        fn a_paste_during_a_read_is_served() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&[TEXT, IMAGE], |mime| match mime {
+                // Still serving once the nested paste is done.
+                IMAGE => data_for_test(TEXT).filter(|_| serving()),
+                _ => Some(b"stored".to_vec()),
+            }));
+            assert_eq!(data_for_test(IMAGE).as_deref(), Some(&b"stored"[..]));
+            assert!(!serving());
+        }
+
+        #[test]
+        fn reading_text_does_not_ask_our_own_offer() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&[TEXT], |_| panic!("asked our own offer")));
+            assert_eq!(has_text(), Some(true));
+            assert_eq!(text(), None);
+        }
+
+        fn others_can_present() -> bool {
+            let lock = || crate::compositor::COMMITS.try_lock().is_ok();
+            std::thread::spawn(lock).join().unwrap()
+        }
+
+        #[test]
+        fn a_read_lets_others_present_only_under_the_pump() {
+            if !run_here() {
+                return;
+            }
+            assert!(offer(&[IMAGE], |_| Some(vec![others_can_present() as u8])));
+            {
+                let _pump = crate::compositor::pump_guard();
+                assert_eq!(data_for_test(IMAGE), Some(vec![1]));
+                assert!(!others_can_present(), "the pump lost its lock");
+                let _inner = crate::compositor::guard();
+                assert_eq!(data_for_test(IMAGE), Some(vec![0]));
+            }
+            let _outer = crate::compositor::guard();
+            assert_eq!(data_for_test(IMAGE), Some(vec![0]));
+            let _pump = crate::compositor::pump_guard();
+            assert_eq!(data_for_test(IMAGE), Some(vec![0]));
+        }
     }
 }
 
@@ -1833,6 +2201,18 @@ pub mod video {
         unsafe { f(window) }
     }
 
+    /// Cocoa can recognize a zoomed frame even without SDL's maximize flag.
+    pub fn window_is_zoomed(window: Window) -> bool {
+        if window_flags(window) & flags::MAXIMIZED != 0 {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::cocoa::is_zoomed(window) {
+            return true;
+        }
+        false
+    }
+
     /// `SDL_GLAttr`, in declaration order - the enum has no assigned values, so
     /// the ordinal *is* the interface.
     pub mod attr {
@@ -1850,7 +2230,9 @@ pub mod video {
         pub const ACCELERATED_VISUAL: i32 = 15;
         pub const CONTEXT_MAJOR_VERSION: i32 = 17;
         pub const CONTEXT_MINOR_VERSION: i32 = 18;
+        pub const CONTEXT_FLAGS: i32 = 19;
         pub const CONTEXT_PROFILE_MASK: i32 = 20;
+        pub const SHARE_WITH_CURRENT_CONTEXT: i32 = 21;
     }
 
     /// `SDL_GLProfile`.
@@ -1858,6 +2240,9 @@ pub mod video {
         pub const CORE: i32 = 0x0001;
         pub const COMPATIBILITY: i32 = 0x0002;
     }
+
+    /// The `SDL_GLContextFlag` this tree asks for.
+    pub const FORWARD_COMPATIBLE_CONTEXT: i32 = 0x0002;
 
     /// The `SDL_EventType` values this tree acts on.
     pub mod event_type {
@@ -2061,6 +2446,11 @@ pub mod video {
         WindowBackingChanged {
             window: u32,
         },
+        /// The host needs the window drawn: what it showed before, if
+        /// anything, may be gone, as a window shown again keeps none of it.
+        WindowExposed {
+            window: u32,
+        },
         WindowClosed {
             window: u32,
         },
@@ -2147,28 +2537,68 @@ pub mod video {
         u32::from_ne_bytes([raw.bytes[0], raw.bytes[1], raw.bytes[2], raw.bytes[3]])
     }
 
-    /// The next event, or `None` when the queue is empty.
+    /// How old the last read of the window system may get before the next one
+    /// waits for another thread's present. A driver can spend nearly all its
+    /// time presenting, and input must not wait for a gap.
+    const READ_WAITS_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
+
+    thread_local! {
+        static LAST_READ: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        /// Whether the queue was filled since [`poll`] last found it empty.
+        static FILLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Have SDL queue what the window system sent, answering whether it did.
+    ///
+    /// Dispatching configure and frame events can commit a window, so this
+    /// takes the compositor's lock, which a present holds for as long as the
+    /// driver blocks. It is waited for only once the last read is overdue.
+    fn fill_queue(pump: unsafe extern "C" fn()) -> bool {
+        let overdue = LAST_READ
+            .get()
+            .is_none_or(|at| at.elapsed() >= READ_WAITS_AFTER);
+        let commits = match overdue {
+            true => crate::compositor::pump_guard(),
+            false => match crate::compositor::try_pump_guard() {
+                Some(commits) => commits,
+                None => return false,
+            },
+        };
+        // SAFETY: takes nothing; this is the thread that owns SDL's video.
+        unsafe { pump() };
+        drop(commits);
+        LAST_READ.set(Some(std::time::Instant::now()));
+        true
+    }
+
+    /// The next event, or `None` once those read from the window system have
+    /// all been taken.
+    ///
+    /// The queue is SDL's own and needs no lock of ours, so a present on
+    /// another thread cannot leave events in it.
     pub fn poll() -> Option<Event> {
-        let poll = api()?.SDL_PollEvent?;
+        /// `SDL_GETEVENT`: take the event off the queue.
+        const GET_EVENT: i32 = 2;
+        let api = api()?;
+        let (peep, pump) = (api.SDL_PeepEvents?, api.SDL_PumpEvents?);
         loop {
             if let Some(event) = crate::desktop::take_event() {
                 return Some(event);
             }
             let mut raw = super::Event::default();
-            // Polling pumps, and dispatching configure and frame events can
-            // commit a window.
-            let commits = crate::compositor::guard();
-            // SAFETY: a writable event of SDL's own size.
-            let polled = unsafe { poll(&mut raw) };
-            drop(commits);
-            if !polled {
+            // SAFETY: room for one event of SDL's own size, over every type.
+            if unsafe { peep(&mut raw, 1, GET_EVENT, 0, u32::MAX) } == 1 {
+                // An event about the desktop's host window is read back above
+                // as the events it made for the windows on it.
+                if let Some(event) = crate::desktop::route(translate(&raw)) {
+                    return Some(event);
+                }
+                continue;
+            }
+            if FILLED.replace(false) || !fill_queue(pump) {
                 return None;
             }
-            // An event about the desktop's host window is read back above as
-            // the events it made for the windows on it.
-            if let Some(event) = crate::desktop::route(translate(&raw)) {
-                return Some(event);
-            }
+            FILLED.set(true);
         }
     }
 
@@ -2238,9 +2668,23 @@ pub mod video {
         let milliseconds = timeout.map_or(-1, |timeout| {
             timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
         });
-        let _commits = crate::compositor::guard();
+        let _commits = crate::compositor::pump_guard();
         // SAFETY: a null event asks SDL to leave the event queued.
         unsafe { wait(std::ptr::null_mut(), milliseconds) };
+    }
+
+    /// Queue a window event, as the host would send it.
+    #[cfg(feature = "test-support")]
+    pub fn push_window_event_for_test(kind: u32, window: Window) -> bool {
+        let Some(push) = api().and_then(|api| api.SDL_PushEvent) else {
+            return false;
+        };
+        let mut raw = super::Event::default();
+        raw.bytes[..size_of::<u32>()].copy_from_slice(&kind.to_ne_bytes());
+        raw.bytes[std::mem::offset_of!(WindowEvent, window)..][..size_of::<u32>()]
+            .copy_from_slice(&window_id(window).to_ne_bytes());
+        // SAFETY: an event of SDL's own size, which SDL copies.
+        unsafe { push(&mut raw) }
     }
 
     /// End a [`wait_for_event`] on another thread, with an event of no
@@ -2289,6 +2733,10 @@ pub mod video {
                 | event_type::WINDOW_DISPLAY_SCALE_CHANGED => {
                     let e: WindowEvent = decode(&raw);
                     Event::WindowBackingChanged { window: e.window }
+                }
+                event_type::WINDOW_EXPOSED => {
+                    let e: WindowEvent = decode(&raw);
+                    Event::WindowExposed { window: e.window }
                 }
                 event_type::WINDOW_CLOSE_REQUESTED => {
                     let e: WindowEvent = decode(&raw);
@@ -2468,6 +2916,66 @@ pub mod video {
 
     #[cfg(test)]
     #[test]
+    fn a_long_present_holds_back_reading_input_only_until_it_is_due() {
+        // The compositor's lock is the whole process's.
+        if !crate::isolated::run_here() {
+            return;
+        }
+        extern "C" fn pump() {}
+        LAST_READ.set(Some(std::time::Instant::now() + READ_WAITS_AFTER * 1000));
+        let (presenting, presented) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commits = crate::compositor::guard();
+                presenting.wait();
+                presented.wait();
+            });
+            presenting.wait();
+            assert!(!fill_queue(pump), "just read, so the present goes first");
+            presented.wait();
+        });
+        LAST_READ.set(None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _commits = crate::compositor::guard();
+                presenting.wait();
+                std::thread::sleep(READ_WAITS_AFTER);
+            });
+            presenting.wait();
+            assert!(fill_queue(pump), "overdue, so it waits the present out");
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_paste_read_while_filling_the_queue_lets_others_present() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        static PRESENTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const IMAGE: &str = "image/png";
+        /// As SDL dispatches another program's paste.
+        extern "C" fn pump() {
+            assert!(crate::clipboard::data_for_test(IMAGE).is_some());
+        }
+        assert!(init_video());
+        assert!(crate::clipboard::offer(&[IMAGE], |_| {
+            let lock = || crate::compositor::COMMITS.try_lock().is_ok();
+            let free = std::thread::spawn(lock).join().unwrap();
+            PRESENTED.fetch_add(free as usize, std::sync::atomic::Ordering::Relaxed);
+            Some(Vec::new())
+        }));
+        let overdue = None;
+        let just_read = Some(std::time::Instant::now() + READ_WAITS_AFTER * 1000);
+        for last_read in [overdue, just_read] {
+            LAST_READ.set(last_read);
+            assert!(fill_queue(pump));
+        }
+        assert_eq!(PRESENTED.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn pinch_events_preserve_the_window_scale_and_phase() {
         if !crate::isolated::run_here_with_dummy_video() {
             return;
@@ -2497,7 +3005,9 @@ pub mod video {
     pub fn init_video() -> bool {
         let mut up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
         if !*up {
-            if cfg!(target_os = "linux") && get_hint(c"SDL_VIDEO_DRIVER").is_none() {
+            if cfg!(any(target_os = "linux", target_os = "freebsd"))
+                && get_hint(c"SDL_VIDEO_DRIVER").is_none()
+            {
                 // Hack for an SDL bug where SDL mistakenly classifies Niri as incapable of being
                 // a Wayland compositor, yet somehow capable of being an Xwayland one.
                 // Unsure if this is a Niri or SDL bug to be honest, it literally ONLY happens on Niri.
@@ -2512,16 +3022,92 @@ pub mod video {
             // SDL inhibits the screensaver while video is up; macOS apps
             // only do so by asserting power assertions themselves.
             set_hint(HINT_ALLOW_SCREENSAVER, c"1");
+            // SDL's Cocoa backend makes the process a Dock app unless told the
+            // guest may stay in the background; the guest's own policy follows.
+            let background = presence() != Presence::Regular;
+            set_hint(
+                HINT_MAC_BACKGROUND_APP,
+                if background { c"1" } else { c"0" },
+            );
             *up = super::init(super::init::VIDEO).is_ok();
             if *up {
                 // This thread now owns the event queue: see [`super::pump`].
                 super::claim_video_thread();
+                apply_presence(presence());
+                if let Some(name) = DISPLAY_NAME
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                {
+                    apply_display_name(name);
+                }
             }
         }
         *up
     }
 
     static VIDEO_UP: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+    /// How the host presents this process, as `NSApplicationActivationPolicy`
+    /// does: in the Dock, as an agent without one, or not at all.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(isize)]
+    pub enum Presence {
+        Regular = 0,
+        Accessory = 1,
+        Prohibited = 2,
+    }
+
+    static PRESENCE: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(Presence::Regular as isize);
+
+    fn presence() -> Presence {
+        match PRESENCE.load(std::sync::atomic::Ordering::Acquire) {
+            1 => Presence::Accessory,
+            2 => Presence::Prohibited,
+            _ => Presence::Regular,
+        }
+    }
+
+    /// Present the process as `presence` on hosts with a Dock, now if video is
+    /// up and when it comes up otherwise.
+    pub fn set_presence(presence: Presence) {
+        let up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
+        PRESENCE.store(presence as isize, std::sync::atomic::Ordering::Release);
+        if *up {
+            apply_presence(presence);
+        }
+    }
+
+    static DISPLAY_NAME: std::sync::Mutex<Option<std::ffi::CString>> = std::sync::Mutex::new(None);
+
+    /// Name the process as the host lists it - in the Dock, the menu bar and
+    /// Activity Monitor - now if video is up and when it comes up otherwise.
+    ///
+    /// Not part of [`super::set_app_metadata`], which SDL reads for itself: on
+    /// macOS the host's list of applications belongs to LaunchServices, which
+    /// SDL never tells.
+    pub fn set_display_name(name: &std::ffi::CStr) {
+        let up = VIDEO_UP.lock().unwrap_or_else(|e| e.into_inner());
+        *DISPLAY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
+        if *up {
+            apply_display_name(name);
+        }
+    }
+
+    fn apply_display_name(name: &std::ffi::CStr) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_display_name(name);
+        #[cfg(not(target_os = "macos"))]
+        let _ = name;
+    }
+
+    fn apply_presence(presence: Presence) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_activation_policy(presence as isize);
+        #[cfg(not(target_os = "macos"))]
+        let _ = presence;
+    }
 
     /// Whether the video subsystem is running.
     pub fn video_up() -> bool {
@@ -3199,7 +3785,7 @@ pub mod video {
     /// current (or leaves none) afterwards. The thread's context is usually a
     /// guest's, and its next GL call would otherwise land where none of its
     /// objects exist.
-    fn keep_gl_context<T>(f: impl FnOnce() -> T) -> T {
+    pub fn keep_gl_context<T>(f: impl FnOnce() -> T) -> T {
         let context = gl_current_context();
         let window = gl_current_window();
         let result = f();
@@ -3275,6 +3861,9 @@ pub mod video {
         // worker runs; preserve parent ancestry until physical SDL deletion.
         retired: bool,
         closing: bool,
+        /// The toplevel this one is a dialog of, as far as the compositor is
+        /// told; see [`set_window_transient_for`]. Not part of the family.
+        transient_for: Option<usize>,
     }
 
     static LIVE_WINDOWS: std::sync::LazyLock<
@@ -3292,6 +3881,7 @@ pub mod video {
                     parent: parent.map(|parent| parent as usize),
                     retired: false,
                     closing: false,
+                    transient_for: None,
                 },
             );
         }
@@ -3307,6 +3897,7 @@ pub mod video {
                 parent: None,
                 retired: false,
                 closing: false,
+                transient_for: None,
             },
         );
     }
@@ -3428,6 +4019,85 @@ pub mod video {
         }
     }
 
+    /// Whether this is the thread SDL's video belongs to, which on a Mac is
+    /// the only one that may make a window.
+    pub fn is_main_thread() -> bool {
+        // SAFETY: no arguments.
+        api()
+            .and_then(|api| api.SDL_IsMainThread)
+            .is_some_and(|f| unsafe { f() })
+    }
+
+    /// [`create_window`] from any thread: made on the main thread, which has
+    /// to reach its event pump within `wait`. `None` past that, and a window
+    /// made later is destroyed rather than leaked.
+    pub fn create_window_from_any_thread(
+        title: &CStr,
+        width: i32,
+        height: i32,
+        flags: u64,
+        wait: std::time::Duration,
+    ) -> Option<Window> {
+        if is_main_thread() {
+            return create_window(title, width, height, flags);
+        }
+        enum Slot {
+            Pending,
+            Made(Option<usize>),
+            Abandoned,
+        }
+        struct Request {
+            title: CString,
+            size: (i32, i32),
+            flags: u64,
+            slot: std::sync::Mutex<Slot>,
+            done: std::sync::Condvar,
+        }
+        unsafe extern "C" fn make(user: *mut c_void) {
+            // SAFETY: the reference `create_window_from_any_thread` gave up.
+            let request = unsafe { std::sync::Arc::from_raw(user as *const Request) };
+            let (width, height) = request.size;
+            let made = create_window(&request.title, width, height, request.flags);
+            let mut slot = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match *slot {
+                Slot::Abandoned => {
+                    drop(slot);
+                    if let Some(window) = made {
+                        destroy_window(window);
+                    }
+                }
+                _ => {
+                    *slot = Slot::Made(made.map(|w| w as usize));
+                    request.done.notify_all();
+                }
+            }
+        }
+        let run = api()?.SDL_RunOnMainThread?;
+        let request = std::sync::Arc::new(Request {
+            title: title.to_owned(),
+            size: (width, height),
+            flags,
+            slot: std::sync::Mutex::new(Slot::Pending),
+            done: std::sync::Condvar::new(),
+        });
+        let user = std::sync::Arc::into_raw(request.clone()) as *mut c_void;
+        // SAFETY: `make` takes back the reference `user` carries.
+        if !unsafe { run(make, user, false) } {
+            // SAFETY: SDL did not take it, so it is still this call's.
+            drop(unsafe { std::sync::Arc::from_raw(user as *const Request) });
+            return None;
+        }
+        let slot = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut slot, _) = request
+            .done
+            .wait_timeout_while(slot, wait, |slot| matches!(slot, Slot::Pending))
+            .unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *slot, Slot::Abandoned) {
+            Slot::Made(made) => made.map(|w| w as Window),
+            _ => None,
+        }
+    }
+
     pub fn create_window(title: &CStr, width: i32, height: i32, flags: u64) -> Option<Window> {
         if !init_video() {
             return None;
@@ -3480,6 +4150,7 @@ pub mod video {
         unsafe { f(window, parent) }
     }
 
+    /// A popup the host may move to keep it on the screen and clear of panels.
     pub fn create_popup_window(
         parent: Window,
         offset_x: i32,
@@ -3488,10 +4159,82 @@ pub mod video {
         height: i32,
         flags: u64,
     ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, true)
+    }
+
+    /// A popup that stays at its offset from `parent`. A Wayland compositor
+    /// may otherwise keep one clear of a panel its parent covers.
+    pub fn create_unconstrained_popup_window(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+    ) -> Option<Window> {
+        create_popup(parent, offset_x, offset_y, width, height, flags, false)
+    }
+
+    /// `SDL_CreatePopupWindow`, which cannot say whether to constrain.
+    fn create_native_popup(
+        parent: Window,
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
+        let api = api()?;
+        let create = api.SDL_CreateWindowWithProperties?;
+        let create_properties = api.SDL_CreateProperties?;
+        let destroy_properties = api.SDL_DestroyProperties?;
+        let set_pointer = api.SDL_SetPointerProperty?;
+        let set_number = api.SDL_SetNumberProperty?;
+        let set_boolean = api.SDL_SetBooleanProperty?;
+        // SAFETY: the caller's live parent, and a property set made and
+        // destroyed here.
+        unsafe {
+            let properties = create_properties();
+            if properties == 0 {
+                return None;
+            }
+            let numbers = [
+                (c"SDL.window.create.x", i64::from(x)),
+                (c"SDL.window.create.y", i64::from(y)),
+                (c"SDL.window.create.width", i64::from(width)),
+                (c"SDL.window.create.height", i64::from(height)),
+                // SDL reads the 64-bit flags back from a signed number.
+                (c"SDL.window.create.flags", flags as i64),
+            ];
+            let set = set_pointer(properties, c"SDL.window.create.parent".as_ptr(), parent)
+                && numbers
+                    .iter()
+                    .all(|(name, value)| set_number(properties, name.as_ptr(), *value))
+                && set_boolean(
+                    properties,
+                    c"SDL.window.create.constrain_popup".as_ptr(),
+                    constrain,
+                );
+            let window = match set {
+                true => create(properties),
+                false => std::ptr::null_mut(),
+            };
+            destroy_properties(properties);
+            (!window.is_null()).then_some(window)
+        }
+    }
+
+    fn create_popup(
+        parent: Window,
+        offset_x: i32,
+        offset_y: i32,
+        width: i32,
+        height: i32,
+        flags: u64,
+        constrain: bool,
+    ) -> Option<Window> {
         if !init_video() || parent.is_null() {
             return None;
         }
-        let create = api()?.SDL_CreatePopupWindow?;
         let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
         if !live
             .get(&(parent as usize))
@@ -3507,9 +4250,15 @@ pub mod video {
                 flags,
                 Some((parent, offset_x, offset_y)),
             )?,
-            // SAFETY: the live registry prevents logical parent teardown until
-            // the child has been inserted.
-            false => unsafe { create(parent, offset_x, offset_y, width, height, flags) },
+            // The live registry prevents logical parent teardown until the
+            // child has been inserted.
+            false => create_native_popup(
+                parent,
+                (offset_x, offset_y),
+                (width, height),
+                flags,
+                constrain,
+            )?,
         };
         if window.is_null() {
             return None;
@@ -3524,6 +4273,7 @@ pub mod video {
                     parent: Some(parent as usize),
                     retired: false,
                     closing: false,
+                    transient_for: None,
                 },
             );
         }
@@ -3560,6 +4310,154 @@ pub mod video {
             return done;
         }
         unsafe { set_modal(window, true) }
+    }
+
+    /// Tell the compositor that `window` is a dialog of `parent`, or of nothing
+    /// when `parent` is null, so that a tiling compositor floats it.
+    ///
+    /// `SDL_SetWindowParent` is how, and it also makes SDL destroy `window`
+    /// with `parent`. A dialog's window belongs to its `NSWindow`, not to the
+    /// window it was opened over, so it is not made part of `parent`'s family:
+    /// [`destroy_window_now`] lets go of it before `parent` goes instead.
+    ///
+    /// Not on macOS, where SDL makes `window` a child window of `parent`, which
+    /// moves with it: a dialog there is a window of its own, as it is to the
+    /// guest.
+    pub fn set_window_transient_for(window: Window, parent: Window) -> bool {
+        if cfg!(target_os = "macos") || crate::desktop::active() {
+            return false;
+        }
+        let Some(api) = api() else {
+            return false;
+        };
+        let (Some(set_parent), Some(get_parent)) =
+            (api.SDL_SetWindowParent, api.SDL_GetWindowParent)
+        else {
+            return false;
+        };
+        link_transient(
+            window,
+            parent,
+            // SAFETY: two windows this crate created, or one and null.
+            |window, parent| unsafe { set_parent(window, parent) },
+            // SAFETY: a live window this crate created.
+            |window| unsafe { get_parent(window) },
+        )
+    }
+
+    /// [`set_window_transient_for`] with SDL's half passed in.
+    fn link_transient(
+        window: Window,
+        parent: Window,
+        set_parent: impl FnOnce(Window, Window) -> bool,
+        get_parent: impl FnOnce(Window) -> Window,
+    ) -> bool {
+        let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
+        let toplevel = |window: Window| {
+            live.get(&(window as usize))
+                .is_some_and(|state| !state.retired && !state.closing && state.parent.is_none())
+        };
+        if !toplevel(window) || (!parent.is_null() && !toplevel(parent)) {
+            return false;
+        }
+        let want = (!parent.is_null()).then_some(parent as usize);
+        // SDL leaves a parent that is one of the window's own dialogs undefined,
+        // and recurses without end over the cycle.
+        let mut ancestor = want;
+        while let Some(key) = ancestor {
+            if key == window as usize {
+                return false;
+            }
+            ancestor = live.get(&key).and_then(|state| state.transient_for);
+        }
+        let state = live
+            .get_mut(&(window as usize))
+            .expect("checked live window");
+        if state.transient_for == want {
+            return true;
+        }
+        let done = set_parent(window, parent);
+        state.transient_for = match done {
+            true => want,
+            // SDL may have let go of the old parent before failing.
+            false => Some(get_parent(window) as usize).filter(|&parent| parent != 0),
+        };
+        done
+    }
+
+    /// Let go of the dialogs of `window` and of its family before SDL hides
+    /// or destroys them, which it would otherwise do to the dialogs too.
+    pub fn release_transients(window: Window) {
+        let Some(set_parent) = api().and_then(|a| a.SDL_SetWindowParent) else {
+            return;
+        };
+        // Unlocked, so that nothing SDL runs while reparenting can find the
+        // registry held. Only the SDL owner thread destroys a window, so the
+        // dialogs outlive the calls.
+        for dialog in take_transients(window) {
+            // SAFETY: a live window this crate created, and null.
+            unsafe { set_parent(dialog, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Forget, and answer, the dialogs linked to `window` or its family.
+    fn take_transients(window: Window) -> Vec<Window> {
+        let mut live = LIVE_WINDOWS.lock().expect("live SDL windows");
+        let family = family_keys(&live, window as usize);
+        live.iter_mut()
+            .filter(|(_, state)| {
+                state
+                    .transient_for
+                    .is_some_and(|parent| family.contains(&parent))
+            })
+            .map(|(&key, state)| {
+                state.transient_for = None;
+                key as Window
+            })
+            .collect()
+    }
+
+    /// The toplevel `window` was last made a dialog of, if any.
+    pub fn transient_for(window: Window) -> Option<Window> {
+        LIVE_WINDOWS
+            .lock()
+            .expect("live SDL windows")
+            .get(&(window as usize))
+            .and_then(|state| state.transient_for)
+            .map(|parent| parent as Window)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_dialog_link_refuses_a_cycle_and_is_released_with_its_owner() {
+        // Synthetic windows: no headless SDL driver supports window parents.
+        let owner = 0x0d1a_1000 as Window;
+        let dialog = 0x0d1a_2000 as Window;
+        let other = 0x0d1a_3000 as Window;
+        for window in [owner, dialog, other] {
+            test_register_synthetic_window(window);
+        }
+        let linked = |_: Window, _: Window| true;
+        let unlinked = |_: Window| std::ptr::null_mut();
+        assert!(link_transient(dialog, owner, linked, unlinked));
+        assert_eq!(transient_for(dialog), Some(owner));
+        // SDL would recurse without end over a dialog that owns its owner.
+        assert!(!link_transient(owner, dialog, linked, unlinked));
+        assert_eq!(transient_for(owner), None);
+
+        // A failed move to another owner records whichever parent SDL kept.
+        assert!(!link_transient(dialog, other, |_, _| false, |_| owner));
+        assert_eq!(transient_for(dialog), Some(owner));
+        assert!(!link_transient(dialog, other, |_, _| false, unlinked));
+        assert_eq!(transient_for(dialog), None);
+
+        assert!(link_transient(dialog, owner, linked, unlinked));
+        assert_eq!(take_transients(other), Vec::<Window>::new());
+        assert_eq!(take_transients(owner), vec![dialog]);
+        assert_eq!(transient_for(dialog), None);
+        for window in [owner, dialog, other] {
+            test_unregister_synthetic_window(window);
+        }
     }
 
     /// The window a popup is positioned against, or null for a toplevel.
@@ -3631,6 +4529,8 @@ pub mod video {
     }
 
     window_call! {
+        // Virtual desktop requests already wait for the host's reply.
+        sync_window => SDL_SyncWindow, |window| crate::desktop::owns(window).then_some(true);
         raise_window => SDL_RaiseWindow, |window| crate::desktop::raise_window(window, true);
         start_text_input => SDL_StartTextInput, crate::desktop::start_text_input;
         stop_text_input => SDL_StopTextInput, crate::desktop::stop_text_input;
@@ -3695,6 +4595,7 @@ pub mod video {
         let Some(f) = api().and_then(|a| a.SDL_DestroyWindow) else {
             return;
         };
+        release_transients(window);
         forget_native_window_family(window);
         // SAFETY: the SDL owner thread has finished using this window.
         keep_gl_context(|| unsafe { f(window) });
@@ -3833,6 +4734,18 @@ pub mod video {
         let (mut w, mut h) = (0, 0);
         // SAFETY: a window and two writable ints.
         unsafe { f(window, &mut w, &mut h) }.then_some((w, h))
+    }
+
+    /// The host decoration insets, in top, left, bottom, right order.
+    pub fn window_borders(window: Window) -> Option<(i32, i32, i32, i32)> {
+        if crate::desktop::owns(window) {
+            return Some((0, 0, 0, 0));
+        }
+        let get = api()?.SDL_GetWindowBordersSize?;
+        let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
+        // SAFETY: a window and four writable ints.
+        unsafe { get(window, &mut top, &mut left, &mut bottom, &mut right) }
+            .then_some((top, left, bottom, right))
     }
 
     pub fn set_window_size(window: Window, width: i32, height: i32) -> bool {
@@ -4102,15 +5015,34 @@ pub mod video {
             return None;
         }
         let create = api()?.SDL_GL_CreateContext?;
+        gl_current_may_change();
         // SAFETY: a window created with `flags::OPENGL`.
         let context = unsafe { create(window) };
         (!context.is_null()).then_some(context)
+    }
+
+    /// A context sharing every object with `share` that can be made current on
+    /// `window`, at the given version and profile; see [`egl::create_shared`].
+    /// It shares with none where `share` is null.
+    pub fn gl_create_shared_context(
+        window: Window,
+        share: GlContext,
+        version: Option<(i32, i32, i32)>,
+    ) -> Result<GlContext, String> {
+        #[cfg(windows)]
+        return crate::wgl::create_shared(window, share, version);
+        #[cfg(not(windows))]
+        match host_is_x11() && !egl::in_use() {
+            true => crate::glx::create_shared(window, share, version),
+            false => egl::create_shared_for(window, share, version),
+        }
     }
 
     pub fn gl_destroy_context(context: GlContext) {
         let Some(f) = api().and_then(|a| a.SDL_GL_DestroyContext) else {
             return;
         };
+        gl_current_may_change();
         // SAFETY: a context this crate created.
         unsafe { f(context) };
     }
@@ -4133,10 +5065,25 @@ pub mod video {
         }
     }
 
+    thread_local! {
+        static GL_CURRENT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    }
+
+    /// A number, never 0, that changes whenever this thread's current context
+    /// may have, or may have been another thread's in between.
+    pub fn gl_current_epoch() -> u64 {
+        GL_CURRENT_EPOCH.get()
+    }
+
+    fn gl_current_may_change() {
+        GL_CURRENT_EPOCH.set(GL_CURRENT_EPOCH.get() + 1);
+    }
+
     pub fn gl_make_current(window: Window, context: GlContext) -> bool {
         let Some(f) = api().and_then(|a| a.SDL_GL_MakeCurrent) else {
             return false;
         };
+        gl_current_may_change();
         // SAFETY: a window and a context this crate created.
         unsafe { f(window, context) }
     }
@@ -4163,6 +5110,14 @@ pub mod video {
         };
         // SAFETY: an integer.
         unsafe { f(interval) }
+    }
+
+    /// The swap interval of the context current on this thread.
+    pub fn gl_swap_interval() -> Option<i32> {
+        let f = api()?.SDL_GL_GetSwapInterval?;
+        let mut interval = 0;
+        // SAFETY: a writable integer.
+        unsafe { f(&mut interval) }.then_some(interval)
     }
 
     /// The version and profile mask of the GL context current on this thread,
@@ -4207,7 +5162,8 @@ pub mod video {
         Some((major, minor, profile))
     }
 
-    /// EGL underneath SDL's GL, for the one thing SDL's own API cannot express.
+    /// EGL underneath SDL's GL, for what SDL's own API cannot express: contexts
+    /// sharing with one current elsewhere, and images of dma-bufs.
     ///
     /// AppKit lets a program send `-makeCurrentContext` to one `NSOpenGLContext`
     /// from two threads and serialise the two itself, which is how every program
@@ -4231,6 +5187,22 @@ pub mod video {
         const CONTEXT_MAJOR_VERSION: i32 = 0x3098;
         const CONTEXT_MINOR_VERSION: i32 = 0x30FB;
         const CONTEXT_OPENGL_PROFILE_MASK: i32 = 0x30FD;
+        const EXTENSIONS: i32 = 0x3055;
+        const WIDTH: i32 = 0x3057;
+        const HEIGHT: i32 = 0x3056;
+        const CONFIG_ID: i32 = 0x3028;
+        const DEVICE: i32 = 0x322C;
+        const DRM_RENDER_NODE_FILE: i32 = 0x3377;
+        const LINUX_DMA_BUF: u32 = 0x3270;
+        const LINUX_DRM_FOURCC: i32 = 0x3271;
+        /// Each plane's fd, offset, pitch and modifier halves
+        /// (`EGL_EXT_image_dma_buf_import_modifiers`).
+        const PLANES: [[i32; 5]; 4] = [
+            [0x3272, 0x3273, 0x3274, 0x3443, 0x3444],
+            [0x3275, 0x3276, 0x3277, 0x3445, 0x3446],
+            [0x3278, 0x3279, 0x327A, 0x3447, 0x3448],
+            [0x3440, 0x3441, 0x3442, 0x3449, 0x344A],
+        ];
 
         /// The core EGL calls this module makes. Resolved by hand because SDL
         /// exposes its display and config but not the calls that take them.
@@ -4245,6 +5217,29 @@ pub mod video {
             destroy_context: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
             bind_api: unsafe extern "C" fn(u32) -> u32,
             get_error: unsafe extern "C" fn() -> i32,
+            query_string: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char,
+            query_surface: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> u32,
+            choose_config: unsafe extern "C" fn(
+                *mut c_void,
+                *const i32,
+                *mut *mut c_void,
+                i32,
+                *mut i32,
+            ) -> u32,
+        }
+
+        /// The extension calls that make images of dma-bufs.
+        struct DmabufImages {
+            query_modifiers:
+                unsafe extern "C" fn(*mut c_void, i32, i32, *mut u64, *mut u32, *mut i32) -> u32,
+            create_image: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                *mut c_void,
+                *const i32,
+            ) -> *mut c_void,
+            destroy_image: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32,
         }
 
         /// One EGL entry point.
@@ -4280,34 +5275,235 @@ pub mod video {
             (!found.is_null()).then_some(found)
         }
 
+        /// Each field from the entry point of the same name.
+        macro_rules! resolve {
+            ($table:ident { $($field:ident => $name:literal),* $(,)? }) => {
+                $table {
+                    // SAFETY: each field's type above is the prototype the
+                    // EGL headers declare for that name.
+                    $($field: unsafe {
+                        std::mem::transmute(entry_point($name)?)
+                    },)*
+                }
+            };
+        }
+
         // The target type of each transmute is the field it is assigned to,
-        // declared on `Egl` a few lines up; spelling it again inside the macro
+        // declared on its table a few lines up; spelling it again inside the macro
         // would be the same statement twice and only one of them checked.
         #[allow(clippy::missing_transmute_annotations)]
         fn egl() -> Option<&'static Egl> {
             static EGL: OnceLock<Option<Egl>> = OnceLock::new();
             EGL.get_or_init(|| {
-                /// Each field from the entry point of the same name.
-                macro_rules! resolve {
-                    ($($field:ident => $name:literal),* $(,)?) => {
-                        Egl {
-                            // SAFETY: each field's type above is the prototype
-                            // `EGL/egl.h` declares for that name.
-                            $($field: unsafe {
-                                std::mem::transmute(entry_point($name)?)
-                            },)*
-                        }
-                    };
-                }
-                Some(resolve! {
+                Some(resolve!(Egl {
                     get_current_context => c"eglGetCurrentContext",
                     create_context => c"eglCreateContext",
                     destroy_context => c"eglDestroyContext",
                     bind_api => c"eglBindAPI",
                     get_error => c"eglGetError",
-                })
+                    query_string => c"eglQueryString",
+                    query_surface => c"eglQuerySurface",
+                    choose_config => c"eglChooseConfig",
+                }))
             })
             .as_ref()
+        }
+
+        fn extensions(display: *mut c_void) -> Option<&'static str> {
+            // SAFETY: SDL's initialized display, or null for the client's.
+            let names = unsafe { (egl()?.query_string)(display, EXTENSIONS) };
+            // SAFETY: null, or EGL's own NUL-terminated static string.
+            (!names.is_null())
+                .then(|| unsafe { CStr::from_ptr(names) }.to_str().ok())
+                .flatten()
+        }
+
+        /// Absent where SDL's display cannot import dma-bufs by modifier.
+        #[allow(clippy::missing_transmute_annotations)]
+        fn dmabuf_images() -> Option<&'static DmabufImages> {
+            static IMAGES: OnceLock<Option<DmabufImages>> = OnceLock::new();
+            let (display, _) = display_and_config()?;
+            IMAGES
+                .get_or_init(|| {
+                    let names = extensions(display)?;
+                    let has = |wanted| names.split(' ').any(|name| name == wanted);
+                    if !has("EGL_KHR_image_base")
+                        || !has("EGL_EXT_image_dma_buf_import")
+                        || !has("EGL_EXT_image_dma_buf_import_modifiers")
+                    {
+                        return None;
+                    }
+                    Some(resolve!(DmabufImages {
+                        query_modifiers => c"eglQueryDmaBufModifiersEXT",
+                        create_image => c"eglCreateImageKHR",
+                        destroy_image => c"eglDestroyImageKHR",
+                    }))
+                })
+                .as_ref()
+        }
+
+        /// The calls that name the device behind a display.
+        struct Devices {
+            query_display: unsafe extern "C" fn(*mut c_void, i32, *mut isize) -> u32,
+            query_device: unsafe extern "C" fn(*mut c_void, i32) -> *const c_char,
+        }
+
+        /// The DRM render node of the GPU SDL's GL draws with, as `st_rdev`;
+        /// `None` for a software renderer, or where EGL does not say.
+        #[allow(clippy::missing_transmute_annotations)]
+        pub fn render_node() -> Option<u64> {
+            static DEVICES: OnceLock<Option<Devices>> = OnceLock::new();
+            let (display, _) = display_and_config()?;
+            let devices = DEVICES
+                .get_or_init(|| {
+                    // Of the client, not a display, so asked of no display.
+                    let names = extensions(std::ptr::null_mut())?;
+                    let has = |wanted| names.split(' ').any(|name| name == wanted);
+                    if !has("EGL_EXT_device_query") && !has("EGL_EXT_device_base") {
+                        return None;
+                    }
+                    Some(resolve!(Devices {
+                        query_display => c"eglQueryDisplayAttribEXT",
+                        query_device => c"eglQueryDeviceStringEXT",
+                    }))
+                })
+                .as_ref()?;
+            let mut device = 0;
+            // SAFETY: SDL's display, and room for one attribute.
+            if unsafe { (devices.query_display)(display, DEVICE, &mut device) } == 0 {
+                return None;
+            }
+            // SAFETY: the display's own device; null where it has no such name.
+            let path = unsafe {
+                let path = (devices.query_device)(device as *mut c_void, DRM_RENDER_NODE_FILE);
+                (!path.is_null()).then(|| CStr::from_ptr(path))
+            }?;
+            let node = libc::os::fs::metadata(path.to_str().ok()?).ok()?;
+            Some(libc::os::fs::MetadataExt::rdev(&node))
+        }
+
+        /// The modifiers a dma-buf of `fourcc` can have for GL to draw into
+        /// it; none where SDL's GL is not EGL-backed.
+        pub fn drawable_modifiers(fourcc: u32) -> Vec<u64> {
+            let (Some(images), Some((display, _))) = (dmabuf_images(), display_and_config()) else {
+                return Vec::new();
+            };
+            let mut count = 0;
+            let query = |room: i32, modifiers: *mut u64, external: *mut u32, count: &mut i32| {
+                // SAFETY: SDL's display, and `room` elements in each array.
+                unsafe {
+                    (images.query_modifiers)(
+                        display,
+                        fourcc as i32,
+                        room,
+                        modifiers,
+                        external,
+                        count,
+                    ) != 0
+                }
+            };
+            if !query(0, std::ptr::null_mut(), std::ptr::null_mut(), &mut count) || count <= 0 {
+                return Vec::new();
+            }
+            let mut modifiers = vec![0; count as usize];
+            let mut external = vec![0; count as usize];
+            if !query(
+                count,
+                modifiers.as_mut_ptr(),
+                external.as_mut_ptr(),
+                &mut count,
+            ) {
+                return Vec::new();
+            }
+            modifiers.truncate(count.max(0) as usize);
+            // An external-only image can be sampled but not drawn into.
+            modifiers
+                .into_iter()
+                .zip(external)
+                .filter(|(_, external)| *external == 0)
+                .map(|(modifier, _)| modifier)
+                .collect()
+        }
+
+        /// One plane of a dma-buf.
+        pub struct Plane<'a> {
+            pub fd: libc::os::fd::BorrowedFd<'a>,
+            pub offset: u32,
+            pub stride: u32,
+        }
+
+        /// An `EGLImage` of a dma-buf, which it keeps alive.
+        pub struct Image(*mut c_void);
+
+        // SAFETY: an EGLImage belongs to its display, not to a thread.
+        unsafe impl Send for Image {}
+
+        impl Image {
+            pub fn of_dmabuf(
+                (width, height): (u32, u32),
+                fourcc: u32,
+                modifier: u64,
+                planes: &[Plane<'_>],
+            ) -> Result<Image, String> {
+                use libc::os::fd::AsRawFd;
+                let (Some(egl), Some(images), Some((display, _))) =
+                    (egl(), dmabuf_images(), display_and_config())
+                else {
+                    return Err("SDL's EGL display imports no dma-bufs".into());
+                };
+                if planes.len() > PLANES.len() {
+                    return Err(format!("a dma-buf of {} planes", planes.len()));
+                }
+                let mut attributes = vec![
+                    WIDTH,
+                    width as i32,
+                    HEIGHT,
+                    height as i32,
+                    LINUX_DRM_FOURCC,
+                    fourcc as i32,
+                ];
+                for (plane, [fd, offset, pitch, low, high]) in planes.iter().zip(PLANES) {
+                    attributes.extend_from_slice(&[
+                        fd,
+                        plane.fd.as_raw_fd(),
+                        offset,
+                        plane.offset as i32,
+                        pitch,
+                        plane.stride as i32,
+                        low,
+                        modifier as i32,
+                        high,
+                        (modifier >> 32) as i32,
+                    ]);
+                }
+                attributes.push(NONE);
+                let null = std::ptr::null_mut();
+                // SAFETY: SDL's display, no context as the target requires,
+                // and an `EGL_NONE`-terminated list naming live descriptors.
+                let image = unsafe {
+                    (images.create_image)(display, null, LINUX_DMA_BUF, null, attributes.as_ptr())
+                };
+                if image.is_null() {
+                    // SAFETY: takes nothing.
+                    let code = unsafe { (egl.get_error)() };
+                    return Err(format!("eglCreateImageKHR failed with {code:#x}"));
+                }
+                Ok(Image(image))
+            }
+
+            pub fn as_ptr(&self) -> *mut c_void {
+                self.0
+            }
+        }
+
+        impl Drop for Image {
+            fn drop(&mut self) {
+                if let (Some(images), Some((display, _))) = (dmabuf_images(), display_and_config())
+                {
+                    // SAFETY: SDL's display and an image made from it.
+                    unsafe { (images.destroy_image)(display, self.0) };
+                }
+            }
         }
 
         /// SDL's `EGLDisplay` and `EGLConfig`, which are the video device's
@@ -4321,6 +5517,12 @@ pub mod video {
             // SAFETY: no arguments; both answer null before a GL window exists.
             let (display, config) = unsafe { (display(), config()) };
             (!display.is_null()).then_some((display, config))
+        }
+
+        #[cfg(not(windows))]
+        /// Whether SDL's GL is EGL-backed, once it has made a GL window.
+        pub(super) fn in_use() -> bool {
+            display_and_config().is_some()
         }
 
         /// Whether `current` - the SDL context current on this thread - is an
@@ -4348,12 +5550,46 @@ pub mod video {
             share: GlContext,
             version: Option<(i32, i32, i32)>,
         ) -> Result<GlContext, String> {
+            create_shared_for(std::ptr::null_mut(), share, version)
+        }
+
+        /// The config `window`'s surface was made with, which a context has to
+        /// match to be made current on it.
+        fn config_of(egl: &Egl, display: *mut c_void, window: Window) -> Option<*mut c_void> {
+            if window.is_null() {
+                return None;
+            }
+            // SAFETY: a window this crate created.
+            let surface = unsafe { (api()?.SDL_EGL_GetWindowSurface?)(window) };
+            let (mut id, mut config, mut found) = (0, std::ptr::null_mut(), 0);
+            // SAFETY: SDL's display, its surface, and room for each answer.
+            unsafe {
+                if surface.is_null()
+                    || (egl.query_surface)(display, surface, CONFIG_ID, &mut id) == 0
+                {
+                    return None;
+                }
+                let wanted = [CONFIG_ID, id, NONE];
+                let chosen =
+                    (egl.choose_config)(display, wanted.as_ptr(), &mut config, 1, &mut found);
+                (chosen != 0 && found == 1).then_some(config)
+            }
+        }
+
+        /// [`create_shared`] with the config of `window`, or without one with
+        /// that of the last GL window SDL made.
+        pub(super) fn create_shared_for(
+            window: Window,
+            share: GlContext,
+            version: Option<(i32, i32, i32)>,
+        ) -> Result<GlContext, String> {
             let Some(egl) = egl() else {
                 return Err("this SDL's OpenGL is not EGL-backed".into());
             };
             let Some((display, config)) = display_and_config() else {
                 return Err("SDL has no EGL display".into());
             };
+            let config = config_of(egl, display, window).unwrap_or(config);
 
             let mut attributes = Vec::new();
             if let Some((major, minor, profile)) = version {
@@ -4398,6 +5634,9 @@ pub mod video {
     /// A GL entry point by name, which is how the `gl*` imports are satisfied.
     pub fn gl_proc_address(name: &CStr) -> Option<*mut c_void> {
         let f = api()?.SDL_GL_GetProcAddress?;
+        #[cfg(windows)]
+        let found = crate::wgl::proc_address(f, name);
+        #[cfg(not(windows))]
         // SAFETY: a NUL-terminated name.
         let found = unsafe { f(name.as_ptr()) };
         (!found.is_null()).then_some(found)
@@ -4748,7 +5987,7 @@ pub mod video {
     #[cfg(test)]
     #[test]
     fn destroyed_window_cannot_requeue_vulkan_initialization_after_metadata_lookup() {
-        if !crate::isolated::run_here() {
+        if !crate::isolated::run_here_with_dummy_video() {
             return;
         }
         let window = create_window(c"late Vulkan initialization", 120, 90, 0).unwrap();
@@ -4811,7 +6050,7 @@ pub mod video {
     #[cfg(test)]
     #[test]
     fn frozen_popup_family_rejects_late_children_and_vulkan_initializers() {
-        if !crate::isolated::run_here() {
+        if !crate::isolated::run_here_with_dummy_video() {
             return;
         }
         let parent = create_window(c"SDL family reservation", 120, 90, 0).unwrap();
@@ -4849,6 +6088,10 @@ pub mod video {
 
     #[cfg(test)]
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "SDL's Cocoa video needs the main thread, which libtest gives no test"
+    )]
     fn parent_destruction_retires_popup_identity_and_waits_for_child_surface_token() {
         if !crate::isolated::run_here() {
             return;
@@ -5225,14 +6468,17 @@ pub mod video {
         hot_x: i32,
         hot_y: i32,
     ) -> Option<Cursor> {
-        if pixels.len() != (width as usize) * (height as usize) * 4 {
+        if width <= 0 || height <= 0 || pixels.len() != (width as usize) * (height as usize) * 4 {
             return None;
         }
         let api = api()?;
         let (create, destroy) = (api.SDL_CreateColorCursor?, api.SDL_DestroySurface?);
         let from = api.SDL_CreateSurfaceFrom?;
-        // Borrowed rather than copied, as in `set_window_icon`.
-        let mut pixels = pixels.to_vec();
+        // Mutter 50 shows no cursor surface past roughly 48 logical pixels on
+        // a fractionally scaled output; programs often pad small cursors far
+        // beyond that, so the padding goes and the visible cursor stays.
+        let (width, height, mut pixels, (hot_x, hot_y)) =
+            crop_cursor(width as usize, height as usize, pixels, (hot_x, hot_y));
         // SAFETY: the buffer is `width * height * 4` bytes, which is what the
         // format and pitch describe, and it outlives the surface.
         let surface = unsafe {
@@ -5258,12 +6504,72 @@ pub mod video {
         Some(cursor)
     }
 
+    /// The smallest part of a `width * height` RGBA cursor that holds every
+    /// pixel with any alpha and its point, with the point moved to match. The
+    /// cursor looks and points exactly as before; only its transparent
+    /// margin is gone.
+    fn crop_cursor(
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+        (hot_x, hot_y): (i32, i32),
+    ) -> (i32, i32, Vec<u8>, (i32, i32)) {
+        // SDL clamps the point into the image itself; clamping first keeps it
+        // inside the cropped one.
+        let hot = (
+            hot_x.clamp(0, width as i32 - 1) as usize,
+            hot_y.clamp(0, height as i32 - 1) as usize,
+        );
+        let (mut left, mut top, mut right, mut bottom) = (hot.0, hot.1, hot.0, hot.1);
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] != 0 {
+                let (x, y) = (index % width, index / width);
+                (left, right) = (left.min(x), right.max(x));
+                (top, bottom) = (top.min(y), bottom.max(y));
+            }
+        }
+        let (cropped_width, cropped_height) = (right - left + 1, bottom - top + 1);
+        let mut cropped = Vec::with_capacity(cropped_width * cropped_height * 4);
+        for y in top..=bottom {
+            let row = (y * width + left) * 4;
+            cropped.extend_from_slice(&pixels[row..row + cropped_width * 4]);
+        }
+        let hot = ((hot.0 - left) as i32, (hot.1 - top) as i32);
+        (cropped_width as i32, cropped_height as i32, cropped, hot)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cursor_crop_keeps_visible_pixels_and_point() {
+        let (width, height) = (8, 6);
+        let mut pixels = vec![0u8; width * height * 4];
+        let mut paint = |x: usize, y: usize, rgba: [u8; 4]| {
+            pixels[(y * width + x) * 4..][..4].copy_from_slice(&rgba)
+        };
+        paint(5, 3, [1, 2, 3, 255]);
+        paint(6, 4, [4, 5, 6, 1]);
+        let (w, h, cropped, hot) = crop_cursor(width, height, &pixels, (4, 2));
+        assert_eq!((w, h, hot), (3, 3, (0, 0)));
+        assert_eq!(&cropped[(3 + 1) * 4..][..4], &[1, 2, 3, 255]);
+        assert_eq!(&cropped[(2 * 3 + 2) * 4..][..4], &[4, 5, 6, 1]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cursor_crop_of_blank_cursor_is_its_point() {
+        let pixels = vec![0u8; 16 * 16 * 4];
+        let (w, h, cropped, hot) = crop_cursor(16, 16, &pixels, (40, 3));
+        assert_eq!((w, h, hot), (1, 1, (0, 0)));
+        assert_eq!(cropped, [0, 0, 0, 0]);
+    }
+
     /// `SDL_SystemCursor`, for [`create_system_cursor`].
     pub mod system_cursor {
         use std::ffi::c_int;
 
         pub const TEXT: c_int = 1;
         pub const CROSSHAIR: c_int = 3;
+        pub const PROGRESS: c_int = 4;
         pub const NWSE_RESIZE: c_int = 5;
         pub const NESW_RESIZE: c_int = 6;
         pub const EW_RESIZE: c_int = 7;
@@ -5338,6 +6644,27 @@ pub mod video {
         api()
             .and_then(|a| a.SDL_GetModState)
             .map_or(0, |f| unsafe { f() })
+    }
+
+    /// Whether the key at `scancode` is held, as far as this process's focused
+    /// window has been told: SDL lets go of every key when focus leaves.
+    ///
+    /// FIXME (ACCURACY): always false on the virtual desktop, whose host does
+    /// not say which keys are held.
+    pub fn key_is_held(scancode: u32) -> bool {
+        if crate::desktop::active() {
+            return false;
+        }
+        let Some(f) = api().and_then(|a| a.SDL_GetKeyboardState) else {
+            return false;
+        };
+        let mut count: c_int = 0;
+        // SAFETY: a writable int.
+        let state = unsafe { f(&mut count) };
+        // SAFETY: SDL's own array of `count` entries, there for good.
+        !state.is_null()
+            && (scancode as usize) < count.max(0) as usize
+            && unsafe { *state.add(scancode as usize) }
     }
 
     /// The keycode the current layout produces for `scancode` with `modifiers`
@@ -5458,7 +6785,13 @@ pub mod video {
     /// X11's live display and native window handle. Borrowed from SDL; do
     /// not close the display, and finish host requests before destroying SDL.
     pub(crate) fn x11_native_window(window: Window) -> Option<(*mut c_void, u64)> {
-        if !is_x11() {
+        is_x11().then(|| host_x11_window(window)).flatten()
+    }
+
+    /// As [`x11_native_window`], also for the host windows a virtual desktop
+    /// leaves to SDL.
+    pub(crate) fn host_x11_window(window: Window) -> Option<(*mut c_void, u64)> {
+        if !host_is_x11() || crate::desktop::owns(window) {
             return None;
         }
         let api = api()?;
@@ -5477,6 +6810,29 @@ pub mod video {
         };
         let handle = unsafe { number(properties, c"SDL.window.x11.window".as_ptr(), 0) };
         (!display.is_null() && handle != 0).then_some((display, handle as u64))
+    }
+
+    /// The X11 window behind an SDL window, as the window manager names it.
+    pub fn x11_window_id(window: Window) -> Option<u64> {
+        x11_native_window(window).map(|(_, handle)| handle)
+    }
+
+    /// SDL's `wl_display`, once video is up on Wayland.
+    pub fn wayland_display() -> Option<*mut c_void> {
+        if !is_wayland() {
+            return None;
+        }
+        let api = api()?;
+        let (globals, get) = (api.SDL_GetGlobalProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: takes nothing, and a property name SDL documents.
+        let display = unsafe {
+            get(
+                globals(),
+                c"SDL.video.wayland.wl_display".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!display.is_null()).then_some(display)
     }
 
     /// A window's `wl_display` and `wl_surface`, on Wayland.
@@ -5504,6 +6860,48 @@ pub mod video {
             )
         };
         (!display.is_null() && !surface.is_null()).then_some((display, surface))
+    }
+
+    /// A window's `NSWindow`, on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn cocoa_window(window: Window) -> Option<*mut c_void> {
+        // The window behind a window on the desktop is never shown.
+        if crate::desktop::owns(window) {
+            return None;
+        }
+        let api = api()?;
+        let (props, get) = (api.SDL_GetWindowProperties?, api.SDL_GetPointerProperty?);
+        // SAFETY: a window from SDL, and a property name SDL documents.
+        let ns_window = unsafe {
+            get(
+                props(window),
+                c"SDL.window.cocoa.window".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        (!ns_window.is_null()).then_some(ns_window)
+    }
+
+    /// Have the host's window server round `window`'s corners to `radius`
+    /// points, or square them for 0, without its pixels needing alpha. False
+    /// where the host cannot.
+    pub fn round_corners(window: Window, radius: f64) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::cocoa::round_corners(window, radius);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, radius);
+            false
+        }
+    }
+
+    /// Have the host animate `window` in and out by `behavior`, an
+    /// `NSWindowAnimationBehavior`. Does nothing where the host is not AppKit.
+    pub fn set_animation_behavior(window: Window, behavior: isize) {
+        #[cfg(target_os = "macos")]
+        crate::cocoa::set_animation_behavior(window, behavior);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, behavior);
     }
 
     /// `SDL_SystemTheme`.
@@ -5566,6 +6964,9 @@ pub mod video {
         set_hint(HINT_ACTIVATE_WHEN_SHOWN, c"1");
         done
     }
+
+    /// `SDL_HINT_MAC_BACKGROUND_APP`.
+    pub const HINT_MAC_BACKGROUND_APP: &CStr = c"SDL_MAC_BACKGROUND_APP";
 
     /// `SDL_HINT_VIDEO_ALLOW_SCREENSAVER`.
     pub const HINT_ALLOW_SCREENSAVER: &CStr = c"SDL_VIDEO_ALLOW_SCREENSAVER";
@@ -5680,7 +7081,7 @@ pub mod audio {
     /// `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK`.
     const DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
     /// `SDL_AUDIO_DEVICE_DEFAULT_RECORDING`.
-    const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
+    pub const DEFAULT_RECORDING: u32 = 0xFFFF_FFFE;
 
     /// Start the audio subsystem, once - see `video::init_video` for why this is
     /// not done at load.
@@ -5720,6 +7121,7 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording_sized(
+        device: u32,
         spec: AudioSpec,
         frames: u32,
         callback: AudioStreamCallback,
@@ -5731,7 +7133,7 @@ pub mod audio {
         let value = std::ffi::CString::new(frames.to_string()).ok()?;
         super::video::set_hint(HINT_SAMPLE_FRAMES, &value);
         // SAFETY: the caller's obligation.
-        let stream = unsafe { open_recording(spec, callback, userdata) };
+        let stream = unsafe { open_recording(device, spec, callback, userdata) };
         if let Some(reset) = api().and_then(|a| a.SDL_ResetHint) {
             // SAFETY: a NUL-terminated name.
             unsafe { reset(HINT_SAMPLE_FRAMES.as_ptr()) };
@@ -5739,8 +7141,8 @@ pub mod audio {
         stream
     }
 
-    /// Open the default recording device, converting from whatever it runs at
-    /// to `spec`. Paused, as [`open_playback`]'s is.
+    /// Open [`DEFAULT_RECORDING`] or a device from [`recording_devices`],
+    /// converting to `spec`. Paused, as [`open_playback`]'s is.
     ///
     /// The callback is told when captured bytes have arrived in the stream,
     /// rather than asked for more.
@@ -5749,12 +7151,13 @@ pub mod audio {
     ///
     /// As [`open_playback`].
     pub unsafe fn open_recording(
+        device: u32,
         spec: AudioSpec,
         callback: AudioStreamCallback,
         userdata: *mut c_void,
     ) -> Option<AudioStream> {
         // SAFETY: the caller's obligation.
-        unsafe { open_device(DEFAULT_RECORDING, spec, callback, userdata) }
+        unsafe { open_device(device, spec, callback, userdata) }
     }
 
     /// # Safety
@@ -5800,28 +7203,41 @@ pub mod audio {
         unsafe { f(device, &mut spec, std::ptr::null_mut()) }.then_some(spec)
     }
 
-    /// Whether the host has anything to record from. The default recording
-    /// device opens whichever one that is, so only whether there is one matters.
-    pub fn has_recording_device() -> bool {
+    /// A physical or virtual input and the SDL id that opens that exact source.
+    pub struct RecordingDevice {
+        pub id: u32,
+        pub name: String,
+        pub spec: Option<AudioSpec>,
+    }
+
+    /// Enumerate without opening any recording streams.
+    pub fn recording_devices() -> Vec<RecordingDevice> {
         if !init_audio() {
-            return false;
+            return Vec::new();
         }
         let Some(api) = api() else {
-            return false;
+            return Vec::new();
         };
         let (Some(get), Some(free)) = (api.SDL_GetAudioRecordingDevices, api.SDL_free) else {
-            return false;
+            return Vec::new();
         };
         let mut count: c_int = 0;
-        // SAFETY: SDL writes the count and returns an array from its own
-        // allocator, freed below.
-        unsafe {
-            let ids = get(&mut count);
-            if !ids.is_null() {
-                free(ids.cast());
-            }
+        // SAFETY: a writable count and SDL's array of that many device ids.
+        let ids = unsafe { get(&mut count) };
+        if ids.is_null() {
+            return Vec::new();
         }
-        count > 0
+        let devices = unsafe { std::slice::from_raw_parts(ids, count.max(0) as usize) }
+            .iter()
+            .map(|&id| RecordingDevice {
+                id,
+                name: name_of(id).unwrap_or_else(|| format!("Input {id}")),
+                spec: format_of(id),
+            })
+            .collect();
+        // SAFETY: returned by SDL, and no references to its array remain.
+        unsafe { free(ids.cast()) };
+        devices
     }
 
     /// # Safety

@@ -235,3 +235,67 @@ fn a_module_row_answers_the_same_as_the_module() {
     let nested: Module = group::MODULE;
     assert_eq!((nested.symbol)("other_one"), other::symbol("other_one"));
 }
+
+mod spanning {
+    use super::{one, two};
+
+    pub const FIRST: &str = "/usr/lib/libfirst.dylib";
+    pub const SECOND: &str = "/usr/lib/libsecond.dylib";
+
+    crate::exports! {
+        functions in FIRST {
+            "spanning_one" => one,
+        }
+        functions in SECOND {
+            "spanning_two" | "spanning_two_np" => two,
+        }
+        functions {
+            "spanning_unattributed" => one,
+        }
+        constants in SECOND {
+            "spanning_constant" => 0x3000,
+        }
+        groups { super::leaf }
+    }
+}
+
+/// Only its `library` is under test.
+#[allow(dead_code)]
+mod declared_in {
+    use super::one;
+    use crate::decl::UInt;
+
+    pub const LIBRARY: &str = "/usr/lib/libdeclared.dylib";
+
+    crate::c_functions! {
+        in LIBRARY;
+        "Declared/Declared.h" {
+            fn declared_in_one() -> UInt = one;
+        }
+    }
+}
+
+#[test]
+fn declared_functions_record_their_library() {
+    assert_eq!(
+        declared_in::library("declared_in_one"),
+        Some(declared_in::LIBRARY)
+    );
+    assert_eq!(declared_in::library("declared_one"), None);
+    assert_eq!(declared::library("declared_one"), None);
+}
+
+#[test]
+fn each_block_records_the_library_its_names_live_in() {
+    use spanning::{FIRST, SECOND};
+    assert_eq!(spanning::library("spanning_one"), Some(FIRST));
+    assert_eq!(spanning::library("spanning_two_np"), Some(SECOND));
+    assert_eq!(spanning::library("spanning_constant"), Some(SECOND));
+    assert_eq!(spanning::library("spanning_unattributed"), None);
+    assert_eq!(spanning::library("leaf_one"), None);
+    assert_eq!(
+        spanning::symbol("spanning_two"),
+        spanning::symbol("spanning_two_np")
+    );
+    assert!(spanning::names().contains(&"leaf_one"));
+}

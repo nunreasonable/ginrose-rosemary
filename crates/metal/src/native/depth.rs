@@ -41,12 +41,12 @@ fn set_host_stencil(
         return false;
     }
     for (method, value) in [
-        (c"setStencilCompareFunction:".as_ref(), state.compare),
-        (c"setStencilFailureOperation:".as_ref(), state.fail),
-        (c"setDepthFailureOperation:".as_ref(), state.depth_fail),
-        (c"setDepthStencilPassOperation:".as_ref(), state.pass),
-        (c"setReadMask:".as_ref(), state.read_mask as u64),
-        (c"setWriteMask:".as_ref(), state.write_mask as u64),
+        (c"setStencilCompareFunction:", state.compare),
+        (c"setStencilFailureOperation:", state.fail),
+        (c"setDepthFailureOperation:", state.depth_fail),
+        (c"setDepthStencilPassOperation:", state.pass),
+        (c"setReadMask:", state.read_mask as u64),
+        (c"setWriteMask:", state.write_mask as u64),
     ] {
         unsafe { host_send_void_u64(host_stencil, sel(method), value) };
     }
@@ -108,18 +108,13 @@ pub(super) unsafe extern "C" fn new_state(receiver: Id, _sel: Sel, descriptor: I
         return std::ptr::null_mut();
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLDepthStencilState",
         NativeDepthStencilState {
             host,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn device(receiver: Id, _sel: Sel) -> Id {

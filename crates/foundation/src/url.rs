@@ -1,3 +1,4 @@
+use libc::os::error::ErrorExt;
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -50,7 +51,7 @@ unsafe fn make_file_url(path: Id, directory: Option<bool>) -> Id {
 }
 
 fn make_file_url_str(path: &str, directory: Option<bool>) -> Id {
-    let path = if std::path::Path::new(path).is_absolute() {
+    let path = if path.starts_with('/') {
         path.to_string()
     } else {
         let Some(cwd) = std::env::current_dir()
@@ -59,7 +60,7 @@ fn make_file_url_str(path: &str, directory: Option<bool>) -> Id {
         else {
             return std::ptr::null_mut();
         };
-        cwd.join(path).to_string_lossy().into_owned()
+        format!("{}/{path}", cwd.to_string_lossy().trim_end_matches('/'))
     };
     let directory = directory.unwrap_or_else(|| prefix::ns::existing_host_path(&path).is_dir());
     corefoundation::url::new_file_url(&path, directory) as Id
@@ -306,6 +307,15 @@ unsafe extern "C" fn is_file_url(receiver: Id, _sel: Sel) -> u8 {
     u8::from(is_file)
 }
 
+/// `-startAccessingSecurityScopedResource`. No guest runs in an App Sandbox
+/// here, and outside one Apple's answers YES for any file URL.
+unsafe extern "C" fn start_accessing_security_scope(receiver: Id, sel: Sel) -> u8 {
+    // SAFETY: the receiver is an `NSURL`.
+    unsafe { is_file_url(receiver, sel) }
+}
+
+unsafe extern "C" fn stop_accessing_security_scope(_receiver: Id, _sel: Sel) {}
+
 fn autoreleased(text: &str) -> Id {
     let string = crate::string::from_str(text);
     // SAFETY: a string this call just created.
@@ -514,7 +524,7 @@ unsafe extern "C" fn url_by_deleting_path_extension(receiver: Id, _sel: Sel) -> 
 }
 
 fn reachability_error_code(error: &std::io::Error) -> i64 {
-    match error.raw_os_error() {
+    match error.errno() {
         Some(libc::ENOENT) => 260,
         Some(libc::EACCES | libc::EPERM) => 257,
         Some(libc::ENAMETOOLONG | libc::EINVAL) => 258,
@@ -538,7 +548,7 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
         }
         return 0;
     };
-    let Err(cause) = std::fs::symlink_metadata(prefix::ns::existing_host_path(&path)) else {
+    let Err(cause) = libc::os::fs::symlink_metadata(prefix::ns::existing_host_path(&path)) else {
         return 1;
     };
     if error.is_null() {
@@ -556,7 +566,7 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
             description_value as _,
         ),
     ];
-    if let Some(errno) = cause.raw_os_error() {
+    if let Some(errno) = cause.errno() {
         let underlying = crate::error::make(
             "NSPOSIXErrorDomain",
             i64::from(darwin::errno::from_host(errno)),
@@ -587,6 +597,29 @@ unsafe extern "C" fn check_resource_is_reachable(receiver: Id, _sel: Sel, error:
     0
 }
 
+/// `Boolean CFURLResourceIsReachable(CFURLRef, CFErrorRef *error)`, and its
+/// current name `CFURLCheckResourceIsReachable`: `NSURL`'s check, with the
+/// error handed out at +1 as CF's are.
+// The C spelling is the interface.
+#[allow(non_snake_case)]
+unsafe extern "C" fn CFURLResourceIsReachable(url: Id, error: *mut Id) -> u8 {
+    let sel = objc::sel::get("checkResourceIsReachableAndReturnError:");
+    // SAFETY: a `CFURL` and the caller's error slot, as `NSURL` takes them.
+    let reachable = unsafe { check_resource_is_reachable(url, sel, error) };
+    // SAFETY: the slot was just written when it is not null.
+    if reachable == 0 && !error.is_null() && unsafe { !(*error).is_null() } {
+        objc::arc::retain(unsafe { *error });
+    }
+    reachable
+}
+
+exports::exports! {
+    functions {
+        "CFURLResourceIsReachable" => CFURLResourceIsReachable,
+        "CFURLCheckResourceIsReachable" => CFURLResourceIsReachable,
+    }
+}
+
 /// The value of one `NSURLResourceKey` for `path`, or `None` for a key this
 /// tree has no answer for.
 ///
@@ -600,7 +633,7 @@ fn resource_value(path: &str, key: &str) -> Option<corefoundation::base::CFTypeR
         corefoundation::collections::new_number(corefoundation::collections::Number::Integer(value))
     };
     let modified = || {
-        let time = std::fs::symlink_metadata(prefix::ns::existing_host_path(path))
+        let time = libc::os::fs::symlink_metadata(prefix::ns::existing_host_path(path))
             .ok()?
             .modified()
             .ok()?;
@@ -872,6 +905,20 @@ unsafe extern "C" fn relative_string(receiver: Id, sel: Sel) -> Id {
     }
 }
 
+/// `-dataRepresentation`: `-relativeString`'s bytes.
+unsafe extern "C" fn data_representation(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: the receiver is an `NSURL`.
+    let Some(url) =
+        (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
+    else {
+        return std::ptr::null_mut();
+    };
+    let text = url.relative.as_ref().unwrap_or(&url.text);
+    let data = corefoundation::collections::new_data(text.clone().into_bytes());
+    // SAFETY: the data just made, whose reference the pool takes.
+    unsafe { corefoundation::api::CFAutorelease(data) as Id }
+}
+
 /// `-baseURL`: the URL a relative one was resolved against, else nil.
 unsafe extern "C" fn base_url(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: the receiver is an `NSURL`.
@@ -931,7 +978,7 @@ unsafe extern "C" fn is_file_reference_url(receiver: Id, _sel: Sel) -> u8 {
 /// the file across renames. nil when the file does not exist or the URL is not
 /// a file URL, as Apple answers.
 unsafe extern "C" fn file_reference_url(receiver: Id, _sel: Sel) -> Id {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     // SAFETY: the receiver is an `NSURL`.
     let Some(url) =
         (unsafe { corefoundation::url::as_url(receiver as corefoundation::base::CFTypeRef) })
@@ -944,7 +991,7 @@ unsafe extern "C" fn file_reference_url(receiver: Id, _sel: Sel) -> Id {
     let Some(path) = url.file_path() else {
         return std::ptr::null_mut();
     };
-    let Ok(meta) = std::fs::metadata(prefix::ns::existing_host_path(&path)) else {
+    let Ok(meta) = libc::os::fs::metadata(prefix::ns::existing_host_path(&path)) else {
         return std::ptr::null_mut();
     };
     let target = corefoundation::url::new_file_url(&path, meta.is_dir());
@@ -963,7 +1010,7 @@ unsafe extern "C" fn url_by_resolving_symlinks_in_path(receiver: Id, sel: Sel) -
         return objc::arc::autorelease(objc::arc::retain(receiver));
     };
     let host = prefix::ns::existing_host_path(&path);
-    match std::fs::canonicalize(&host)
+    match libc::os::fs::canonicalize(&host)
         .ok()
         .and_then(|resolved| prefix::ns::to_guest(&resolved))
     {
@@ -972,6 +1019,169 @@ unsafe extern "C" fn url_by_resolving_symlinks_in_path(receiver: Id, sel: Sel) -
             autoreleased_file_url(&guest, host.is_dir())
         }
         None => unsafe { url_by_standardizing_path(receiver, sel) },
+    }
+}
+
+/// `NSFileReadUnknownError` and `NSFileReadNoSuchFileError`.
+const FILE_READ_UNKNOWN: i64 = 256;
+const FILE_READ_NO_SUCH_FILE: i64 = 260;
+/// `kIsAlias` in the Finder flags, the big-endian word at byte 8 of the
+/// Finder info.
+const FINDER_FLAGS: std::ops::Range<usize> = 8..10;
+const IS_ALIAS: u16 = 0x8000;
+/// The first word of bookmark data.
+const BOOKMARK_MAGIC: &[u8] = b"book";
+
+/// `-bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:`,
+/// `CFURLCreateBookmarkData`'s Foundation spelling.
+unsafe extern "C" fn bookmark_data_with_options(
+    receiver: Id,
+    _sel: Sel,
+    options: u64,
+    keys: Id,
+    relative_to: Id,
+    error: *mut Id,
+) -> Id {
+    // SAFETY: a URL, and the caller's arguments passed through.
+    let data = unsafe {
+        corefoundation::api::CFURLCreateBookmarkData(
+            std::ptr::null(),
+            receiver as corefoundation::base::CFTypeRef,
+            options,
+            keys as corefoundation::base::CFTypeRef,
+            relative_to as corefoundation::base::CFTypeRef,
+            std::ptr::null_mut(),
+        )
+    };
+    if data.is_null() {
+        if !error.is_null() {
+            // SAFETY: the caller's `NSError **`.
+            unsafe {
+                *error = crate::error::make(
+                    "NSCocoaErrorDomain",
+                    FILE_READ_NO_SUCH_FILE,
+                    "The file couldn\u{2019}t be opened because there is no such file.",
+                )
+            };
+        }
+        return std::ptr::null_mut();
+    }
+    // SAFETY: a fresh object.
+    unsafe { corefoundation::api::CFAutorelease(data) as Id }
+}
+
+/// `+URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:`,
+/// `CFURLCreateByResolvingBookmarkData`'s Foundation spelling.
+unsafe extern "C" fn url_by_resolving_bookmark_data(
+    _class: Id,
+    _sel: Sel,
+    bookmark: Id,
+    options: u64,
+    relative_to: Id,
+    is_stale: *mut u8,
+    error: *mut Id,
+) -> Id {
+    // SAFETY: data and a URL or nil, and the caller's out-parameter.
+    let url = unsafe {
+        corefoundation::api::CFURLCreateByResolvingBookmarkData(
+            std::ptr::null(),
+            bookmark as corefoundation::base::CFTypeRef,
+            options,
+            relative_to as corefoundation::base::CFTypeRef,
+            std::ptr::null(),
+            is_stale,
+            std::ptr::null_mut(),
+        )
+    };
+    if url.is_null() {
+        if !error.is_null() {
+            // SAFETY: the caller's `NSError **`.
+            unsafe {
+                *error = crate::error::make(
+                    "NSCocoaErrorDomain",
+                    FILE_READ_NO_SUCH_FILE,
+                    "The file couldn\u{2019}t be opened because there is no such file.",
+                )
+            };
+        }
+        return std::ptr::null_mut();
+    }
+    // SAFETY: a fresh object.
+    unsafe { corefoundation::api::CFAutorelease(url) as Id }
+}
+
+/// `+bookmarkDataWithContentsOfURL:error:`: the bookmark an alias file holds.
+///
+/// A Finder alias is a file flagged as one whose contents are its bookmark.
+/// FIXME (ACCURACY): an alias of the pre-10.6 kind, whose record is in the
+/// resource fork, is read as a file that is not an alias.
+unsafe extern "C" fn bookmark_data_with_contents_of_url(
+    _class: Id,
+    _sel: Sel,
+    url: Id,
+    error: *mut Id,
+) -> Id {
+    // `autoreleased` is an error the caller does not own.
+    let fail = |autoreleased: Id| {
+        if !error.is_null() {
+            // SAFETY: the caller's `NSError **`.
+            unsafe { *error = autoreleased };
+        }
+        std::ptr::null_mut()
+    };
+    // SAFETY: an `NSURL`, or nil.
+    let Some(path) = (unsafe { file_path_of(url) }) else {
+        return fail(crate::error::make(
+            "NSCocoaErrorDomain",
+            FILE_READ_UNKNOWN,
+            "The file couldn\u{2019}t be opened.",
+        ));
+    };
+    let contents = match std::fs::read(prefix::ns::existing_host_path(&path)) {
+        Ok(contents) => Some(contents),
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let description = format!(
+                "The file \u{201c}{name}\u{201d} couldn\u{2019}t be opened because there is no such file."
+            );
+            let shown = crate::string::from_str(&path);
+            let underlying = crate::error::make(
+                "NSPOSIXErrorDomain",
+                i64::from(darwin::errno::from_host(libc::ENOENT)),
+                &cause.to_string(),
+            );
+            let entries = [
+                ("NSFilePath", shown),
+                ("NSURL", url),
+                ("NSUnderlyingError", underlying),
+            ];
+            let made = crate::error::create(
+                "NSCocoaErrorDomain",
+                FILE_READ_NO_SUCH_FILE,
+                &description,
+                &entries,
+            );
+            objc::arc::release(shown);
+            return fail(objc::arc::autorelease(made));
+        }
+        Err(_) => None,
+    };
+    let alias = std::ffi::CString::new(path.as_bytes())
+        .ok()
+        .and_then(|guest| darwin::xattr::read(&guest, c"com.apple.FinderInfo"))
+        .and_then(|info| Some(u16::from_be_bytes(info.get(FINDER_FLAGS)?.try_into().ok()?)))
+        .is_some_and(|flags| flags & IS_ALIAS != 0);
+    match contents {
+        Some(contents) if alias && contents.starts_with(BOOKMARK_MAGIC) => {
+            let data = corefoundation::collections::new_data(contents);
+            // SAFETY: a fresh data object.
+            unsafe { corefoundation::api::CFAutorelease(data) as Id }
+        }
+        _ => fail(crate::error::make(
+            "NSCocoaErrorDomain",
+            FILE_READ_UNKNOWN,
+            "The file couldn\u{2019}t be opened.",
+        )),
     }
 }
 
@@ -989,8 +1199,14 @@ pub(crate) fn install() {
         "fileURLWithPath:isDirectory:relativeToURL:"
             => file_url_with_path_is_directory_relative_to_url, c"@36@0:8@16c24@28";
         "URLWithString:relativeToURL:" => url_with_string_relative_to_url, c"@32@0:8@16@24";
+        "bookmarkDataWithContentsOfURL:error:" => bookmark_data_with_contents_of_url,
+            c"@32@0:8@16^@24";
+        "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:"
+            => url_by_resolving_bookmark_data, c"@56@0:8@16Q24@32^c40^@48";
     });
     methods!(abstract_class, {
+        "bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:"
+            => bookmark_data_with_options, c"@48@0:8Q16@24@32^@40";
         "initWithString:" => init_with_string, c"@24@0:8@16";
         "initWithString:relativeToURL:" => init_with_string_relative_to_url, c"@32@0:8@16@24";
         "initFileURLWithPath:relativeToURL:" => init_file_url_with_path_relative_to_url,
@@ -1009,6 +1225,7 @@ pub(crate) fn install() {
         "path" => path, c"@16@0:8";
         "relativePath" => relative_path, c"@16@0:8";
         "relativeString" => relative_string, c"@16@0:8";
+        "dataRepresentation" => data_representation, c"@16@0:8";
         "baseURL" => base_url, c"@16@0:8";
         "standardizedURL" => standardized_url, c"@16@0:8";
         "filePathURL" => file_path_url, c"@16@0:8";
@@ -1024,6 +1241,8 @@ pub(crate) fn install() {
         "fragment" => fragment, c"@16@0:8";
         "resourceSpecifier" => resource_specifier, c"@16@0:8";
         "isFileURL" => is_file_url, c"c16@0:8";
+        "startAccessingSecurityScopedResource" => start_accessing_security_scope, c"c16@0:8";
+        "stopAccessingSecurityScopedResource" => stop_accessing_security_scope, c"v16@0:8";
         "hasDirectoryPath" => has_directory_path, c"c16@0:8";
         "fileSystemRepresentation" => file_system_representation, c"*16@0:8";
         "getFileSystemRepresentation:maxLength:" => get_file_system_representation, c"c32@0:8*16Q24";
@@ -1066,7 +1285,7 @@ mod tests {
             (libc::EIO, 256),
         ] {
             assert_eq!(
-                super::reachability_error_code(&std::io::Error::from_raw_os_error(errno)),
+                super::reachability_error_code(&libc::os::error::from_errno(errno)),
                 expected
             );
         }

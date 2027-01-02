@@ -20,6 +20,108 @@ pub(super) fn known_helper(
     }
 }
 
+/// AIR intrinsics whose lowering needs constants of the result type.
+///
+/// FIXME (ACCURACY): `saturate(NaN)` is 0 in Metal, but SPIR-V's `FClamp`
+/// leaves a NaN input undefined.
+pub(super) fn typed_air_intrinsic(
+    name: &str,
+    arguments: &[Operand],
+    result: &Type,
+) -> Option<Result<InstructionKind, TranslateError>> {
+    match air_operation(name)? {
+        "convert" => match arguments {
+            [value] => integer_conversion(name, value, result).map(Ok),
+            _ => None,
+        },
+        "saturate" => Some(match arguments {
+            [value] => float_splat(result, 0.0).and_then(|min| {
+                Ok(InstructionKind::FloatClamp {
+                    value: value.clone(),
+                    min,
+                    max: float_splat(result, 1.0)?,
+                })
+            }),
+            _ => Err(semantic(format!("LLVM intrinsic {name} takes one operand"))),
+        }),
+        _ => None,
+    }
+}
+
+/// `air.convert.<kind>.<type>.<kind>.<type>` between integers of two widths.
+/// A conversion to `bool` asks whether the value is nonzero.
+fn integer_conversion(name: &str, value: &Operand, result: &Type) -> Option<InstructionKind> {
+    let suffix: Vec<_> = name.split('.').skip(2).collect();
+    let ["u" | "s", to, source @ ("u" | "s"), from] = suffix.as_slice() else {
+        return None;
+    };
+    // `i32` or `v2i32`.
+    let bits = |ty: &str| ty.rsplit_once('i')?.1.parse::<u32>().ok();
+    let (to, from_bits) = (bits(to)?, bits(from)?);
+    let op = match () {
+        () if to == from_bits => return None,
+        () if to == 1 => {
+            let source = Type::Int {
+                bits: from_bits as u8,
+                signed: false,
+            };
+            let source = match result {
+                Type::Vector { lanes, .. } => Type::Vector {
+                    element: Box::new(source),
+                    lanes: *lanes,
+                },
+                _ => source,
+            };
+            return Some(InstructionKind::IntegerCompare {
+                predicate: IntegerPredicate::NotEqual,
+                lhs: value.clone(),
+                rhs: zero_composite(&source).ok()?,
+            });
+        }
+        () if to < from_bits => ConvertOp::IntegerTruncate,
+        () if *source == "s" => ConvertOp::SignExtend,
+        () => ConvertOp::ZeroExtend,
+    };
+    Some(InstructionKind::Convert {
+        op,
+        value: value.clone(),
+    })
+}
+
+/// The operation of an `air.` intrinsic name, without its accuracy prefix.
+fn air_operation(name: &str) -> Option<&str> {
+    let operation = name.strip_prefix("air.")?.split('.').next()?;
+    Some(
+        operation
+            .strip_prefix("fast_")
+            .or_else(|| operation.strip_prefix("precise_"))
+            .unwrap_or(operation),
+    )
+}
+
+/// `value` in every lane of a floating scalar or vector type.
+pub(super) fn float_splat(ty: &Type, value: f64) -> Result<Operand, TranslateError> {
+    match ty {
+        Type::Float { bits: 16 } => Ok(Operand::Float {
+            ty: ty.clone(),
+            bits: u64::from(half::f16::from_f64(value).to_bits()),
+        }),
+        Type::Float { bits: 32 } => Ok(Operand::Float {
+            ty: ty.clone(),
+            bits: u64::from((value as f32).to_bits()),
+        }),
+        Type::Float { bits: 64 } => Ok(Operand::Float {
+            ty: ty.clone(),
+            bits: value.to_bits(),
+        }),
+        Type::Vector { element, lanes } => Ok(Operand::Composite {
+            ty: ty.clone(),
+            elements: vec![float_splat(element, value)?; usize::from(*lanes)],
+        }),
+        _ => Err(semantic("AIR floating intrinsic has a non-floating type")),
+    }
+}
+
 /// Decode an AIR intrinsic name into a Metal IR operation.
 ///
 /// AIR names are `air.<operation>[.<type suffix>]*`, where the operation may
@@ -199,6 +301,12 @@ pub(super) fn air_intrinsic(
         "asin" => unary(FloatUnaryOp::Asin),
         "acos" => unary(FloatUnaryOp::Acos),
         "atan" => unary(FloatUnaryOp::Atan),
+        "sinh" => unary(FloatUnaryOp::Sinh),
+        "cosh" => unary(FloatUnaryOp::Cosh),
+        "tanh" => unary(FloatUnaryOp::Tanh),
+        "asinh" => unary(FloatUnaryOp::Asinh),
+        "acosh" => unary(FloatUnaryOp::Acosh),
+        "atanh" => unary(FloatUnaryOp::Atanh),
         "floor" => unary(FloatUnaryOp::Floor),
         "ceil" => unary(FloatUnaryOp::Ceil),
         "round" => unary(FloatUnaryOp::Round),
@@ -512,6 +620,20 @@ pub(super) fn air_texture_intrinsic(
                 },
                 rest => rest,
             };
+            // Newer AIR ends with a minimum level-of-detail clamp, where 0
+            // clamps nothing; Metal IR has no clamp to carry another.
+            let levels = usize::from(gradient.is_none()) * 2;
+            let rest = match rest {
+                [head @ .., clamp] if head.len() == levels => match clamp {
+                    Operand::Float { bits: 0, .. } => head,
+                    _ => {
+                        return Err(semantic(format!(
+                            "AIR intrinsic air.{operation} has a minimum level-of-detail clamp, which needs Metal IR lowering"
+                        )));
+                    }
+                },
+                rest => rest,
+            };
             // A gradient sample carries no level-of-detail flag: the
             // derivatives are the level.
             let (lod, bias) = match (gradient.is_some(), rest) {
@@ -533,11 +655,12 @@ pub(super) fn air_texture_intrinsic(
             }))
         }
         "read" => {
-            // (texture, coordinate, [array index], level or sample index).
+            // (texture, coordinate, [array index or cube face], level or
+            //  sample index, [access qualifier]).
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -545,7 +668,7 @@ pub(super) fn air_texture_intrinsic(
             } else {
                 (None, rest)
             };
-            let [selector] = rest else {
+            let ([selector] | [selector, _]) = rest else {
                 return Err(malformed());
             };
             Ok(Some(InstructionKind::TextureRead {
@@ -560,7 +683,7 @@ pub(super) fn air_texture_intrinsic(
             let [texture, coordinate, rest @ ..] = arguments else {
                 return Err(malformed());
             };
-            let (array_index, rest) = if array {
+            let (array_index, rest) = if array || shape == "cube" {
                 let [index, rest @ ..] = rest else {
                     return Err(malformed());
                 };
@@ -581,6 +704,12 @@ pub(super) fn air_texture_intrinsic(
                 value: value.clone(),
             }))
         }
+        "get_num_samples" => match arguments {
+            [texture] => Ok(Some(InstructionKind::TextureQuerySamples {
+                texture: texture.clone(),
+            })),
+            _ => Err(malformed()),
+        },
         "get_width" | "get_height" | "get_depth" => {
             let [texture, lod @ ..] = arguments else {
                 return Err(malformed());

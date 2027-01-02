@@ -16,6 +16,7 @@ pub mod object;
 pub mod property;
 pub mod protocol;
 pub mod sel;
+pub mod send;
 pub mod shorthand;
 
 use std::sync::Once;
@@ -151,6 +152,7 @@ exports::exports! {
         "objc_retainAutorelease" => api::objc_retainAutorelease,
         "objc_retainAutoreleaseReturnValue" => api::objc_retainAutoreleaseReturnValue,
         "objc_retainAutoreleasedReturnValue" => api::objc_retainAutoreleasedReturnValue,
+        "objc_claimAutoreleasedReturnValue" => api::objc_claimAutoreleasedReturnValue,
         "objc_unsafeClaimAutoreleasedReturnValue" => api::objc_unsafeClaimAutoreleasedReturnValue,
         "objc_storeStrong" => api::objc_storeStrong,
         "objc_initWeak" => api::objc_initWeak,
@@ -180,6 +182,8 @@ exports::exports! {
         "objc_setProperty_atomic_copy" => shorthand::objc_setProperty_atomic_copy,
         "objc_setProperty_nonatomic_copy" => shorthand::objc_setProperty_nonatomic_copy,
         "objc_copyStruct" => shorthand::objc_copyStruct,
+        "objc_copyCppObjectAtomic" => shorthand::objc_copyCppObjectAtomic,
+        "objc_setExceptionPreprocessor" => shorthand::objc_setExceptionPreprocessor,
         "objc_retainBlock" => shorthand::objc_retainBlock,
         "objc_enumerationMutation" => shorthand::objc_enumerationMutation,
         "objc_setEnumerationMutationHandler" => shorthand::objc_setEnumerationMutationHandler,
@@ -231,16 +235,19 @@ static EMPTY_CACHE: ObjcCache = ObjcCache {
     buckets: [0],
 };
 
-/// The classes this crate owns, as opposed to a framework's.
-///
-/// One, and it is the one the system's libobjc owns too.
-pub const ROOT_CLASSES: &[&str] = &["NSObject"];
+/// The classes this crate owns, as opposed to a framework's: the ones the
+/// system's libobjc owns too.
+pub const ROOT_CLASSES: &[&str] = &["NSObject", "Protocol"];
 
 /// The hooks each `objc_setHook_*` chain starts with, by the private name a
 /// guest that is handed one as the hook it replaced calls it through. Two may
 /// share an address, folded as identical code; their signatures agree.
-pub fn default_hooks() -> [(&'static str, u64); 3] {
+pub fn default_hooks() -> [(&'static str, u64); 4] {
     [
+        (
+            "rosemary_objc_default_exception_preprocessor",
+            shorthand::DEFAULT_EXCEPTION_PREPROCESSOR as *const () as u64,
+        ),
         (
             "rosemary_objc_default_getClass_hook",
             api::DEFAULT_GET_CLASS_HOOK as *const () as u64,

@@ -12,6 +12,7 @@ use objc::sel::Sel;
 use crate::compositor::{Command, Event, Monitor};
 use crate::engine::{self, Block, Engine, HostBlock};
 use crate::gtk::{self, Ptr};
+use crate::guest::{Weak, guest_url, host_url};
 use crate::{clipboard, configuration, keys, send};
 
 /// What WebKit on macOS sends; with Studio's application name appended, as
@@ -50,6 +51,10 @@ struct View {
     cursor: Option<&'static str>,
     /// `-customUserAgent`, which replaces the configuration's agent.
     custom_user_agent: Option<String>,
+    // FIXME (ACCURACY): WebKitGTK has no link preview UI.
+    allows_link_preview: bool,
+    /// `-pageZoom`, the scale of the whole page.
+    page_zoom: f64,
 }
 
 #[derive(Clone, PartialEq)]
@@ -61,35 +66,6 @@ struct Configured {
     monitor: Option<Monitor>,
     /// Whether its window's presenter draws dma-bufs.
     dmabuf: bool,
-}
-
-/// A zeroing weak reference, boxed so that its slot keeps its address while
-/// the view list moves.
-struct Weak(Box<Id>);
-
-impl Weak {
-    fn new() -> Weak {
-        Weak(Box::new(std::ptr::null_mut()))
-    }
-
-    fn set(&mut self, object: Id) {
-        objc::arc::store_weak(&mut *self.0, object);
-    }
-
-    /// The object, autoreleased, or nil once it is gone.
-    fn get(&mut self) -> Id {
-        let object = objc::arc::load_weak_retained(&mut *self.0);
-        match object.is_null() {
-            true => object,
-            false => objc::arc::autorelease(object),
-        }
-    }
-}
-
-impl Drop for Weak {
-    fn drop(&mut self) {
-        objc::arc::destroy_weak(&mut *self.0);
-    }
 }
 
 thread_local! {
@@ -118,41 +94,6 @@ fn with_object<R>(object: Id, body: impl FnOnce(&mut View) -> R) -> Option<R> {
 /// configuration, for the WebKit1 `WebView` built on this one.
 pub(crate) fn parts_of(object: Id) -> Option<(usize, Ptr, Id)> {
     with_object(object, |v| (v.id, v.gtk as Ptr, v.configuration as Id)).filter(|p| !p.1.is_null())
-}
-
-/// A `file:` URL with its path respelled by `respell`; anything else as is.
-fn respell_file_url(url: &str, respell: impl FnOnce(&str) -> Option<String>) -> String {
-    if !url.starts_with("file://") {
-        return url.to_string();
-    }
-    let at = url.find(['?', '#']).unwrap_or(url.len());
-    let (address, suffix) = url.split_at(at);
-    let parsed = corefoundation::url::new(address);
-    // SAFETY: a URL this call just made.
-    let path = unsafe { corefoundation::url::as_url(parsed) }.and_then(|u| u.file_path());
-    unsafe { corefoundation::api::CFRelease(parsed) };
-    let Some(respelled) = path.and_then(|p| respell(&p)) else {
-        return url.to_string();
-    };
-    let rebuilt = corefoundation::url::new_file_url(&respelled, address.ends_with('/'));
-    // SAFETY: as above.
-    let text = unsafe { corefoundation::url::as_url(rebuilt) }.map(|u| u.text.clone());
-    unsafe { corefoundation::api::CFRelease(rebuilt) };
-    text.map_or_else(|| url.to_string(), |text| text + suffix)
-}
-
-/// A guest's `file:` URL as the web process, a host process, has to open it.
-pub(crate) fn host_url(url: &str) -> String {
-    respell_file_url(url, |path| {
-        Some(prefix::ns::host_path(path).to_string_lossy().into_owned())
-    })
-}
-
-/// A `file:` URL WebKitGTK reports, as the guest spells it.
-pub(crate) fn guest_url(url: &str) -> String {
-    respell_file_url(url, |path| {
-        prefix::ns::to_guest(std::path::Path::new(path)).map(|p| p.to_string_lossy().into_owned())
-    })
 }
 
 /// The object a callback's id belongs to.
@@ -899,6 +840,62 @@ unsafe extern "C" fn set_custom_user_agent(receiver: Id, _sel: Sel, agent: Id) {
     unsafe { apply_user_agent(engine, gtk, configuration, &agent) };
 }
 
+unsafe extern "C" fn allows_link_preview(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(with_object(receiver, |v| v.allows_link_preview).unwrap_or(true))
+}
+
+unsafe extern "C" fn set_allows_link_preview(receiver: Id, _sel: Sel, allowed: u8) {
+    with_object(receiver, |v| v.allows_link_preview = allowed != 0);
+}
+
+/// `-tabFocusesLinks` for the live views whose configuration holds
+/// `preferences`: a change on macOS reaches the views already made with them.
+pub(crate) fn apply_tab_focuses_links(preferences: Id, enabled: bool) {
+    let Some(engine) = engine::get() else {
+        return;
+    };
+    // Collected first: GTK may call back into a view while the list is borrowed.
+    let views: Vec<Ptr> = VIEWS.with(|views| {
+        views
+            .borrow()
+            .iter()
+            // SAFETY: a configuration each view retains.
+            .filter(|v| {
+                v.gtk != 0
+                    && unsafe { configuration::preferences_of(v.configuration as Id) }
+                        == preferences
+            })
+            .map(|v| v.gtk as Ptr)
+            .collect()
+    });
+    for gtk in views {
+        // SAFETY: a live `WebKitWebView` and its own settings.
+        unsafe {
+            let settings = (engine.api.webkit_web_view_get_settings)(gtk);
+            (engine.api.webkit_settings_set_enable_tabs_to_links)(settings, c_int::from(enabled));
+        }
+    }
+}
+
+const DEFAULT_PAGE_ZOOM: f64 = 1.0;
+
+/// `-pageZoom`.
+unsafe extern "C" fn page_zoom(receiver: Id, _sel: Sel) -> f64 {
+    with_object(receiver, |v| v.page_zoom).unwrap_or(DEFAULT_PAGE_ZOOM)
+}
+
+/// `-setPageZoom:`. WebKitGTK's zoom level scales the whole page unless it is
+/// told to zoom text only, which nothing here tells it.
+unsafe extern "C" fn set_page_zoom(receiver: Id, _sel: Sel, zoom: f64) {
+    if with_object(receiver, |v| v.page_zoom = zoom).is_none() {
+        return;
+    }
+    if let Some((engine, gtk)) = gtk_of(receiver) {
+        // SAFETY: the view's live `WebKitWebView`.
+        unsafe { (engine.api.webkit_web_view_set_zoom_level)(gtk, zoom) };
+    }
+}
+
 /// `agent` as WebKitGTK accepts it for the `User-Agent` header.
 ///
 /// WebKitGTK refuses a user agent that is not a list of `product/version`
@@ -968,14 +965,25 @@ unsafe fn make_gtk_view(engine: &Engine, configuration: Id, id: usize) -> Ptr {
     };
     let agent = gtk::c_string(&header);
     // SAFETY: a configuration's preferences.
-    let developer =
-        unsafe { configuration::preferences(configuration::preferences_of(configuration)) }
-            .is_some_and(|p| p.developer_extras);
+    let preferences =
+        unsafe { configuration::preferences(configuration::preferences_of(configuration)) };
+    let developer = preferences.as_ref().is_some_and(|p| p.developer_extras);
+    let tabs_to_links = preferences.as_ref().is_some_and(|p| p.tab_focuses_links);
+    // FIXME (ACCURACY): WebKitGTK has one switch for all media, so asking for
+    // a gesture before audio alone also holds back silent video.
+    // SAFETY: a configuration.
+    let gesture = unsafe { configuration::media_requiring_user_action_of(configuration) }
+        != configuration::AUDIOVISUAL_MEDIA_TYPE_NONE;
     // SAFETY: the view's own settings, and a string they copy.
     unsafe {
         let settings = (api.webkit_web_view_get_settings)(gtk);
         (api.webkit_settings_set_user_agent)(settings, agent.as_ptr());
         (api.webkit_settings_set_enable_developer_extras)(settings, c_int::from(developer));
+        (api.webkit_settings_set_enable_tabs_to_links)(settings, c_int::from(tabs_to_links));
+        (api.webkit_settings_set_media_playback_requires_user_gesture)(
+            settings,
+            c_int::from(gesture),
+        );
         (api.webkit_settings_set_enable_write_console_messages_to_stdout)(
             settings,
             c_int::from(engine::tracing()),
@@ -1119,20 +1127,28 @@ unsafe extern "C" fn init_with_frame_configuration(
     let mut gtk = std::ptr::null_mut();
     let mut window = None;
     if let Some(engine) = engine::get() {
-        // SAFETY: a configuration, made or retained above.
-        gtk = unsafe { make_gtk_view(engine, configuration, id) };
-        if !gtk.is_null() {
-            window = make_window(
-                engine,
-                gtk,
-                frame.size.width.round() as c_int,
-                frame.size.height.round() as c_int,
-            );
-            if window.is_none() {
-                engine::warn_once(
-                    "a web view's GTK window has no Wayland surface; it will not show",
+        // WebKit can probe EGL and Vulkan in g_object_new before GTK
+        // probes Vulkan again when it realizes the window.
+        if let Err(error) = engine::with_large_stack(|| {
+            // SAFETY: a configuration, made or retained above.
+            gtk = unsafe { make_gtk_view(engine, configuration, id) };
+            if !gtk.is_null() {
+                window = make_window(
+                    engine,
+                    gtk,
+                    frame.size.width.round() as c_int,
+                    frame.size.height.round() as c_int,
                 );
+                if window.is_none() {
+                    engine::warn_once(
+                        "a web view's GTK window has no Wayland surface; it will not show",
+                    );
+                }
             }
+        }) {
+            engine::warn_once(&format!(
+                "could not allocate a larger stack for WebKit: {error}"
+            ));
         }
     }
     let (window, surface) = window.unwrap_or((std::ptr::null_mut(), 0));
@@ -1152,6 +1168,8 @@ unsafe extern "C" fn init_with_frame_configuration(
             modifier_flags: 0,
             cursor: None,
             custom_user_agent: None,
+            allows_link_preview: true,
+            page_zoom: DEFAULT_PAGE_ZOOM,
         })
     });
     receiver
@@ -1322,6 +1340,7 @@ pub fn tick(engine: &Engine) {
                 let kind = match picture.picture {
                     appkit::backing::Picture::Pixels(_) => "pixel",
                     appkit::backing::Picture::Dmabuf(_) => "dma-buf",
+                    appkit::backing::Picture::Rendered(_) => "OpenGL",
                 };
                 eprintln!(
                     "rosemary: webkit: view {id}: new {}x{} {kind} frame",
@@ -1414,11 +1433,7 @@ unsafe extern "C" fn reset_cursor_rects(receiver: Id, _sel: Sel) {
     let class = objc::class::lookup(c"NSCursor").expect("registered by AppKit");
     // SAFETY: each cursor class method is `id (Class, SEL)`.
     let cursor = unsafe {
-        let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        send(
-            objc::class::ptr(class) as Id,
-            objc::sel::get(cursor_selector(name)),
-        )
+        objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get(cursor_selector(name)); Id)
     };
     appkit::cursor::add_rect(receiver, appkit::view::bounds_of(receiver), cursor);
 }
@@ -1587,7 +1602,10 @@ unsafe extern "C" fn load_file_url(receiver: Id, sel: Sel, url: Id, access: Id) 
 }
 
 fn file_within_access(file: &std::path::Path, root: &std::path::Path) -> bool {
-    let (Ok(file), Ok(root)) = (file.canonicalize(), root.canonicalize()) else {
+    let (Ok(file), Ok(root)) = (
+        libc::os::fs::canonicalize(file),
+        libc::os::fs::canonicalize(root),
+    ) else {
         return false;
     };
     file.is_file() && (file == root || (root.is_dir() && file.starts_with(root)))
@@ -2077,6 +2095,10 @@ pub fn install() {
         "evaluateJavaScript:completionHandler:" => evaluate_javascript, c"v32@0:8@16@?24";
         "customUserAgent" => custom_user_agent, c"@16@0:8";
         "setCustomUserAgent:" => set_custom_user_agent, c"v24@0:8@16";
+        "allowsLinkPreview" => allows_link_preview, c"c16@0:8";
+        "setAllowsLinkPreview:" => set_allows_link_preview, c"v20@0:8c16";
+        "pageZoom" => page_zoom, c"d16@0:8";
+        "setPageZoom:" => set_page_zoom, c"v24@0:8d16";
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
         "acceptsFirstResponder" => yes, c"c16@0:8";
         "becomeFirstResponder" => become_first_responder, c"c16@0:8";
@@ -2160,7 +2182,7 @@ mod tests {
         #[cfg(unix)]
         {
             let link = allowed.join("escape.html");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            libc::os::fs::symlink(&outside, &link).unwrap();
             assert!(!file_within_access(&link, &allowed));
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -2169,6 +2191,14 @@ mod tests {
     #[test]
     #[ignore = "requires WebKitGTK and a private compositor; run alone"]
     fn load_request_sends_custom_headers_to_http_server() {
+        let thread = std::thread::Builder::new();
+        // Match the app fiber size only where WebKit can switch stacks.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let thread = thread.stack_size(256 * 1024);
+        thread.spawn(check_request_headers).unwrap().join().unwrap();
+    }
+
+    fn check_request_headers() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::time::{Duration, Instant};

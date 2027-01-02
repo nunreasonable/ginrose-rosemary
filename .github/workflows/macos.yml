@@ -1,0 +1,78 @@
+name: macos
+
+# Called by release.yml for tagged releases, or run by hand. The archive is
+# cross-compiled on Linux against the Rosemary SDK (docs/sdk.md), so no macOS
+# runner takes part; nix/macos.nix checks the binaries' architecture,
+# signatures and linkage as it builds them.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: package (${{ matrix.arch }}-macos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            access-tokens = github.com=${{ github.token }}
+
+      # See release.yml: crane's cargoArtifacts are what the cache saves.
+      - uses: cachix/cachix-action@v16
+        with:
+          name: rosemary
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build
+        run: nix build --print-build-logs -o result-macos .#rosemary-${{ matrix.arch }}-darwin-archive
+
+      # Not a compile: a difference means the download is not reproducible.
+      - name: Check determinism
+        run: nix build --print-build-logs --rebuild .#rosemary-${{ matrix.arch }}-darwin-archive
+
+      - name: Collect
+        id: collect
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          name="Rosemary-${version}-${{ matrix.arch }}-macos"
+          mkdir dist
+          cp "result-macos/${name}.tar.gz" dist/
+          chmod u+w dist/*
+          (cd dist && sha256sum -- * | tee SHA256SUMS.${{ matrix.arch }}-macos)
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      # Provenance for every push, as the other archives have. Pull requests
+      # get no OIDC token.
+      - name: Attest
+        id: attest
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Copy attestation to the correct directory
+        if: github.event_name == 'push'
+        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.collect.outputs.name }}.intoto.jsonl'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.collect.outputs.name }}
+          path: dist/
+          if-no-files-found: error

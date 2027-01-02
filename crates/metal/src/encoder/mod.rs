@@ -7,6 +7,7 @@ mod hazards;
 mod parallel;
 mod pass;
 mod queue;
+mod recorder;
 mod render;
 mod retire;
 mod state;
@@ -14,7 +15,6 @@ mod target;
 mod viewport;
 mod visibility;
 
-use bind::*;
 use blit::*;
 use command_buffer::*;
 use compute::*;
@@ -23,6 +23,7 @@ use hazards::*;
 use parallel::*;
 use pass::*;
 use queue::*;
+use recorder::*;
 use render::*;
 use retire::*;
 use state::*;
@@ -32,11 +33,18 @@ use visibility::*;
 
 use objc::address::AddressSet;
 
+use crate::resource::surface::{self, SurfaceImage};
+
 #[cfg(target_os = "macos")]
 pub(crate) use pass::AttachmentDescriptor;
 pub(crate) use pass::RenderPassDescriptor;
 pub(crate) use queue::new_command_queue;
+pub(crate) use recorder::Recorder;
+#[cfg(test)]
+pub(crate) use recorder::{call_for_test, records_on_a_thread, settle_for_test};
 pub(crate) use retire::Submission;
+#[cfg(test)]
+pub(crate) use visibility::queries_taken;
 
 use ash::vk;
 use metal_translate::ir::ResourceKind;
@@ -80,8 +88,8 @@ struct BufferBinding {
     /// Whether `buffer` is an upload chunk `-setBytes:` copied into, whose
     /// offset can be a dynamic one.
     uploaded: bool,
-    /// The `MTLBuffer` bound, which the command buffer has retained, or null
-    /// for `-setBytes:` copies.
+    /// The guest's buffer, for reading an argument buffer's records. Null for
+    /// copied bytes. Kept by the command buffer's handle.
     object: Id,
 }
 
@@ -242,16 +250,17 @@ struct BindPoint {
 
 pub(crate) struct CommandQueue {
     pub gpu: &'static Gpu,
-    pub device: Id,
-    pending: Mutex<std::collections::VecDeque<PendingCommand>>,
+    device: OwnedObjcRef,
+    order: Arc<CommitOrder>,
 }
 
+/// The half of a command buffer its recording is made in. See [`recorder`].
 pub(crate) struct CommandBuffer {
     pub gpu: &'static Gpu,
     /// Two timestamps around the whole recording. They back `gpuStartTime`
     /// and `gpuEndTime`, and also the optional GPU-time statistic.
     timestamps: vk::QueryPool,
-    pub queue: Id,
+    order: Arc<CommitOrder>,
     pub pool: vk::CommandPool,
     pub command_buffer: vk::CommandBuffer,
     pub fence: vk::Fence,
@@ -265,20 +274,15 @@ pub(crate) struct CommandBuffer {
     /// never written again once a draw has used it, so a draw which needs the
     /// same descriptors binds it rather than allocating and writing another.
     written_sets: WrittenSets,
-    /// Objects the recording refers to, retained until the work completes.
-    /// Each is retained once however often it is bound: a retain is a global
-    /// lock in the Objective-C runtime, and a frame binds the same objects
-    /// thousands of times.
+    /// Objects the recording itself adds to those the guest named, such as a
+    /// pass's internal attachments, retained until the work completes.
     retained: Vec<OwnedObjcRef>,
     retained_set: AddressSet,
-    /// Chunks `-setBytes:` copies are cut from, and how far into the last
-    /// one the copies have reached.
-    uploads: Vec<GpuBuffer>,
-    upload_used: u64,
+    arena: UploadArena,
     /// Blit sources read from host pages at commit; see [`Self::copy_source`].
     snapshots: Vec<Snapshot>,
-    /// Upload memory for snapshots too large for an upload chunk.
-    staging: Vec<GpuBuffer>,
+    /// Surfaces its passes and copies wrote, copied out at commit.
+    surface_writes: Vec<Arc<SurfaceImage>>,
     framebuffers: Vec<vk::Framebuffer>,
     /// Sub-encoders' secondary command buffers this one executes.
     secondaries: Vec<gpu::SecondaryContext>,
@@ -286,16 +290,12 @@ pub(crate) struct CommandBuffer {
     /// which records into a secondary command buffer and is never committed:
     /// its parallel encoder adopts everything it holds.
     secondary: bool,
-    /// Whether that secondary command buffer has been ended.
-    secondary_closed: bool,
     /// `ROSEMARY_PASS_OUT`: attachment readbacks written once the work is done.
     captures: Vec<crate::capture::Capture>,
-    scheduled_handlers: Vec<OwnedBlock>,
-    completed_handlers: Vec<OwnedBlock>,
-    /// Drawables `-presentDrawable:` asked for, presented once the work is done.
-    presents: Vec<OwnedObjcRef>,
     completion: Arc<CommandCompletion>,
     recording: bool,
+    /// The encoder open on it, except while ops run on that.
+    encoder: Option<Box<Encoder>>,
     /// `ROSEMARY_METAL_PROFILE`: shared with its parallel sub-encoders.
     profile: Option<Arc<crate::profile::Profile>>,
     occlusion: Occlusion,
@@ -305,6 +305,7 @@ pub(crate) struct CommandBuffer {
 }
 
 pub(crate) struct Encoder {
+    /// The command buffer this is, or was, the open encoder of.
     pub command_buffer: Id,
     pub kind: Kind,
     /// `MTLDispatchTypeConcurrent`: dispatches may overlap, and the guest
@@ -370,6 +371,8 @@ pub(crate) struct Encoder {
     attachments: Vec<(vk::Image, vk::ImageAspectFlags)>,
     /// The tracked images a blit encoder's copies wrote and read.
     copies: Hazards,
+    /// What a blit encoder's copies touched since they were last ordered.
+    copy_accesses: CopyAccesses,
     /// Whether this encoder may write anything but its attachments or
     /// tracked images: a resource a shader writes, a resolve copy, query
     /// results, an attachment whose memory another resource can share, a
@@ -394,6 +397,128 @@ pub(crate) struct Encoder {
     dynamic_offsets: Vec<u32>,
     vertex_buffers: [(vk::Buffer, u64); SLOTS],
     index_buffer: (vk::Buffer, u64, vk::IndexType),
+    /// The descriptor infos a set write points into, kept between writes: a
+    /// draw whose bindings changed writes a set, and a game draws thousands
+    /// of times a frame.
+    descriptor_scratch: DescriptorScratch,
+}
+
+/// The growable buffers an encoder fills as it records, kept from one encoder
+/// to the next with their contents cleared: a frame makes dozens of encoders,
+/// and each one's first draws grew every buffer here from nothing again.
+#[derive(Default)]
+struct EncoderScratch {
+    wanted: [Vec<DescriptorEntry>; SETS],
+    cached_entries: [Vec<DescriptorEntry>; SETS],
+    dynamic_offsets: Vec<u32>,
+    bound_offsets: [Vec<u32>; 2],
+    descriptor_scratch: DescriptorScratch,
+    attachments: Vec<(vk::Image, vk::ImageAspectFlags)>,
+}
+
+/// Scratch left by encoders that have gone, for the next ones. It holds at
+/// most as many as were ever alive at once.
+static ENCODER_SCRATCH: Mutex<Vec<EncoderScratch>> = Mutex::new(Vec::new());
+
+impl EncoderScratch {
+    /// Scratch from an encoder that has gone, or new.
+    fn take() -> Self {
+        ENCODER_SCRATCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Empty every buffer, keeping its capacity, and keep the lot.
+    fn give_back(mut self) {
+        for entries in self.wanted.iter_mut().chain(self.cached_entries.iter_mut()) {
+            entries.clear();
+        }
+        self.dynamic_offsets.clear();
+        for offsets in &mut self.bound_offsets {
+            offsets.clear();
+        }
+        self.descriptor_scratch.clear();
+        self.attachments.clear();
+        ENCODER_SCRATCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self);
+    }
+}
+
+impl Encoder {
+    /// Start-of-encoder state for the buffers [`EncoderScratch`] carries: no
+    /// set cached or bound, nothing wanted, no attachments.
+    fn scratch_fields(
+        scratch: EncoderScratch,
+    ) -> (
+        [BindPoint; 2],
+        [SetCache; SETS],
+        [Vec<DescriptorEntry>; SETS],
+        Vec<u32>,
+        DescriptorScratch,
+        Vec<(vk::Image, vk::ImageAspectFlags)>,
+    ) {
+        let EncoderScratch {
+            wanted,
+            cached_entries,
+            dynamic_offsets,
+            bound_offsets,
+            descriptor_scratch,
+            attachments,
+        } = scratch;
+        let bound = bound_offsets.map(|offsets| BindPoint {
+            offsets,
+            ..BindPoint::default()
+        });
+        let set_cache = cached_entries.map(|entries| SetCache {
+            entries,
+            ..SetCache::default()
+        });
+        (
+            bound,
+            set_cache,
+            wanted,
+            dynamic_offsets,
+            descriptor_scratch,
+            attachments,
+        )
+    }
+
+    /// Hand this encoder's buffers to the next one, as it goes.
+    fn give_back_scratch(&mut self) {
+        use std::mem::take;
+        EncoderScratch {
+            wanted: self.wanted.each_mut().map(take),
+            cached_entries: self
+                .set_cache
+                .each_mut()
+                .map(|cache| take(&mut cache.entries)),
+            dynamic_offsets: take(&mut self.dynamic_offsets),
+            bound_offsets: self.bound.each_mut().map(|bound| take(&mut bound.offsets)),
+            descriptor_scratch: take(&mut self.descriptor_scratch),
+            attachments: take(&mut self.attachments),
+        }
+        .give_back();
+    }
+}
+
+/// See [`Encoder::descriptor_scratch`].
+#[derive(Default)]
+pub(crate) struct DescriptorScratch {
+    pub buffer_infos: Vec<vk::DescriptorBufferInfo>,
+    pub image_infos: Vec<vk::DescriptorImageInfo>,
+    pub texel_views: Vec<vk::BufferView>,
+}
+
+impl DescriptorScratch {
+    pub fn clear(&mut self) {
+        self.buffer_infos.clear();
+        self.image_infos.clear();
+        self.texel_views.clear();
+    }
 }
 
 /// What orders an encoder's last recorded work against what it records next.
@@ -470,10 +595,105 @@ pub(crate) struct ClearColor {
 }
 
 impl CommandBuffer {
+    /// A recording into `context`, which has it back if it is never submitted.
+    fn new(gpu: &'static Gpu, order: Arc<CommitOrder>, context: CommandContext) -> Self {
+        Self {
+            gpu,
+            timestamps: vk::QueryPool::null(),
+            order,
+            pool: context.pool,
+            command_buffer: context.command_buffer,
+            fence: context.fence,
+            batches: Vec::new(),
+            waits: Vec::new(),
+            descriptor_pools: Vec::new(),
+            written_sets: WrittenSets::default(),
+            retained: Vec::new(),
+            retained_set: AddressSet::default(),
+            arena: UploadArena::new(gpu),
+            snapshots: Vec::new(),
+            surface_writes: Vec::new(),
+            framebuffers: Vec::new(),
+            secondaries: Vec::new(),
+            secondary: false,
+            captures: Vec::new(),
+            completion: Arc::new(CommandCompletion::new()),
+            recording: true,
+            encoder: None,
+            profile: None,
+            occlusion: Occlusion::default(),
+            hazards: Hazards::default(),
+        }
+    }
+
     pub(super) fn retain(&mut self, object: Id) {
         if !object.is_null() && self.retained_set.insert(object as usize) {
             self.retained.push(OwnedObjcRef::retain(object));
         }
+    }
+
+    /// Remember that work recorded here writes `texture`, if a surface is
+    /// its memory.
+    pub(super) fn note_surface_write(&mut self, texture: Id) {
+        if let Some(image) = surface::of_texture(texture) {
+            self.add_surface_write(image);
+        }
+    }
+
+    fn add_surface_write(&mut self, image: Arc<SurfaceImage>) {
+        if !self
+            .surface_writes
+            .iter()
+            .any(|other| Arc::ptr_eq(other, &image))
+        {
+            self.surface_writes.push(image);
+        }
+    }
+
+    /// Bring the surface images this command buffer uses up to date, and
+    /// record the copies out of those it writes. `kept` is what the guest
+    /// bound, which its half of the command buffer retains.
+    fn synchronize_surfaces(
+        &mut self,
+        kept: &[OwnedObjcRef],
+    ) -> Vec<(Arc<SurfaceImage>, GpuBuffer)> {
+        if !surface::any() {
+            return Vec::new();
+        }
+        let mut used = Vec::new();
+        for object in kept.iter().chain(&self.retained) {
+            let id = object.as_id();
+            if !object::is_kind(id, c"RosemaryMTLTexture") {
+                continue;
+            }
+            if let Some(image) = surface::of_texture(id) {
+                // SAFETY: a texture of this crate's.
+                let texture = unsafe { object::body_ref::<Texture>(id) };
+                // What a shader wrote is not known, only what it could.
+                let shader_writes = texture.descriptor.usage & gpu::USAGE_SHADER_WRITE != 0;
+                used.push((image, shader_writes));
+            }
+        }
+        for (image, shader_writes) in used {
+            if let Err(reason) = image.refresh() {
+                gpu::trace(format!(
+                    "copying a surface into its texture failed: {reason}"
+                ));
+            }
+            if shader_writes {
+                self.add_surface_write(image);
+            }
+        }
+        let mut copies = Vec::new();
+        for image in std::mem::take(&mut self.surface_writes) {
+            match image.record_copy_out(self.command_buffer) {
+                Ok(staging) => copies.push((image, staging)),
+                Err(reason) => {
+                    gpu::trace(format!("copying a texture to its surface failed: {reason}"))
+                }
+            }
+        }
+        copies
     }
 
     /// A set this command buffer already wrote with exactly `entries`.
@@ -533,43 +753,7 @@ impl CommandBuffer {
     /// Copy `bytes` into this command buffer's upload chunks, answering the
     /// buffer and offset they landed at. The copy lives until the work does.
     pub(super) fn upload(&mut self, bytes: &[u8]) -> Option<(vk::Buffer, u64)> {
-        let (buffer, offset, contents) = self.reserve(bytes.len() as u64)?;
-        // SAFETY: `reserve` handed out these `bytes.len()` mapped bytes once.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents, bytes.len()) };
-        Some((buffer, offset))
-    }
-
-    /// Set aside `length` bytes of the upload chunks for the device to write,
-    /// answering where they are and the mapping of their first byte.
-    pub(super) fn reserve(&mut self, length: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
-        // Every upload is read through a storage descriptor, a vertex or
-        // index binding, or a copy; none is a uniform buffer.
-        let alignment = self
-            .gpu
-            .limits
-            .min_storage_buffer_offset_alignment
-            .max(UPLOAD_ALIGNMENT);
-        let offset = self.upload_used.next_multiple_of(alignment);
-        let offset = match self.uploads.last() {
-            Some(_) if offset + length <= gpu::UPLOAD_CHUNK => offset,
-            _ => {
-                match self.gpu.acquire_upload_chunk() {
-                    Ok(chunk) => self.uploads.push(chunk),
-                    Err(reason) => {
-                        gpu::trace(format!("setBytes: upload chunk failed: {reason}"));
-                        return None;
-                    }
-                }
-                0
-            }
-        };
-        let chunk = self.uploads.last().expect("a chunk was just ensured");
-        self.upload_used = offset + length;
-        // SAFETY: the chunk is mapped over `UPLOAD_CHUNK` bytes, and this
-        // offset is inside it.
-        Some((chunk.buffer, offset, unsafe {
-            chunk.contents.add(offset as usize)
-        }))
+        self.arena.upload(bytes)
     }
 
     /// The buffer and offset a blit reads `offset..offset + length` of
@@ -587,11 +771,13 @@ impl CommandBuffer {
         length: u64,
     ) -> (vk::Buffer, u64) {
         // SAFETY: only buffers of this crate's reach a blit encoder.
-        let body = unsafe { object::body::<Buffer>(source) };
-        let snapshot = body.host_pages().is_some_and(|pages| !pages.imported())
+        let body = unsafe { object::body_ref::<Buffer>(source) };
+        // A managed buffer is read from its device copy, as Metal does.
+        let snapshot = body.device_copy().is_none()
+            && body.host_pages().is_some_and(|pages| !pages.imported())
             && !self.waits_for_event()
             && self.gpu.event_waits_in_flight.load(Ordering::Acquire) == 0;
-        if snapshot && let Some((buffer, at, target)) = self.reserve_snapshot(length) {
+        if snapshot && let Some((buffer, at, target)) = self.arena.reserve_any(length) {
             self.snapshots.push(Snapshot {
                 source,
                 offset,
@@ -606,7 +792,131 @@ impl CommandBuffer {
         body.device_range(offset, length)
     }
 
-    fn reserve_snapshot(&mut self, length: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
+    /// Whether any batch recorded so far, or the one recording, waits for an
+    /// event.
+    fn waits_for_event(&self) -> bool {
+        !self.waits.is_empty() || self.batches.iter().any(|batch| !batch.waits.is_empty())
+    }
+}
+
+impl Drop for CommandBuffer {
+    /// A finished recording gave everything it held to its [`Submission`], or
+    /// to its parallel encoder's command buffer. What is given back here
+    /// belongs to one which was never submitted, so nothing refers to it.
+    fn drop(&mut self) {
+        if !self.recording {
+            return;
+        }
+        let gpu = self.gpu;
+        for framebuffer in self.framebuffers.drain(..) {
+            // SAFETY: as above.
+            unsafe { gpu.device.destroy_framebuffer(framebuffer, None) };
+        }
+        for capture in self.captures.drain(..) {
+            gpu.destroy_buffer(capture.buffer);
+        }
+        for pool in self.descriptor_pools.drain(..) {
+            gpu.release_descriptor_pool(pool);
+        }
+        for secondary in self.secondaries.drain(..) {
+            gpu.release_secondary(secondary);
+        }
+        gpu.release_timestamp_pool(self.timestamps);
+        for pool in self.occlusion.take_pools() {
+            gpu.release_occlusion_pool(pool);
+        }
+        // The context goes back with the command buffer it came with, which
+        // an encoded event made the first batch's.
+        let mut recorded: Vec<_> = self.batches.drain(..).map(|b| b.command_buffer).collect();
+        recorded.push(self.command_buffer);
+        let first = recorded.remove(0);
+        if !recorded.is_empty() {
+            // SAFETY: as above; all were allocated from this pool.
+            unsafe { gpu.device.free_command_buffers(self.pool, &recorded) };
+        }
+        match self.secondary {
+            true => gpu.release_secondary(gpu::SecondaryContext {
+                pool: self.pool,
+                command_buffer: first,
+            }),
+            false => gpu.release_context(CommandContext {
+                pool: self.pool,
+                command_buffer: first,
+                fence: self.fence,
+            }),
+        }
+    }
+}
+
+/// Upload memory a command buffer's copies are cut from, given back to the
+/// device when it goes: no sooner than the work which reads it is done.
+pub(super) struct UploadArena {
+    gpu: &'static Gpu,
+    /// Chunks small copies share, and how far into the last one they reach.
+    chunks: Vec<GpuBuffer>,
+    used: u64,
+    /// Memory for copies too large for a chunk.
+    staging: Vec<GpuBuffer>,
+}
+
+impl UploadArena {
+    pub fn new(gpu: &'static Gpu) -> Self {
+        Self {
+            gpu,
+            chunks: Vec::new(),
+            used: 0,
+            staging: Vec::new(),
+        }
+    }
+
+    /// Everything reserved so far, leaving none.
+    pub fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::new(self.gpu))
+    }
+
+    /// Copy `bytes`, answering the buffer and offset they landed at.
+    pub fn upload(&mut self, bytes: &[u8]) -> Option<(vk::Buffer, u64)> {
+        let (buffer, offset, contents) = self.reserve(bytes.len() as u64)?;
+        // SAFETY: `reserve` handed out these `bytes.len()` mapped bytes once.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents, bytes.len()) };
+        Some((buffer, offset))
+    }
+
+    /// Set aside `length` bytes of the upload chunks for the device to write,
+    /// answering where they are and the mapping of their first byte.
+    pub fn reserve(&mut self, length: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
+        // Every upload is read through a storage descriptor, a vertex or
+        // index binding, or a copy; none is a uniform buffer.
+        let alignment = self
+            .gpu
+            .limits
+            .min_storage_buffer_offset_alignment
+            .max(UPLOAD_ALIGNMENT);
+        let offset = self.used.next_multiple_of(alignment);
+        let offset = match self.chunks.last() {
+            Some(_) if offset + length <= gpu::UPLOAD_CHUNK => offset,
+            _ => {
+                match self.gpu.acquire_upload_chunk() {
+                    Ok(chunk) => self.chunks.push(chunk),
+                    Err(reason) => {
+                        gpu::trace(format!("setBytes: upload chunk failed: {reason}"));
+                        return None;
+                    }
+                }
+                0
+            }
+        };
+        let chunk = self.chunks.last().expect("a chunk was just ensured");
+        self.used = offset + length;
+        // SAFETY: the chunk is mapped over `UPLOAD_CHUNK` bytes, and this
+        // offset is inside it.
+        Some((chunk.buffer, offset, unsafe {
+            chunk.contents.add(offset as usize)
+        }))
+    }
+
+    /// [`Self::reserve`] for a copy of any size.
+    pub fn reserve_any(&mut self, length: u64) -> Option<(vk::Buffer, u64, *mut u8)> {
         if length <= gpu::UPLOAD_CHUNK {
             return self.reserve(length);
         }
@@ -617,16 +927,44 @@ impl CommandBuffer {
                 Some(found)
             }
             Err(reason) => {
-                gpu::trace(format!("blit snapshot staging failed: {reason}"));
+                gpu::trace(format!("upload staging failed: {reason}"));
                 None
             }
         }
     }
 
-    /// Whether any batch recorded so far, or the one recording, waits for an
-    /// event.
-    fn waits_for_event(&self) -> bool {
-        !self.waits.is_empty() || self.batches.iter().any(|batch| !batch.waits.is_empty())
+    /// Hold `staging` until the work is done.
+    pub fn hold(&mut self, staging: GpuBuffer) {
+        self.staging.push(staging);
+    }
+
+    /// Take over what `other` holds, behind the chunk copies here still go to.
+    pub fn adopt(&mut self, other: &mut Self) {
+        if self.chunks.is_empty() {
+            // Its last chunk is now the one they go to.
+            self.used = other.used;
+        }
+        self.chunks.splice(0..0, other.chunks.drain(..));
+        self.staging.append(&mut other.staging);
+    }
+
+    pub fn buffers(&self) -> impl Iterator<Item = &GpuBuffer> {
+        self.chunks.iter().chain(&self.staging)
+    }
+
+    pub fn release(&mut self) {
+        for chunk in self.chunks.drain(..) {
+            self.gpu.release_upload_chunk(chunk);
+        }
+        for staging in self.staging.drain(..) {
+            self.gpu.destroy_buffer(staging);
+        }
+    }
+}
+
+impl Drop for UploadArena {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -641,16 +979,12 @@ struct Snapshot {
     at: u64,
 }
 
-impl Encoder {}
-
 // A pipeline or depth/stencil state is read at every draw after it is set, so
 // the command buffer holds it from the moment it is bound, exactly as it holds
 // a bound buffer: a guest may release its own reference straight away.
 
 // The binding setters are registered once per stage, with the stage as a
 // const parameter: the generic, vertex and fragment spellings share a body.
-
-impl Encoder {}
 
 impl Default for RenderPassDescriptor {
     fn default() -> Self {
@@ -699,6 +1033,8 @@ fn install_attachment_methods(attachment: &'static objc::class::Class) {
         "setClearStencil:",
         "setResolveLevel:",
         "setResolveSlice:",
+        "setResolveDepthPlane:",
+        "setStoreActionOptions:",
         "setDepthResolveFilter:",
         "setStencilResolveFilter:",
     ] {
@@ -731,8 +1067,8 @@ fn install_attachment_methods(attachment: &'static objc::class::Class) {
 pub(crate) fn install() {
     parallel::install();
     object::register::<CommandQueue>(c"RosemaryMTLCommandQueue");
-    object::register::<CommandBuffer>(c"RosemaryMTLCommandBuffer");
-    object::register::<Encoder>(c"RosemaryMTLCommandEncoder");
+    object::register::<CommandObject>(c"RosemaryMTLCommandBuffer");
+    object::register::<EncoderHandle>(c"RosemaryMTLCommandEncoder");
     let descriptor =
         object::register::<queue::CommandBufferDescriptor>(c"MTLCommandBufferDescriptor");
     methods!(descriptor, {
@@ -741,6 +1077,14 @@ pub(crate) fn install() {
         "setRetainedReferences:" => queue::set_retained_references, c"v20@0:8B16";
         "errorOptions" => queue::error_options, c"Q16@0:8";
         "setErrorOptions:" => queue::set_error_options, c"v24@0:8Q16";
+    });
+
+    let descriptor =
+        object::register::<queue::CommandQueueDescriptor>(c"MTLCommandQueueDescriptor");
+    methods!(descriptor, {
+        "init" => queue::queue_descriptor_init, c"@16@0:8";
+        "maxCommandBufferCount" => queue::max_command_buffers, c"Q16@0:8";
+        "setMaxCommandBufferCount:" => queue::set_max_command_buffers, c"v24@0:8Q16";
     });
 
     let queue = objc::class::lookup(c"RosemaryMTLCommandQueue").expect("just registered");
@@ -757,6 +1101,7 @@ pub(crate) fn install() {
     methods!(command, {
         "commandQueue" => command_buffer_queue, c"@16@0:8";
         "status" => command_buffer_status, c"Q16@0:8";
+        "error" => command_buffer_error, c"@16@0:8";
         "GPUStartTime" => command_buffer_gpu_start_time, c"d16@0:8";
         "GPUEndTime" => command_buffer_gpu_end_time, c"d16@0:8";
         "addScheduledHandler:" => add_handler, c"v24@0:8@?16";
@@ -770,6 +1115,7 @@ pub(crate) fn install() {
         "enqueue" => enqueue, c"v16@0:8";
         "presentDrawable:" => present_drawable, c"v24@0:8@16";
         "presentDrawable:atTime:" => present_drawable_at_time, c"v32@0:8@16d24";
+        "presentDrawable:afterMinimumDuration:" => present_drawable_after_minimum_duration, c"v32@0:8@16d24";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
         "pushDebugGroup:" => crate::no_op, c"v24@0:8@16";
         "popDebugGroup" => crate::no_op, c"v16@0:8";
@@ -789,9 +1135,14 @@ pub(crate) fn install() {
         "setScissorRects:count:" => set_scissors, c"v32@0:8r^{MTLScissorRect=QQQQ}16Q24";
         "setDepthBias:slopeScale:clamp:" => set_depth_bias, c"v28@0:8f16f20f24";
         "setBlendColorRed:green:blue:alpha:" => set_blend_color, c"v32@0:8f16f20f24f28";
+        // A shader states the size of the threadgroup memory it is given.
+        "setThreadgroupMemoryLength:atIndex:" => set_threadgroup_memory, c"v32@0:8Q16Q24";
         "dispatchThreadgroups:threadsPerThreadgroup:" => dispatch_threadgroups,
             c"v64@0:8{MTLSize=QQQ}16{MTLSize=QQQ}40";
-        "dispatchThreads:threadsPerThreadgroup:" => dispatch_threadgroups,
+        "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:"
+            => dispatch_threadgroups_indirect, c"v56@0:8@16Q24{MTLSize=QQQ}32";
+        "fillBuffer:range:value:" => fill_buffer, c"v44@0:8@16{_NSRange=QQ}24C40";
+        "dispatchThreads:threadsPerThreadgroup:" => dispatch_threads,
             c"v64@0:8{MTLSize=QQQ}16{MTLSize=QQQ}40";
         "drawPrimitives:vertexStart:vertexCount:instanceCount:" => draw_primitives,
             c"v48@0:8Q16Q24Q32Q40";
@@ -839,7 +1190,7 @@ pub(crate) fn install() {
         "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
             => copy_texture_to_texture, c"v144@0:8@16Q24Q32{MTLOrigin=QQQ}40{MTLSize=QQQ}64@88Q96Q104{MTLOrigin=QQQ}112";
         "generateMipmapsForTexture:" => generate_mipmaps, c"v24@0:8@16";
-        "synchronizeResource:" => crate::no_op, c"v24@0:8@16";
+        "synchronizeResource:" => synchronize_resource, c"v24@0:8@16";
         "synchronizeTexture:slice:level:" => crate::no_op, c"v40@0:8@16Q24Q32";
         // Layout hints for a GPU's compressed texture storage; Vulkan picks
         // its own layouts, so there is nothing to change.
@@ -897,10 +1248,24 @@ pub(crate) fn install() {
         }
     }
 
+    let compute_pass = object::register::<ComputePassDescriptor>(c"MTLComputePassDescriptor");
+    compute_pass.metaclass().replace_method(
+        objc::sel::get("computePassDescriptor"),
+        new_compute_pass_descriptor as *const std::ffi::c_void,
+        c"@16@0:8",
+    );
+    methods!(compute_pass, {
+        "copyWithZone:" => copy_compute_pass_descriptor, c"@24@0:8^{_NSZone=}16";
+        "dispatchType" => compute_pass_dispatch_type, c"Q16@0:8";
+        "setDispatchType:" => set_compute_pass_dispatch_type, c"v24@0:8Q16";
+    });
+
     methods!(command, {
         "computeCommandEncoder" => new_compute_encoder, c"@16@0:8";
         "computeCommandEncoderWithDispatchType:" => new_compute_encoder_with_dispatch_type,
             c"@24@0:8Q16";
+        "computeCommandEncoderWithDescriptor:" => new_compute_encoder_with_descriptor,
+            c"@24@0:8@16";
         "blitCommandEncoder" => new_blit_encoder, c"@16@0:8";
         "renderCommandEncoderWithDescriptor:" => new_render_encoder, c"@24@0:8@16";
         "parallelRenderCommandEncoderWithDescriptor:" => new_parallel_encoder,
@@ -983,6 +1348,23 @@ pub(crate) fn install() {
             c"v32@0:8@16Q24",
         ),
     ];
+    let clamped: [(&str, *const std::ffi::c_void, &std::ffi::CStr); 3] = [
+        (
+            "setSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<COMPUTE> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+        (
+            "setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<VERTEX> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+        (
+            "setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:",
+            set_sampler_clamped::<FRAGMENT> as *const std::ffi::c_void,
+            c"v40@0:8@16f24f28Q32",
+        ),
+    ];
     let ranged: [(&str, *const std::ffi::c_void, &std::ffi::CStr); 9] = [
         (
             "setBuffers:offsets:withRange:",
@@ -1030,7 +1412,7 @@ pub(crate) fn install() {
             c"v40@0:8r^@16{_NSRange=QQ}24",
         ),
     ];
-    for (selector, implementation, types) in per_stage.into_iter().chain(ranged) {
+    for (selector, implementation, types) in per_stage.into_iter().chain(clamped).chain(ranged) {
         encoder.replace_method(objc::sel::get(selector), implementation, types);
     }
     let raster: [(&str, unsafe extern "C" fn(Id, Sel, u64)); 4] = [
@@ -1045,6 +1427,54 @@ pub(crate) fn install() {
             implementation as *const std::ffi::c_void,
             c"v24@0:8Q16",
         );
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn recycled_scratch_is_empty_and_caches_nothing() {
+        let mut scratch = EncoderScratch::default();
+        scratch.wanted[0].push(DescriptorEntry {
+            binding: 0,
+            kind: vk::DescriptorType::SAMPLER,
+            handle: 0,
+            offset: 0,
+            range: 0,
+            dynamic_offset: 0,
+        });
+        scratch.cached_entries[1].push(DescriptorEntry {
+            binding: 0,
+            kind: vk::DescriptorType::SAMPLER,
+            handle: 0,
+            offset: 0,
+            range: 0,
+            dynamic_offset: 0,
+        });
+        scratch.dynamic_offsets.push(64);
+        scratch.bound_offsets[0].push(128);
+        scratch
+            .attachments
+            .push((vk::Image::null(), vk::ImageAspectFlags::COLOR));
+        let capacity = scratch.wanted[0].capacity();
+        scratch.give_back();
+
+        // The pool may hold others too; every one must be empty.
+        let pooled: Vec<EncoderScratch> = std::mem::take(&mut *ENCODER_SCRATCH.lock().unwrap());
+        assert!(pooled.iter().any(|s| s.wanted[0].capacity() >= capacity));
+        for scratch in pooled {
+            assert!(scratch.wanted.iter().all(Vec::is_empty));
+            assert!(scratch.cached_entries.iter().all(Vec::is_empty));
+            assert!(scratch.dynamic_offsets.is_empty());
+            assert!(scratch.bound_offsets.iter().all(Vec::is_empty));
+            assert!(scratch.attachments.is_empty());
+            let (bound, set_cache, ..) = Encoder::scratch_fields(scratch);
+            assert!(bound.iter().all(|b| b.pipeline == vk::Pipeline::null()
+                && b.sets.iter().all(|s| *s == vk::DescriptorSet::null())));
+            assert!(set_cache.iter().all(|c| c.set == vk::DescriptorSet::null()));
+        }
     }
 }
 

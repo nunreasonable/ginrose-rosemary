@@ -93,44 +93,152 @@ unsafe extern "C" fn fpathconf(fd: i32, name: i32) -> i64 {
     }
 }
 
-/// Darwin's `confstr` names: POSIX's `_CS_PATH`, and the per-user temporary
-/// directory launchd makes for each user.
+/// Darwin's `confstr` names: POSIX's `_CS_PATH`, and the per-user
+/// directories launchd makes for each user.
 const CS_PATH: i32 = 1;
+const CS_DARWIN_USER_DIR: i32 = 65536;
 const CS_DARWIN_USER_TEMP_DIR: i32 = 65537;
+const CS_DARWIN_USER_CACHE_DIR: i32 = 65538;
+
+/// The per-user directory's subdirectories under a prefix, as libc's
+/// `_dirhelper` names them.
+const USER_DIR_CHILD: &str = "0";
+const USER_CACHE_DIR_CHILD: &str = "C";
+const USER_TRANSLOCATION_DIR_CHILD: &str = "X";
+
+/// A per-user directory in a prefix, `/var/folders/<user>/<child>/`, made on
+/// first ask as `_dirhelper` makes the real one.
+///
+/// FIXME (ACCURACY): Darwin's temporary directory is a sibling of these, but a
+/// prefix's `TMPDIR` is `/tmp/`, so the two do not share a parent.
+fn prefix_user_dir(child: &str) -> Option<Vec<u8>> {
+    let guest = format!("/var/folders/{}/{child}/", prefix::layout::user_name());
+    std::fs::create_dir_all(prefix::ns::host_path(&guest)).ok()?;
+    Some(guest.into_bytes())
+}
+
+/// A per-user directory with no prefix: the host's own on a Mac, and none
+/// elsewhere, which has no such directory to name.
+fn host_user_dir(name: i32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: Darwin's own names, and a buffer of the length given.
+        let needed = unsafe { libc::confstr(name, out.as_mut_ptr().cast(), out.len()) };
+        if needed == 0 || needed > out.len() {
+            return None;
+        }
+        out.truncate(needed - 1);
+        Some(out)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// The value of a per-user directory name, without its NUL.
+fn user_dir(name: i32) -> Option<Vec<u8>> {
+    match name {
+        // macOS sets `TMPDIR` from this very directory, so they agree.
+        CS_DARWIN_USER_TEMP_DIR => {
+            let mut value = crate::env::guest_value("TMPDIR")?.into_encoded_bytes();
+            if !value.ends_with(b"/") {
+                value.push(b'/');
+            }
+            Some(value)
+        }
+        _ if prefix::ns::current().is_none() => host_user_dir(name),
+        CS_DARWIN_USER_DIR => prefix_user_dir(USER_DIR_CHILD),
+        CS_DARWIN_USER_CACHE_DIR => prefix_user_dir(USER_CACHE_DIR_CHILD),
+        _ => None,
+    }
+}
+
+/// The user's cache directory as the guest knows it and the one that the host's
+/// frameworks use, both without symlinks; none where the host has none.
+pub(crate) fn cache_directories() -> Option<(String, std::path::PathBuf)> {
+    let text = |value: Vec<u8>| String::from_utf8(value).ok();
+    let host = text(host_user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;
+    let host = std::fs::canonicalize(host).ok()?;
+    let guest = match prefix::ns::current() {
+        Some(_) => {
+            let guest = text(user_dir(CS_DARWIN_USER_CACHE_DIR)?)?;
+            format!("/private{}", guest.trim_end_matches('/'))
+        }
+        None => host.to_str()?.to_owned(),
+    };
+    Some((guest, host))
+}
 
 /// `size_t confstr(int name, char *buf, size_t len)`: the length the whole
 /// value needs, NUL included, with as much as fits copied into `buf`.
 unsafe extern "C" fn confstr(name: i32, out: *mut libc::c_char, len: usize) -> usize {
-    match name {
-        CS_PATH => unsafe { libc::confstr(libc::_CS_PATH, out, len) },
-        // macOS sets `TMPDIR` from this very directory, so they agree.
-        CS_DARWIN_USER_TEMP_DIR => match crate::env::guest_value("TMPDIR") {
-            Some(dir) => {
-                let mut value = dir.into_encoded_bytes();
-                if !value.ends_with(b"/") {
-                    value.push(b'/');
-                }
-                value.push(0);
-                if len > 0 && !out.is_null() {
-                    let n = value.len().min(len);
-                    // SAFETY: the caller's buffer holds `len` bytes.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, n);
-                        *out.add(n - 1) = 0;
-                    }
-                }
-                value.len()
-            }
-            None => {
-                crate::errno::set(libc::EINVAL);
-                0
-            }
-        },
-        _ => {
-            crate::errno::set(libc::EINVAL);
-            0
+    if name == CS_PATH {
+        return unsafe { libc::confstr(libc::_CS_PATH, out, len) };
+    }
+    let known = matches!(
+        name,
+        CS_DARWIN_USER_DIR | CS_DARWIN_USER_TEMP_DIR | CS_DARWIN_USER_CACHE_DIR
+    );
+    let Some(mut value) = known.then(|| user_dir(name)).flatten() else {
+        crate::errno::set(libc::EINVAL);
+        return 0;
+    };
+    value.push(0);
+    if len > 0 && !out.is_null() {
+        let n = value.len().min(len);
+        // SAFETY: the caller's buffer holds `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, n);
+            *out.add(n - 1) = 0;
         }
     }
+    value.len()
+}
+
+/// `dirhelper_which_t`: the per-user directories `_dirhelper` makes, the last of
+/// which `confstr` has no name for.
+mod dirhelper_which {
+    pub const USER_LOCAL: i32 = 0;
+    pub const USER_LOCAL_TEMP: i32 = 1;
+    pub const USER_LOCAL_CACHE: i32 = 2;
+    pub const USER_LOCAL_TRANSLOCATION: i32 = 3;
+}
+
+/// `char *_dirhelper(dirhelper_which_t, char *path, size_t pathlen)`: `path`,
+/// filled, or null.
+///
+/// # Safety
+///
+/// `out` is writable for `len` bytes.
+unsafe extern "C" fn dirhelper(
+    which: i32,
+    out: *mut libc::c_char,
+    len: usize,
+) -> *mut libc::c_char {
+    let value = match which {
+        dirhelper_which::USER_LOCAL => user_dir(CS_DARWIN_USER_DIR),
+        dirhelper_which::USER_LOCAL_TEMP => user_dir(CS_DARWIN_USER_TEMP_DIR),
+        dirhelper_which::USER_LOCAL_CACHE => user_dir(CS_DARWIN_USER_CACHE_DIR),
+        // FIXME (ACCURACY): without a prefix the host has the directory, but no
+        // public call that names it.
+        dirhelper_which::USER_LOCAL_TRANSLOCATION if prefix::ns::current().is_some() => {
+            prefix_user_dir(USER_TRANSLOCATION_DIR_CHILD)
+        }
+        _ => None,
+    };
+    let Some(value) = value.filter(|value| value.len() < len && !out.is_null()) else {
+        crate::errno::set(libc::EINVAL);
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the caller's buffer, which the value and its NUL fit in.
+    unsafe {
+        std::ptr::copy_nonoverlapping(value.as_ptr().cast(), out, value.len());
+        *out.add(value.len()) = 0;
+    }
+    out
 }
 
 /// `_SYS_NAMELEN`, the width of every field in Darwin's `struct utsname`.
@@ -715,8 +823,15 @@ extern "C" fn is_platform_or_variant_platform_version_at_least(
     i32::from(unsafe { availability_version_check(2, wanted.as_ptr()) })
 }
 
-// Not the same list on both hosts: `sysconf`'s names are Darwin's already on a
-// Mac.
+use machish::spec::constants::{
+    CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_X86_64_ALL, CPU_TYPE_ARM64,
+    CPU_TYPE_X86, CPU_TYPE_X86_64, subtype_of,
+};
+
+const CPU_SUBTYPE_MULTIPLE: i32 = -1;
+const CPU_SUBTYPE_I386_ALL: i32 = 3;
+const CPU_SUBTYPE_486: i32 = 4;
+
 /// Darwin's `NXArchInfo`.
 #[repr(C)]
 pub struct ArchInfo {
@@ -730,77 +845,90 @@ pub struct ArchInfo {
 // SAFETY: every pointer is to a `'static` string literal.
 unsafe impl Sync for ArchInfo {}
 
-/// The architecture the guest is running as: an x86-64 guest asks, and an
-/// x86-64 Mac answers `x86_64`, `CPU_TYPE_X86_64` and `CPU_SUBTYPE_X86_64_ALL`.
-static LOCAL_ARCH: ArchInfo = ArchInfo {
-    name: c"x86_64".as_ptr(),
-    cputype: 0x0100_0007,
-    cpusubtype: 3,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"Intel x86-64".as_ptr(),
-};
-
-static X86_64_ARCH: ArchInfo = ArchInfo {
-    name: c"x86_64".as_ptr(),
-    cputype: 0x0100_0007,
-    cpusubtype: 3,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"Intel x86-64".as_ptr(),
-};
-
-static ARM64_ARCH: ArchInfo = ArchInfo {
-    name: c"arm64".as_ptr(),
-    cputype: 0x0100_000c,
-    cpusubtype: 0,
-    // `NX_LittleEndian`.
-    byteorder: 1,
-    description: c"ARM64".as_ptr(),
-};
-
-/// `const NXArchInfo *NXGetLocalArchInfo(void)`
-pub extern "C" fn nx_get_local_arch_info() -> *const ArchInfo {
-    &LOCAL_ARCH
-}
-
-/// `const NXArchInfo *NXGetArchInfoFromCpuType(cpu_type_t, cpu_subtype_t)`.
-///
-/// The runtime supports the x86-64 and arm64 guest architectures. A subtype of
-/// `CPU_SUBTYPE_MULTIPLE` requests the most general entry for a CPU type; subtype
-/// capability bits do not change the underlying architecture.
-pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) -> *const ArchInfo {
-    let arch = match cputype {
-        0x0100_0007 => &X86_64_ARCH,
-        0x0100_000c => &ARM64_ARCH,
-        _ => return std::ptr::null(),
-    };
-    const CPU_SUBTYPE_MULTIPLE: i32 = -1;
-    const CPU_SUBTYPE_MASK: i32 = 0xff00_0000u32 as i32;
-    if cpusubtype == CPU_SUBTYPE_MULTIPLE || cpusubtype & !CPU_SUBTYPE_MASK == arch.cpusubtype {
-        arch
-    } else {
-        std::ptr::null()
+impl ArchInfo {
+    const fn new(
+        name: &'static std::ffi::CStr,
+        cputype: i32,
+        cpusubtype: i32,
+        description: &'static std::ffi::CStr,
+    ) -> Self {
+        const NX_LITTLE_ENDIAN: u32 = 1;
+        Self {
+            name: name.as_ptr(),
+            cputype,
+            cpusubtype,
+            byteorder: NX_LITTLE_ENDIAN,
+            description: description.as_ptr(),
+        }
     }
 }
 
+/// `const NXArchInfo *NXGetLocalArchInfo(void)`
+pub extern "C" fn nx_get_local_arch_info() -> *const ArchInfo {
+    use crate::sysctl::{GuestArch, guest_arch};
+
+    // libmacho reports the local CPU, even for a generic slice. Under
+    // Rosetta this is an i486, so a generic lookup by CPU type yields i386.
+    match guest_arch() {
+        GuestArch::Arm64 => nx_get_arch_info_from_cpu_type(CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E),
+        GuestArch::X86_64 => nx_get_arch_info_from_cpu_type(CPU_TYPE_X86, CPU_SUBTYPE_486),
+    }
+}
+
+/// `const NXArchInfo *NXGetArchInfoFromCpuType(cpu_type_t, cpu_subtype_t)`.
+pub extern "C" fn nx_get_arch_info_from_cpu_type(cputype: i32, cpusubtype: i32) -> *const ArchInfo {
+    // CPU_SUBTYPE_MULTIPLE selects the first (most general) entry of each type.
+    static ARCHS: &[ArchInfo] = &[
+        ArchInfo::new(c"i386", CPU_TYPE_X86, CPU_SUBTYPE_I386_ALL, c"Intel 80x86"),
+        ArchInfo::new(c"i486", CPU_TYPE_X86, CPU_SUBTYPE_486, c"Intel 80486"),
+        ArchInfo::new(
+            c"x86_64",
+            CPU_TYPE_X86_64,
+            CPU_SUBTYPE_X86_64_ALL,
+            c"Intel x86-64",
+        ),
+        ArchInfo::new(c"arm64", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, c"ARM64"),
+        ArchInfo::new(c"arm64e", CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64E, c"ARM64E"),
+    ];
+    ARCHS
+        .iter()
+        .find(|arch| {
+            arch.cputype == cputype
+                && (cpusubtype == CPU_SUBTYPE_MULTIPLE || subtype_of(cpusubtype) == arch.cpusubtype)
+        })
+        .map_or(std::ptr::null(), std::ptr::from_ref)
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "uname" => uname,
+        "compat_mode" => compat_mode,
+        "sysconf" => sysconf,
+        "confstr" => confstr,
+    }
+    functions in crate::library::SYSTEM_CORESERVICES {
+        "_dirhelper" => dirhelper,
+    }
+    functions in crate::library::MACHO {
         "NXGetLocalArchInfo" => nx_get_local_arch_info,
         "NXGetArchInfoFromCpuType" => nx_get_arch_info_from_cpu_type,
-        "compat_mode" => compat_mode,
+    }
+    functions {
         "Gestalt" => gestalt,
-        "_availability_version_check" => availability_version_check,
         "__isPlatformVersionAtLeast" => is_platform_version_at_least,
+        "__isPlatformOrVariantPlatformVersionAtLeast" => is_platform_or_variant_platform_version_at_least,
+    }
+    functions in crate::library::XPC {
+        "_availability_version_check" => availability_version_check,
+    }
+    functions in crate::library::DYLD {
         "dyld_program_sdk_at_least" => program_sdk_at_least,
         "dyld_get_image_versions" => dyld_get_image_versions,
-        "__isPlatformOrVariantPlatformVersionAtLeast" => is_platform_or_variant_platform_version_at_least,
-        "sysconf" => sysconf,
+    }
+    functions in crate::library::SYSTEM_KERNEL {
         "getrusage" => getrusage,
         "pathconf" => pathconf,
         "fpathconf" => fpathconf,
-        "confstr" => confstr,
     }
 }
 
@@ -910,6 +1038,25 @@ mod tests {
         // A set between two named ones, settled by an SDK newer than both.
         assert!(sdk_at_least_set(0x001b_0200, 0x07e8_0000));
         assert!(!sdk_at_least_set(0x000a_0e00, 0x07e8_0000));
+    }
+
+    #[test]
+    fn machine_and_arch_report_the_guest_cpu_and_family() {
+        for (guest, machine, family) in [
+            (GuestArch::Arm64, c"arm64e", c"arm64"),
+            (GuestArch::X86_64, c"i486", c"i386"),
+        ] {
+            let _held = lock_guest_arch(guest);
+            // SAFETY: libmacho returns static records with NUL-terminated names.
+            unsafe {
+                let local = nx_get_local_arch_info().as_ref().unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(local.name), machine);
+                let generic = nx_get_arch_info_from_cpu_type(local.cputype, CPU_SUBTYPE_MULTIPLE)
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(std::ffi::CStr::from_ptr(generic.name), family);
+            }
+        }
     }
 
     #[test]

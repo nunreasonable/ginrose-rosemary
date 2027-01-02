@@ -116,7 +116,7 @@ pub extern "C" fn SecTaskCreateFromSelf(_allocator: CFTypeRef) -> CFTypeRef {
     let Some(me) = darwin::process::me() else {
         return std::ptr::null();
     };
-    match std::fs::read(&me.path) {
+    match super::codesign::read_code(&me.path) {
         Ok(bytes) => from_executable(&bytes),
         Err(_) => std::ptr::null(),
     }
@@ -182,9 +182,9 @@ pub unsafe extern "C" fn SecTaskGetCodeSignStatus(task: CFTypeRef) -> u32 {
     let mut status = 0_u32;
     // SAFETY: a four-byte out-parameter, which is all `CS_OPS_STATUS` writes.
     let result = unsafe {
-        darwin::bsd::posix::csops(
+        darwin::bsd::codesign::csops(
             0,
-            darwin::bsd::posix::CS_OPS_STATUS,
+            darwin::bsd::codesign::CS_OPS_STATUS,
             (&raw mut status).cast(),
             size_of::<u32>(),
         )

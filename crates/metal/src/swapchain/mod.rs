@@ -241,6 +241,8 @@ struct Swapchain {
     /// Where layers accumulate when the window has more than one. `None`
     /// while a single layer covers the window, which needs no accumulator.
     composite: Option<Arc<CompositeImage>>,
+    // One window-sized transfer scratch image per encoding and channel order.
+    display_blit_images: Vec<Arc<BackingImageLease>>,
     /// The latest full-window opaque drawable, retained until a later direct
     /// frame replaces it or a second layer needs it as a GPU snapshot.
     direct: Option<DirectLayer>,
@@ -319,7 +321,9 @@ struct Swapchain {
     injected_post_scene_record_error: Option<vk::Result>,
     #[cfg(test)]
     injected_queue_present_error: Option<vk::Result>,
+    /// Images handed to the presentation engine.
     #[cfg(test)]
+    presented_images: usize,
     #[cfg(test)]
     injected_queue_submit_error: Option<vk::Result>,
     /// vkAcquireNextImageKHR succeeded, but its semaphore wait has not yet
@@ -432,11 +436,25 @@ struct PreparedPresent {
     acquired: vk::Semaphore,
     done: vk::Fence,
     composite: Option<vk::Image>,
+    transfers: PresentTransfers,
 }
 
-#[derive(Clone, Copy)]
+/// What `finish_present` copies, fixed before acquisition so every scratch
+/// image it needs exists by then: a failure after acquisition retires the
+/// swapchain.
+struct PresentTransfers {
+    /// The layer into the accumulator, one entry per visible region.
+    layer: Vec<TransferRects>,
+    /// The logical window inside the swapchain image.
+    logical: Option<[vk::Offset3D; 2]>,
+    /// A direct layer straight into the swapchain image.
+    direct: Option<TransferRects>,
+}
+
+#[derive(Clone)]
 struct AcquireRequest {
     handle: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
     semaphore: vk::Semaphore,
     fence: vk::Fence,
 }
@@ -558,6 +576,7 @@ fn wake_compositor_worker(entry: &WindowSwapchain) {
 /// AppKit only transfers value snapshots. It never waits for an in-flight
 /// Vulkan frame or calls into the renderer with an Objective-C object alive.
 pub(crate) fn scene_changed(window: sdl3::Window, visible: Vec<appkit::view::MetalSceneLayer>) {
+    crate::overlay::release_gone_surface_buffers();
     let entry = SWAPCHAINS
         .lock()
         .expect("window swapchains")
@@ -760,15 +779,6 @@ fn recoverable_composite_rebuild_failure(reason: &str) -> bool {
         || reason.contains("ERROR_OUT_OF_DATE_KHR")
         || reason.contains("SUBOPTIMAL_KHR")
         || reason.contains("ERROR_INITIALIZATION_FAILED")
-}
-
-// Converted SDL windows cannot use SDL_GetWindowSurface as fallback.
-// Terminal allocation/device failures stop the window, while transient
-// staging failures leave the Metal drawable queued for a later retry.
-fn terminal_composite_staging_failure(reason: &str) -> bool {
-    reason.contains("ERROR_DEVICE_LOST")
-        || reason.contains("ERROR_OUT_OF_HOST_MEMORY")
-        || reason.contains("ERROR_OUT_OF_DEVICE_MEMORY")
 }
 
 /// CPU backing-store damage is needed only once the *first* frame of a new
@@ -1433,9 +1443,7 @@ fn present_impl(
                         if swapchain.corners.is_none() {
                             appkit::decor::presented_opaque(window as sdl3::Window);
                         }
-                        let rate = sdl3::video::cached_window_refresh_rate(window as sdl3::Window)
-                            .unwrap_or(60.0)
-                            .max(30.0);
+                        let rate = window_refresh_rate(window as sdl3::Window);
                         swapchain.compositor_batch_delay =
                             compositor_batch_delay(swapchain.present_mode, rate);
                         registered = true;
@@ -1675,9 +1683,7 @@ fn present_impl(
     if uses_layer_compositor(swapchain.present_mode) {
         // The main event pump refreshes this snapshot when the display or its
         // mode changes. Never call main-thread-only SDL APIs from Metal.
-        let rate = sdl3::video::cached_window_refresh_rate(frame.window)
-            .unwrap_or(60.0)
-            .max(30.0);
+        let rate = window_refresh_rate(frame.window);
         swapchain.compositor_batch_delay = compositor_batch_delay(swapchain.present_mode, rate);
         #[cfg(not(test))]
         ensure_layer_compositor_worker(window, &window_swapchain);
@@ -1770,13 +1776,11 @@ fn present_impl(
             Ok(staged) => Ok(staged),
             Err(reason) if sdl3::video::vulkan::owns_window(frame.window) => {
                 gpu::trace(format!("converted layer staging failed: {reason}"));
-                if typed_device_loss || terminal_composite_staging_failure(&reason) {
-                    if typed_device_loss || reason.contains("ERROR_DEVICE_LOST") {
-                        record_device_loss(gpu);
-                    } else {
-                        window_swapchain.present_failure.store(2, Ordering::Release);
-                        wake_compositor_worker(&window_swapchain);
-                    }
+                // Converted SDL windows cannot fall back to SDL_GetWindowSurface.
+                // Only a lost device is final: out-of-memory leaves the device
+                // usable, and memory the guest frees lets a retry succeed.
+                if typed_device_loss || reason.contains("ERROR_DEVICE_LOST") {
+                    record_device_loss(gpu);
                     finish_source(owner.take());
                     Ok(Some(true))
                 } else {
@@ -2088,15 +2092,12 @@ fn native_scene_source(
         tiles,
         revision,
         cpu_capture,
-        dmabuf,
-        dma_sample: dma_sample.map(
-            |(full_width, full_height, crop_x, crop_y)| scene::DmaSample {
-                full_width,
-                full_height,
-                crop_x,
-                crop_y,
+        dma_sample: dma_sample.zip(dmabuf.as_ref()).map(
+            |((full_width, full_height, crop_x, crop_y), picture)| {
+                scene::DmaSample::new(picture, (full_width, full_height), (crop_x, crop_y))
             },
         ),
+        dmabuf,
     })
 }
 
@@ -2122,7 +2123,7 @@ static NATIVE_HARD_BUDGET_REFUSALS: std::sync::atomic::AtomicUsize =
 /// qualify. Never replace an unreadable DMA-BUF with transparent pixels.
 #[cfg(target_os = "linux")]
 fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> {
-    use std::os::fd::AsRawFd;
+    use libc::os::fd::AsRawFd;
     #[cfg(test)]
     if TEST_BLOCK_LINEAR_DMA_FALLBACK.load(Ordering::Acquire) {
         return None;
@@ -2130,27 +2131,19 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
     let native = layer.native.as_ref()?;
     let picture = native.dmabuf.as_ref()?;
     let frame = layer.frame;
-    let sample = native.dma_sample.unwrap_or(scene::DmaSample {
-        full_width: frame.width,
-        full_height: frame.height,
-        crop_x: 0,
-        crop_y: 0,
-    });
-    if picture.modifier != 0
+    let sample = native
+        .dma_sample
+        .unwrap_or_else(|| scene::DmaSample::new(picture, (frame.width, frame.height), (0, 0)));
+    if picture.modifier != appkit::backing::DRM_FORMAT_MOD_LINEAR
         || picture.planes.len() != 1
         || picture.width != sample.full_width
         || picture.height != sample.full_height
     {
         return None;
     }
-    let format = picture.fourcc;
-    let ar24 = format == u32::from_le_bytes(*b"AR24");
-    let xr24 = format == u32::from_le_bytes(*b"XR24");
-    let ab24 = format == u32::from_le_bytes(*b"AB24");
-    let xb24 = format == u32::from_le_bytes(*b"XB24");
-    if !(ar24 || xr24 || ab24 || xb24) {
-        return None;
-    }
+    let (format, components) = crate::overlay::sampled_as(picture.fourcc)?;
+    let bgra = format == vk::Format::B8G8R8A8_UNORM;
+    let opaque = components.a == vk::ComponentSwizzle::ONE;
     let stride = u64::from(picture.planes[0].stride);
     let source_bytes = u64::from(sample.full_width).checked_mul(4)?;
     if stride < source_bytes {
@@ -2227,11 +2220,7 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
     }
     // Map only the used rows, not the entire producer allocation from byte
     // zero. A large offscreen NSView can expose a tiny far-offset viewport.
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page <= 0 {
-        return None;
-    }
-    let page = usize::try_from(page).ok()?;
+    let page = starnix::system::page_size() as usize;
     let map_start = first_row - first_row % page;
     let map_size = last_end.checked_sub(map_start)?;
     if map_size == 0 || map_size > 256 * 1024 * 1024 {
@@ -2290,12 +2279,12 @@ fn linear_dmabuf_cpu_fallback(layer: &ScenePlacement) -> Option<ScenePlacement> 
         for col in 0..width_usize {
             let base = pos + col * 4;
             let src = &bytes[base..base + 4];
-            let (b, g, r) = if ar24 || xr24 {
+            let (b, g, r) = if bgra {
                 (src[0], src[1], src[2])
             } else {
                 (src[2], src[1], src[0])
             };
-            let alpha = if xr24 || xb24 { 255u8 } else { src[3] };
+            let alpha = if opaque { 255u8 } else { src[3] };
             let dst = (row * width_usize + col) * 4;
             let result = &mut pixels[dst..dst + 4];
             result.copy_from_slice(&[b, g, r, alpha]);
@@ -2355,8 +2344,30 @@ fn native_image_matches_placement(image: &scene::SceneLayer, proposed: &ScenePla
         && image.ready
         && image.native_revision == Some(native.revision)
         && image.native_dma_sample == native.dma_sample
-        && image.snapshot.image.width == proposed.frame.width
-        && image.snapshot.image.height == proposed.frame.height
+        && image
+            .snapshot
+            .image
+            .viewed_through(staged_components(native))
+        && (image.snapshot.image.width, image.snapshot.image.height) == staged_extent(proposed)
+}
+
+/// The size of the image `layer`'s native source is staged in.
+fn staged_extent(layer: &ScenePlacement) -> (u32, u32) {
+    match layer.native.as_ref().and_then(|native| native.dma_sample) {
+        Some(sample) if sample.scaled() => (sample.source_width, sample.source_height),
+        _ => (layer.frame.width, layer.frame.height),
+    }
+}
+
+/// The swizzle a native source's image is staged with: an IOSurface's bytes
+/// are copied in raw and shown as its dma-buf import shows them.
+fn staged_components(native: &scene::NativeCpuSceneSource) -> vk::ComponentMapping {
+    native
+        .dmabuf
+        .as_ref()
+        .filter(|picture| picture.surface.is_some())
+        .and_then(|picture| crate::overlay::sampled_as(picture.fourcc))
+        .map_or_else(vk::ComponentMapping::default, |(_, components)| components)
 }
 
 // The producer attests to each changed rectangle relative to an exact CPU
@@ -2417,7 +2428,7 @@ impl StagedNativeIdentity {
 
 // Existing direct staging users need only completion. The compositor worker
 // additionally needs the identity of the *effective* bytes after CPU fallback.
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 fn stage_native_scene_source(
     state: &mut Swapchain,
     layer: &ScenePlacement,
@@ -2500,6 +2511,190 @@ fn accept_staged_native_image(
     Ok(())
 }
 
+/// Whether `incoming` more bytes of native staging fit the scene and window
+/// budgets now, shedding spare images to make room; `false` defers the scene.
+fn native_stage_fits(state: &mut Swapchain, window: usize, incoming: u64) -> Result<bool, String> {
+    state.retire_copied();
+    if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
+        state.shed_scene_spares();
+        if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
+            return if scene::fits_scene_budget(state.projected_committed_scene_bytes(), incoming) {
+                Ok(false)
+            } else {
+                Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into())
+            };
+        }
+    }
+    if !window_gpu_capacity_available(window, incoming) {
+        // A flat CPU/DMA base is an optional performance cache, even when
+        // the next source is tiled. Its lease can prevent an independent
+        // image plus upload buffer from fitting the physical window ledger.
+        state.shed_scene_spares();
+    }
+    if !window_gpu_capacity_available(window, incoming) {
+        // Pinned/committed generations form an atomic floor which waiting
+        // for unrelated submission fences cannot lower. The transaction
+        // wrapper may first escrow a superseded source to reduce this floor.
+        if state.atomic_transition_gpu_floor() > WINDOW_GPU_PAYLOAD_BUDGET.saturating_sub(incoming)
+        {
+            return Err("native AppKit atomic GPU transition peak exhausted".into());
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// An image a scene layer's contents are staged in for the scene shader.
+fn staged_description(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    components: vk::ComponentMapping,
+) -> ImageDescription {
+    ImageDescription {
+        image_type: vk::ImageType::TYPE_2D,
+        view_type: vk::ImageViewType::TYPE_2D,
+        format,
+        width,
+        height,
+        depth: 1,
+        levels: 1,
+        layers: 1,
+        samples: 1,
+        usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
+        cube: false,
+        components,
+    }
+}
+
+/// Keeps the CPU writers of `layer`'s IOSurface out for as long as it lives,
+/// which is to be no longer than one read of its memory: `None` while one is
+/// writing.
+fn surface_read(layer: &ScenePlacement) -> Option<Option<impl Drop + '_>> {
+    let memory = layer
+        .native
+        .as_ref()
+        .and_then(|native| native.dmabuf.as_ref())
+        .and_then(|picture| picture.surface.as_ref());
+    match memory {
+        Some(memory) => memory.read().map(Some),
+        None => Some(None),
+    }
+}
+
+/// Copy the shown part of an IOSurface's memory into a new scene image on the
+/// GPU, straight out of the surface: no copy of it is made on the CPU. The
+/// bytes land as they are, the whole source where the surface is drawn at
+/// another size, for the scene shader to pick from as the CPU does; the
+/// image's format and view read them as the surface's dma-buf import does.
+fn stage_surface_native_source(
+    state: &mut Swapchain,
+    layer: &ScenePlacement,
+) -> Result<Option<StagedNativeIdentity>, String> {
+    let native = layer.native.as_ref().ok_or("missing native source")?;
+    let picture = native.dmabuf.as_ref().ok_or("missing surface picture")?;
+    let memory = picture.surface.as_ref().ok_or("missing surface memory")?;
+    let sample = native.dma_sample.ok_or("missing surface crop")?;
+    let (width, height) = (layer.frame.width, layer.frame.height);
+    let [plane] = picture.planes.as_slice() else {
+        return Err("a surface dma-buf has one plane".into());
+    };
+    let (format, components) =
+        crate::overlay::sampled_as(picture.fourcc).ok_or("unsupported surface fourcc")?;
+    if picture.modifier != appkit::backing::DRM_FORMAT_MOD_LINEAR
+        || sample
+            .crop_x
+            .checked_add(width)
+            .is_none_or(|x| x > sample.full_width)
+        || sample
+            .crop_y
+            .checked_add(height)
+            .is_none_or(|y| y > sample.full_height)
+        || plane.stride % 4 != 0
+        || plane.offset % 4 != 0
+        // Bounds the scene shader's pick arithmetic within 32 bits.
+        || !appkit::backing::native_scene_dma_extent_supported(picture.width, picture.height)
+    {
+        return Err("invalid surface native source".into());
+    }
+    let (offset, width, height) = match sample.scaled() {
+        true => (u64::from(plane.offset), picture.width, picture.height),
+        false => (
+            u64::from(plane.offset)
+                + u64::from(sample.crop_y) * u64::from(plane.stride)
+                + u64::from(sample.crop_x) * 4,
+            width,
+            height,
+        ),
+    };
+    if !native_stage_fits(
+        state,
+        layer.frame.window,
+        u64::from(width) * u64::from(height) * 4,
+    )? {
+        return Ok(None);
+    }
+    let gpu = state.gpu;
+    let buffer = match crate::overlay::surface_buffer(gpu, memory) {
+        Ok(buffer) => buffer,
+        Err(failure) if failure.kind == crate::overlay::ImportFailureKind::UnsupportedProducer => {
+            gpu::trace(format!(
+                "surface import refused, layer {}: {}",
+                layer.id, failure.reason
+            ));
+            // Refused, the layer goes the way any refused producer does.
+            appkit::backing::refuse_dmabuf_producer(
+                layer.frame.window as sdl3::Window,
+                layer.id,
+                picture,
+            );
+            return stage_native_scene_source_effective(state, layer);
+        }
+        Err(failure) => return Err(failure.reason),
+    };
+    let lease = BackingImageLease::create_for_window(
+        gpu,
+        layer.frame.window,
+        &staged_description(format, width, height, components),
+    )?;
+    let Some(_read) = surface_read(layer) else {
+        return Ok(None);
+    };
+    // A submission whose end is uncertain keeps the memory as well as the
+    // image: the import of it goes with the surface.
+    let owned = (Arc::clone(&lease), Arc::clone(memory));
+    gpu.one_shot_owned(owned, |device, cb, (lease, _)| unsafe {
+        device.cmd_copy_buffer_to_image(
+            cb,
+            buffer,
+            lease.image.image,
+            vk::ImageLayout::GENERAL,
+            &[vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(plane.stride / 4)
+                .image_subresource(present::whole_color())
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                })],
+        );
+        scene::scene_sync(
+            device,
+            cb,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            &[(
+                lease.image.image,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+            )],
+        );
+    })?;
+    accept_staged_native_image(state, layer, lease)?;
+    Ok(StagedNativeIdentity::from_placement(layer))
+}
+
 /// Stage an immutable row-banded CPU source without ever flattening its
 /// entire image in host RAM. After the first full staging upload, known dirty
 /// generations copy the previous *GPU* snapshot into a new private lease and
@@ -2525,31 +2720,7 @@ fn stage_tiled_native_source(
     // Budget the same upload this attempt performs, from one predecessor scan.
     let upload = tiled_native_upload_bytes(whole_bytes, patch);
     let incoming = whole_bytes.saturating_add(upload);
-    state.retire_copied();
-    if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
-        state.shed_scene_spares();
-        if !scene::fits_scene_budget(state.budgeted_scene_bytes(), incoming) {
-            return if scene::fits_scene_budget(state.projected_committed_scene_bytes(), incoming) {
-                Ok(None)
-            } else {
-                Err(NATIVE_SCENE_GPU_BUDGET_EXHAUSTED.into())
-            };
-        }
-    }
-    if !window_gpu_capacity_available(layer.frame.window, incoming) {
-        // A flat CPU/DMA base is an optional performance cache, even when
-        // the next source is tiled. Its lease can prevent an independent
-        // image plus upload buffer from fitting the physical window ledger.
-        state.shed_scene_spares();
-    }
-    if !window_gpu_capacity_available(layer.frame.window, incoming) {
-        // Pinned/committed generations form an atomic floor which waiting
-        // for unrelated submission fences cannot lower. The transaction
-        // wrapper may first escrow a superseded source to reduce this floor.
-        if state.atomic_transition_gpu_floor() > WINDOW_GPU_PAYLOAD_BUDGET.saturating_sub(incoming)
-        {
-            return Err("native AppKit atomic GPU transition peak exhausted".into());
-        }
+    if !native_stage_fits(state, layer.frame.window, incoming)? {
         return Ok(None);
     }
     let gpu = state.gpu;
@@ -2558,20 +2729,12 @@ fn stage_tiled_native_source(
     let lease = BackingImageLease::create_for_window(
         gpu,
         layer.frame.window,
-        &ImageDescription {
-            image_type: vk::ImageType::TYPE_2D,
-            view_type: vk::ImageViewType::TYPE_2D,
-            format: vk::Format::B8G8R8A8_UNORM,
-            width: tiles.width,
-            height: tiles.height,
-            depth: 1,
-            levels: 1,
-            layers: 1,
-            samples: 1,
-            usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
-            cube: false,
-            components: vk::ComponentMapping::default(),
-        },
+        &staged_description(
+            vk::Format::B8G8R8A8_UNORM,
+            tiles.width,
+            tiles.height,
+            vk::ComponentMapping::default(),
+        ),
     )?;
     let charge = GpuCharge::reserve(layer.frame.window, upload)?;
     let buffer = gpu.create_staging_buffer(upload)?;
@@ -2751,27 +2914,23 @@ fn stage_native_scene_source_effective(
         .unsupported_native_dma
         .retain(|item| item.producer.strong_count() > 0);
     if let Some(picture) = &native.dmabuf
-        && state.unsupported_native_dma.iter().any(|item| {
+        && (state.unsupported_native_dma.iter().any(|item| {
             item.id == layer.id
                 && item.revision == native.revision
                 && item.producer.ptr_eq(&Arc::downgrade(picture))
-        })
-    {
-        // Cache only the unsupported GPU representation. Placement and
-        // opacity changes still require recompositing exact CPU pixels.
-        if let Some(cpu) = linear_dmabuf_cpu_fallback(layer) {
-            return stage_native_scene_source_effective(state, &cpu);
-        }
-        return Err("native-dmabuf-import-refused".into());
-    }
-    if let Some(picture) = &native.dmabuf
-        && appkit::backing::dmabuf_producer_refused(
+        }) || appkit::backing::dmabuf_producer_refused(
             layer.frame.window as sdl3::Window,
             layer.id,
             picture,
-        )
+        ))
     {
-        if let Some(cpu) = linear_dmabuf_cpu_fallback(layer) {
+        // Cache only the unsupported GPU representation. Placement and
+        // opacity changes still require recompositing exact CPU pixels.
+        let cpu = match surface_read(layer) {
+            None => return Ok(None),
+            Some(_read) => linear_dmabuf_cpu_fallback(layer),
+        };
+        if let Some(cpu) = cpu {
             return stage_native_scene_source_effective(state, &cpu);
         }
         return Err("native-dmabuf-import-refused".into());
@@ -2792,6 +2951,13 @@ fn stage_native_scene_source_effective(
     }
     if native.tiles.is_some() {
         return stage_tiled_native_source(state, layer);
+    }
+    if native
+        .dmabuf
+        .as_ref()
+        .is_some_and(|picture| picture.surface.is_some())
+    {
+        return stage_surface_native_source(state, layer);
     }
     let frame = layer.frame.frame();
     if frame.width == 0
@@ -2909,20 +3075,12 @@ fn stage_native_scene_source_effective(
         BackingImageLease::create_for_window(
             gpu,
             frame.window as usize,
-            &ImageDescription {
-                image_type: vk::ImageType::TYPE_2D,
-                view_type: vk::ImageViewType::TYPE_2D,
-                format: vk::Format::B8G8R8A8_UNORM,
-                width: frame.width,
-                height: frame.height,
-                depth: 1,
-                levels: 1,
-                layers: 1,
-                samples: 1,
-                usage: gpu::USAGE_RENDER_TARGET | gpu::USAGE_SHADER_READ,
-                cube: false,
-                components: vk::ComponentMapping::default(),
-            },
+            &staged_description(
+                vk::Format::B8G8R8A8_UNORM,
+                frame.width,
+                frame.height,
+                vk::ComponentMapping::default(),
+            ),
         )?
     };
     // DMA-backed native tiles initialize their CPU base in the same GPU
@@ -2997,8 +3155,8 @@ fn stage_native_scene_source_effective(
         let output =
             BackingImageLease::create_for_window(gpu, frame.window as usize, &description)?;
         let overlay = [appkit::backing::GpuOverlay {
-            picture: Arc::clone(picture),
-            view: layer.id & !(1usize << (usize::BITS - 1)),
+            picture: appkit::backing::GpuPicture::Dmabuf(Arc::clone(picture)),
+            view: layer.id & !appkit::backing::NATIVE_SOURCE_BIT,
             rect: appkit::backing::Rect {
                 x: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_x)),
                 y: -i64::from(native.dma_sample.map_or(0, |sample| sample.crop_y)),
@@ -3318,6 +3476,8 @@ fn preserve_refused_native_sources(
     mut live: Vec<ScenePlacement>,
     refused: &[usize],
 ) -> Vec<ScenePlacement> {
+    // FIXME (ACCURACY): a source refused for want of GPU budget shows its
+    // last accepted picture, not its new contents, until one fits again.
     live.retain_mut(|placement| {
         if !refused.contains(&placement.id) {
             return true;
@@ -3423,13 +3583,10 @@ fn crop_native_to_window(mut placement: ScenePlacement) -> Option<ScenePlacement
     if let Some(capture) = native.cpu_capture.as_mut() {
         capture.damage = None;
     }
-    if native.dmabuf.is_some() {
-        let mut sample = native.dma_sample.unwrap_or(scene::DmaSample {
-            full_width: full.width,
-            full_height: full.height,
-            crop_x: 0,
-            crop_y: 0,
-        });
+    if let Some(picture) = native.dmabuf.as_ref() {
+        let mut sample = native
+            .dma_sample
+            .unwrap_or_else(|| scene::DmaSample::new(picture, (full.width, full.height), (0, 0)));
         sample.crop_x = sample.crop_x.checked_add(x as u32)?;
         sample.crop_y = sample.crop_y.checked_add(y as u32)?;
         native.dma_sample = Some(sample);
@@ -3477,7 +3634,6 @@ fn committed_native_gpu_revisions(
 
 fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
     let mut prepare_failures = 0u32;
-    let mut acquire_timeouts = 0u32;
     // Do not request a CPU redraw for an identical rejected producer frame on
     // every unrelated CA transaction. New native revisions can request again.
     let mut refused_revisions = std::collections::HashMap::<usize, (u64, u64)>::new();
@@ -4041,26 +4197,22 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
             .take();
         #[cfg(not(test))]
         let injected: Option<vk::Result> = None;
-        // Every mode waits for its image. Polling MAILBOX with a backoff let
-        // the retry miss the image's release, so frames were superseded
-        // before they reached WSI.
-        let wait = acquire_timeouts == 0;
+        // Every mode waits for its image. Polling with a backoff let the
+        // retry miss the image's release, so frames were superseded before
+        // they reached WSI, or waited out the backoff after it came back.
+        let wait = acquire_wait(window_refresh_rate(window as sdl3::Window));
+        let asked = Instant::now();
         let acquired = match injected {
             Some(error) => CompositorAcquire::Terminal(error),
             None => {
                 crate::stats::count(crate::stats::Counter::PresentAcquireCalls);
-                let start = wait.then(crate::stats::timer).flatten();
+                let start = crate::stats::timer();
                 let acquired =
                     crate::stats::timed(crate::stats::Counter::PresentAcquireMicros, || {
-                        acquire_compositor_image(gpu, prepared.request, wait)
+                        acquire_compositor_image(gpu, &prepared.request, wait)
                     });
-                if wait {
-                    crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
-                    crate::stats::finish_timer(
-                        crate::stats::Counter::PresentAcquireWaitMicros,
-                        start,
-                    );
-                }
+                crate::stats::count(crate::stats::Counter::PresentAcquireWaitCalls);
+                crate::stats::finish_timer(crate::stats::Counter::PresentAcquireWaitMicros, start);
                 if matches!(acquired, CompositorAcquire::TimedOut) {
                     crate::stats::count(crate::stats::Counter::PresentAcquireTimeouts);
                 }
@@ -4069,15 +4221,17 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
         };
         if matches!(acquired, CompositorAcquire::TimedOut) {
             // Retain the dirty accumulator. Only this window waits; another
-            // window's presenter is completely independent. Wait with the
-            // presentation lock released: a minimized or occluded window can
-            // time out indefinitely, and every producer needs that lock.
-            acquire_timeouts = acquire_timeouts.saturating_add(1);
+            // window's presenter is completely independent. The next wait
+            // starts with the presentation lock released: a minimized or
+            // occluded window can time out indefinitely, and every producer
+            // needs that lock. A driver that answered before the wait was up
+            // has the rest of it slept, so the loop does not spin.
             drop(_presenting);
-            std::thread::park_timeout(compositor_acquire_backoff(acquire_timeouts));
+            if let Some(rest) = wait.checked_sub(asked.elapsed()) {
+                std::thread::park_timeout(rest);
+            }
             continue;
         }
-        acquire_timeouts = 0;
         let ready = match acquired {
             CompositorAcquire::Ready(frame) => frame,
             CompositorAcquire::TimedOut => unreachable!(),
@@ -4151,21 +4305,21 @@ fn layer_compositor_worker(window: usize, entry: Arc<WindowSwapchain>) {
 }
 
 impl Swapchain {
-    /// Move an obsolete direct drawable to its WSI submit fence so that a
-    /// source cannot be released while the GPU is still copying from it.
+    /// Return a replaced drawable if its copy has finished so a thread
+    /// in `nextDrawable` need not wait for the next poll.
     fn retire_direct(&mut self) {
         let Some(mut direct) = self.direct.take() else {
             return;
         };
         if let Some(slot) = direct.submitted_slot
             && self.frames[slot].submitted
+            && !matches!(self.gpu.fence_signaled(self.frames[slot].done), Ok(true))
         {
             debug_assert!(self.frames[slot].source.is_none());
             debug_assert!(self.frames[slot].backing.is_none());
             self.frames[slot].source = direct.owner.take();
             self.frames[slot].backing = direct.backing.take();
         }
-        // An unsubmitted drawable or a completed WSI copy is safe to release.
     }
 
     fn queue_direct(
@@ -4388,43 +4542,14 @@ impl Swapchain {
                 if let Some(work) = &scene_work {
                     self.record_scene(device, command_buffer, composite, source, work)?;
                 } else {
-                    match regions {
-                        Some(regions) => {
-                            for region in regions {
-                                let part = appkit::view::Frame {
-                                    x: region.x,
-                                    y: region.y,
-                                    width: region.width.max(0) as u32,
-                                    height: region.height.max(0) as u32,
-                                    ..*frame
-                                };
-                                if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
-                                        device,
-                                        command_buffer,
-                                        source.image,
-                                        source_of(into, frame, (source.width, source.height)),
-                                        composite,
-                                        vk::ImageLayout::GENERAL,
-                                        into,
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(into) = clamp(frame, self.extent) {
-                                blit(
-                                    device,
-                                    command_buffer,
-                                    source.image,
-                                    source_of(into, frame, (source.width, source.height)),
-                                    composite,
-                                    vk::ImageLayout::GENERAL,
-                                    into,
-                                );
-                            }
-                        }
-                    }
+                    let format = self.composite.as_ref().expect("created above").format;
+                    let transfers = layer_transfers(source, frame, regions, self.extent);
+                    self.record_layer_transfer(
+                        command_buffer,
+                        source,
+                        &transfers,
+                        (composite, format),
+                    )?;
                 }
                 device
                     .end_command_buffer(command_buffer)
@@ -4484,7 +4609,7 @@ impl Swapchain {
             )
         };
         let (prepared, request) = self
-            .prepare_present(if direct { None } else { Some(&[]) }, false)?
+            .prepare_present(&frame, source, if direct { None } else { Some(&[]) }, false)?
             .ok_or("layer compositor failed to reserve present frame")?;
         Ok(PreparedComposite {
             frame,
@@ -4503,13 +4628,7 @@ impl Swapchain {
         let before = self.handle;
         let frame_before = self.frame;
         let direct_slot = ready.prepared.slot;
-        let result = self.finish_present(
-            &ready.frame,
-            ready.source,
-            if ready.direct { None } else { Some(&[]) },
-            ready.prepared,
-            acquired,
-        );
+        let result = self.finish_present(&ready.frame, ready.source, ready.prepared, acquired);
         if ready.direct
             && self.frame != frame_before
             && let Some(single) = self.direct.as_mut()
@@ -4549,7 +4668,7 @@ impl Swapchain {
             return Ok(());
         }
         let ready = self.prepare_composite(window)?;
-        let acquired = acquire_image(self.gpu, ready.request, false);
+        let acquired = acquire_image(self.gpu, &ready.request, false);
         match self.complete_composite(ready, acquired)? {
             None => Ok(()),
             Some(error) => Err(format!("terminal queue presentation error: {error:?}")),
@@ -4864,6 +4983,7 @@ impl Swapchain {
             blitted: Vec::new(),
             presented: Vec::new(),
             composite: None,
+            display_blit_images: Vec::new(),
             direct: None,
             layers: Vec::new(),
             scene_layers: Vec::new(),
@@ -4913,6 +5033,7 @@ impl Swapchain {
             #[cfg(test)]
             injected_queue_present_error: None,
             #[cfg(test)]
+            presented_images: 0,
             #[cfg(test)]
             injected_queue_submit_error: None,
             acquired_unsubmitted: None,
@@ -5188,6 +5309,8 @@ impl Swapchain {
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
+        // Formats and extent may both change; present reserves what it needs.
+        self.display_blit_images.clear();
         self.extent = extent;
         self.images = images;
         if !keep_fifo {
@@ -5397,6 +5520,8 @@ impl Swapchain {
     /// state lock for the blocking image acquisition.
     fn prepare_present(
         &mut self,
+        frame: &appkit::view::Frame,
+        source: PresentSource,
         regions: Option<&[Region]>,
         nonblocking: bool,
     ) -> Result<Option<(PreparedPresent, AcquireRequest)>, String> {
@@ -5413,6 +5538,7 @@ impl Swapchain {
         if let Some(corners) = self.corners.as_mut() {
             corners.prepare(self.extent.width, self.extent.height)?;
         }
+        let transfers = self.plan_present_transfers(frame, source, regions, direct)?;
 
         let in_flight = frame_slots(self.present_mode);
         let slot = self.frame % in_flight;
@@ -5456,13 +5582,58 @@ impl Swapchain {
                 acquired,
                 done,
                 composite,
+                transfers,
             },
             AcquireRequest {
                 handle: self.handle,
+                images: self.images.clone(),
                 semaphore: acquired,
                 fence: acquire_done,
             },
         )))
+    }
+
+    fn plan_present_transfers(
+        &mut self,
+        frame: &appkit::view::Frame,
+        source: PresentSource,
+        regions: Option<&[Region]>,
+        direct: bool,
+    ) -> Result<PresentTransfers, String> {
+        let logical = logical_image_clip(frame.window, self.extent);
+        if direct {
+            let direct = direct_blit_to(
+                frame,
+                self.extent,
+                appkit::window::presentation_clip(frame.window),
+                (source.width, source.height),
+            );
+            if let Some((from, into)) = direct {
+                self.reserve_display_scratch(source.format, from, self.format, into)?;
+            }
+            return Ok(PresentTransfers {
+                layer: Vec::new(),
+                logical,
+                direct,
+            });
+        }
+        let accumulated = self.composite.as_ref().expect("made above").format;
+        let layer = layer_transfers(source, frame, regions, self.extent);
+        for &(from, into) in &layer {
+            self.reserve_display_scratch(source.format, from, accumulated, into)?;
+        }
+        let shown = match self.corners {
+            Some(_) => corners::FORMAT,
+            None => accumulated,
+        };
+        if let Some(clipped) = logical {
+            self.reserve_display_scratch(shown, clipped, self.format, clipped)?;
+        }
+        Ok(PresentTransfers {
+            layer,
+            logical,
+            direct: None,
+        })
     }
 
     /// Finish a prepared frame after the presentation engine returns an image.
@@ -5470,7 +5641,6 @@ impl Swapchain {
         &mut self,
         frame: &appkit::view::Frame,
         source: PresentSource,
-        regions: Option<&[Region]>,
         prepared: PreparedPresent,
         acquired: Result<Option<(u32, bool)>, vk::Result>,
     ) -> Result<Option<vk::Result>, String> {
@@ -5494,6 +5664,7 @@ impl Swapchain {
             acquired,
             done,
             composite,
+            transfers,
         } = prepared;
         self.frames[slot].acquire_pending = true;
         // Until a successful queue submission consumes the acquired
@@ -5568,7 +5739,7 @@ impl Swapchain {
             // an overlay blended on the GPU can otherwise escape the frame.
             // Transfer clear is guaranteed to cover stale pixels from prior
             // presents; the compositor's excluded region is opaque black.
-            let logical = logical_image_clip(frame.window, self.extent);
+            let logical = transfers.logical;
             let restricted = logical != Some(whole);
             transition_to_transfer_dst(device, command_buffer, target);
             if restricted {
@@ -5607,43 +5778,14 @@ impl Swapchain {
                     // A layer wholly off the edge of its window contributes
                     // nothing; what the composite already holds is still
                     // what the window shows, so it is presented unchanged.
-                    match regions {
-                        Some(regions) => {
-                            for region in regions {
-                                let part = appkit::view::Frame {
-                                    x: region.x,
-                                    y: region.y,
-                                    width: region.width.max(0) as u32,
-                                    height: region.height.max(0) as u32,
-                                    ..*frame
-                                };
-                                if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
-                                        device,
-                                        command_buffer,
-                                        source.image,
-                                        source_of(into, frame, (source.width, source.height)),
-                                        composite,
-                                        vk::ImageLayout::GENERAL,
-                                        into,
-                                    );
-                                }
-                            }
-                        }
-                        None => {
-                            if let Some(into) = clamp(frame, self.extent) {
-                                blit(
-                                    device,
-                                    command_buffer,
-                                    source.image,
-                                    source_of(into, frame, (source.width, source.height)),
-                                    composite,
-                                    vk::ImageLayout::GENERAL,
-                                    into,
-                                );
-                            }
-                        }
-                    }
+                    let format = self.composite.as_ref().expect("made above").format;
+                    self.record_layer_transfer(
+                        command_buffer,
+                        source,
+                        &transfers.layer,
+                        (composite, format),
+                    )?;
+                    let accumulated = self.composite.as_ref().expect("made above");
                     let shown = match &self.corners {
                         Some(corners) => {
                             let shape = self.composite_shape.unwrap_or_else(|| {
@@ -5653,8 +5795,10 @@ impl Swapchain {
                                     self.extent.height,
                                 )
                             });
-                            let image = self.composite.as_ref().expect("made above");
-                            corners.record(command_buffer, slot, image, shape)
+                            (
+                                corners.record(command_buffer, slot, accumulated, shape),
+                                corners::FORMAT,
+                            )
                         }
                         None => {
                             // The blit above must land before the one below
@@ -5668,37 +5812,30 @@ impl Swapchain {
                                 vk::AccessFlags::TRANSFER_WRITE,
                                 vk::AccessFlags::TRANSFER_READ,
                             );
-                            composite
+                            (composite, accumulated.format)
                         }
                     };
                     if let Some(clipped) = logical {
-                        blit(
-                            device,
+                        self.transfer_for_display(
                             command_buffer,
                             shown,
                             clipped,
-                            target,
+                            (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             clipped,
-                        );
+                        )?;
                     }
                 }
                 None => {
-                    if let Some((from, into)) = direct_blit_to(
-                        frame,
-                        self.extent,
-                        appkit::window::presentation_clip(frame.window),
-                        (source.width, source.height),
-                    ) {
-                        blit(
-                            device,
+                    if let Some((from, into)) = transfers.direct {
+                        self.transfer_for_display(
                             command_buffer,
-                            source.image,
+                            (source.image, source.format),
                             from,
-                            target,
+                            (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             into,
-                        );
+                        )?;
                     }
                 }
             }
@@ -5739,6 +5876,10 @@ impl Swapchain {
         // then replaces its result to exercise the post-acquire error path.
         #[cfg(test)]
         let result = self.injected_queue_present_error.take().map_or(result, Err);
+        #[cfg(test)]
+        if result.is_ok() {
+            self.presented_images += 1;
+        }
         // Exclude device loss and allocation failures from present-fence
         // waits. The Gamescope WSI opt-in can also omit a signal on ordinary
         // failed presents; keep that driver quirk out of normal WSI paths.
@@ -5779,19 +5920,24 @@ impl Swapchain {
 /// the caller holds the window's presentation lock throughout.
 fn acquire_compositor_image(
     gpu: &'static Gpu,
-    request: AcquireRequest,
-    wait: bool,
+    request: &AcquireRequest,
+    wait: Duration,
 ) -> CompositorAcquire {
-    const TIMEOUT_NS: u64 = 20_000_000;
     let Some(api) = gpu.swapchain_api() else {
         return CompositorAcquire::Terminal(vk::Result::ERROR_DEVICE_LOST);
     };
-    let timeout = if wait { TIMEOUT_NS } else { 0 };
+    let timeout = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
     // SAFETY: the live window swapchain and its unused acquisition semaphore
     // remain owned by the worker while it holds the presentation mutex.
-    classify_compositor_acquire(unsafe {
+    let outcome = unsafe {
         api.acquire_next_image(request.handle, timeout, request.semaphore, request.fence)
-    })
+    };
+    if let Ok((index, _)) = outcome
+        && let Some(&image) = request.images.get(index as usize)
+    {
+        gpu.take_drawable(image);
+    }
+    classify_compositor_acquire(outcome)
 }
 
 /// Copy what `old` held into `new` unscaled, from the top-left corner as the
@@ -5852,10 +5998,17 @@ unsafe fn keep_top_left(
     }
 }
 
-/// How long the compositor worker sleeps, unlocked, after its `timeouts`th
-/// acquisition in a row that found no image.
-fn compositor_acquire_backoff(timeouts: u32) -> Duration {
-    Duration::from_millis(1 << timeouts.saturating_sub(1).min(5))
+/// How long one acquisition waits for an image: a refresh of the display, by
+/// which a presentation engine that scans out at that rate releases one.
+fn acquire_wait(rate: f32) -> Duration {
+    Duration::from_secs_f32(1.0 / rate)
+}
+
+/// The refresh rate of `window`'s display, or a common one until it is known.
+fn window_refresh_rate(window: sdl3::Window) -> f32 {
+    sdl3::video::cached_window_refresh_rate(window)
+        .unwrap_or(60.0)
+        .max(30.0)
 }
 
 fn classify_compositor_acquire(outcome: Result<(u32, bool), vk::Result>) -> CompositorAcquire {
@@ -5870,7 +6023,7 @@ fn classify_compositor_acquire(outcome: Result<(u32, bool), vk::Result>) -> Comp
 #[cfg(test)]
 fn acquire_image(
     gpu: &'static Gpu,
-    request: AcquireRequest,
+    request: &AcquireRequest,
     nonblocking: bool,
 ) -> Result<Option<(u32, bool)>, vk::Result> {
     let api = gpu

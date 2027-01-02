@@ -73,7 +73,10 @@ pub fn new_array(values: &[CFTypeRef], policy: Policy, mutable: bool) -> CFTypeR
 ///
 /// As [`contents`].
 pub unsafe fn array<'a>(object: CFTypeRef) -> Option<&'a mut ArrayContents> {
-    unsafe { contents(object, array_class()) }
+    match unsafe { contents(object, array_class()) } {
+        None => unsafe { crate::literal::array(object) },
+        found => found,
+    }
 }
 
 //
@@ -379,7 +382,10 @@ pub fn new_dictionary(
 ///
 /// As [`contents`].
 pub unsafe fn dictionary<'a>(object: CFTypeRef) -> Option<&'a mut DictionaryContents> {
-    unsafe { contents(object, dictionary_class()) }
+    match unsafe { contents(object, dictionary_class()) } {
+        None => unsafe { crate::literal::dictionary(object) },
+        found => found,
+    }
 }
 
 //
@@ -616,7 +622,7 @@ unsafe fn constant_number(object: CFTypeRef) -> Option<(Number, CFIndex)> {
             let n = &*(object as *const ConstantInteger);
             let encoding = match n.encoding.is_null() {
                 true => b'q',
-                false => *n.encoding as u8,
+                false => *n.encoding.cast::<u8>(),
             };
             return Some((Number::Integer(n.value), integer_encoding_type(encoding)));
         }

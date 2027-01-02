@@ -356,8 +356,8 @@ unsafe fn fill(dst: *mut c_char, dst_len: usize, value: &[u8]) {
     let copied = value.len().min(dst_len);
     // SAFETY: the caller's obligation; `copied` and the rest are within `dst_len`.
     unsafe {
-        std::ptr::copy_nonoverlapping(value.as_ptr(), dst as *mut u8, copied);
-        std::ptr::write_bytes((dst as *mut u8).add(copied), 0, dst_len - copied);
+        std::ptr::copy_nonoverlapping(value.as_ptr(), dst.cast(), copied);
+        std::ptr::write_bytes(dst.add(copied), 0, dst_len - copied);
     }
 }
 
@@ -847,6 +847,7 @@ pub unsafe extern "C" fn object_copy(object: Id, extra: usize) -> Id {
                 class.instance_size() + extra - word,
             )
         };
+        crate::arc::reset_inline_count(copy);
     }
     copy
 }
@@ -1384,7 +1385,10 @@ macro_rules! with_return_address {
         #[cfg(target_arch = "x86_64")]
         #[unsafe(naked)]
         pub unsafe extern "C" fn $name(object: Id) -> Id {
-            core::arch::naked_asm!("mov rsi, [rsp]", "jmp {target}", target = sym $target)
+            #[cfg(not(windows))]
+            core::arch::naked_asm!("mov rsi, [rsp]", "jmp {target}", target = sym $target);
+            #[cfg(windows)]
+            core::arch::naked_asm!("mov rdx, [rsp]", "jmp {target}", target = sym $target);
         }
         #[cfg(target_arch = "aarch64")]
         #[unsafe(naked)]
@@ -1406,6 +1410,15 @@ pub unsafe extern "C" fn objc_retainAutoreleasedReturnValue(object: Id) -> Id {
         return object;
     }
     crate::arc::retain(object)
+}
+
+/// [`objc_retainAutoreleasedReturnValue`] for newer compilers, which emit it
+/// without the marker instruction the callee looks for.
+///
+/// FIXME (ACCURACY): so the callee autoreleases the object, and the pool keeps
+/// its reference until it drains. Apple's takes it back out of the pool.
+pub unsafe extern "C" fn objc_claimAutoreleasedReturnValue(object: Id) -> Id {
+    unsafe { objc_retainAutoreleasedReturnValue(object) }
 }
 
 pub unsafe extern "C" fn objc_unsafeClaimAutoreleasedReturnValue(object: Id) -> Id {
@@ -1611,8 +1624,8 @@ mod tests {
         static KEY: u8 = 0;
         let key = &KEY as *const u8 as *const c_void;
         let (owner, value) = (object(), object());
-        // SAFETY: two live objects; 0x301 is OBJC_ASSOCIATION_RETAIN.
-        unsafe { objc_setAssociatedObject(owner, key, value, 0x301) };
+        // SAFETY: two live objects.
+        unsafe { objc_setAssociatedObject(owner, key, value, crate::arc::OBJC_ASSOCIATION_RETAIN) };
         assert_eq!(crate::arc::retain_count(value), 2);
         assert_eq!(unsafe { objc_getAssociatedObject(owner, key) }, value);
         // SAFETY: the owner is intact and about to be freed.

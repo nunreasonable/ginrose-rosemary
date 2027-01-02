@@ -130,6 +130,13 @@ impl Gpu {
         queue
     }
 
+    /// Put every command buffer committed before this call on the queue, for
+    /// work outside any command buffer which reuses memory they use.
+    pub(crate) fn flush_commits(&self) {
+        self.recorder.wait_for_commits();
+        drop(self.lock_queue());
+    }
+
     /// Test controlled device-wide queue contention while AppKit presents
     /// another window. No guest or production path calls this.
     #[cfg(test)]
@@ -293,6 +300,28 @@ impl Gpu {
     /// `VK_KHR_swapchain`'s device functions, where this device has them.
     pub fn swapchain_api(&self) -> Option<&ash::khr::swapchain::Device> {
         self.swapchain_api.as_ref()
+    }
+
+    /// Have a Metal-backed driver take the drawable behind an acquired WSI
+    /// image now. MoltenVK only takes it from the `CAMetalLayer` when the
+    /// image is first used, which would be inside `vkQueueSubmit`, holding
+    /// the queue every other submitter needs for as long as Core Animation
+    /// withholds a drawable (until the next display refresh).
+    ///
+    /// FIXME (ACCURACY): `VK_EXT_metal_objects` asks for images created to
+    /// be exported, which a swapchain's images are not; MoltenVK answers
+    /// for them anyway, and this relies on that.
+    pub fn take_drawable(&self, image: vk::Image) {
+        let Some(metal_objects) = self.metal_objects.as_ref() else {
+            return;
+        };
+        let mut texture = vk::ExportMetalTextureInfoEXT::default()
+            .image(image)
+            .plane(vk::ImageAspectFlags::PLANE_0);
+        let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut texture);
+        // SAFETY: an image of this device's, acquired by the caller, and the
+        // export chain lives across the call.
+        unsafe { (metal_objects.fp().export_metal_objects_ext)(self.device.handle(), &mut info) };
     }
 
     /// Whether `vkQueuePresentKHR` can signal a fence when its objects are no
@@ -509,18 +538,18 @@ impl Gpu {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn inject_immediate_wait_failure_for_test(&self) {
         self.fail_immediate_wait_after_submit
             .store(true, Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn immediate_quarantine_count_for_test(&self) -> usize {
         self.immediate.lock().unwrap().quarantined.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn wait_first_quarantined_for_test(&self) -> Result<(), String> {
         let fence = self
             .immediate
@@ -583,18 +612,32 @@ impl Gpu {
         resources: R,
         body: impl FnOnce(&Device, vk::CommandBuffer, &R),
     ) -> Result<(), String> {
+        self.one_shot_synchronized(resources, &[], &[], body)
+    }
+
+    /// [`Self::one_shot_owned`], after `wait` and signalling `signal`, which
+    /// `resources` keep.
+    pub(crate) fn one_shot_synchronized<R: Send + 'static>(
+        &self,
+        resources: R,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
+        body: impl FnOnce(&Device, vk::CommandBuffer, &R),
+    ) -> Result<(), String> {
         if self.lost.load(Ordering::Acquire) {
             return Err("Vulkan logical device is lost".into());
         }
         crate::stats::count(crate::stats::Counter::ImmediateCalls);
         crate::stats::timed(crate::stats::Counter::ImmediateMicros, || {
-            self.one_shot_inner(resources, body)
+            self.one_shot_inner(resources, wait, signal, body)
         })
     }
 
     fn one_shot_inner<R: Send + 'static>(
         &self,
         resources: R,
+        wait: &[(vk::Semaphore, vk::PipelineStageFlags)],
+        signal: &[vk::Semaphore],
         body: impl FnOnce(&Device, vk::CommandBuffer, &R),
     ) -> Result<(), String> {
         const MAX_IMMEDIATE_CONTEXTS: usize = 8;
@@ -694,7 +737,13 @@ impl Gpu {
         // becomes uncertain. Recording/reset failures leave the owner safe to
         // recycle; a panic during the submit call must conservatively retain it.
         slot.completed = false;
-        if let Err(error) = self.submit(immediate.command_buffer, immediate.fence) {
+        let submitted = match wait.is_empty() && signal.is_empty() {
+            true => self.submit(immediate.command_buffer, immediate.fence),
+            false => {
+                self.submit_synchronized(immediate.command_buffer, immediate.fence, wait, signal)
+            }
+        };
+        if let Err(error) = submitted {
             // vkQueueSubmit did not queue the command buffer.
             slot.completed = true;
             return Err(error);

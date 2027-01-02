@@ -65,6 +65,44 @@ fn linear_bytes(
     Some((row_texels, rows, total))
 }
 
+/// `-synchronizeResource:`: the CPU's copy of a managed buffer takes what the
+/// device wrote to its own. A texture has one copy only.
+pub(super) unsafe extern "C" fn synchronize_resource(receiver: Id, _sel: Sel, resource: Id) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let resource = encoder.keep(resource);
+    encoder.call(move |encoder| record_synchronize_resource(encoder, resource.id()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_synchronize_resource(encoder: &mut Encoder, resource: Id) {
+    if resource.is_null() || !object::is_kind(resource, c"RosemaryMTLBuffer") {
+        return;
+    }
+    let command = encoder.command();
+    // SAFETY: a buffer of this crate's, checked above.
+    let buffer = unsafe { object::body_ref::<Buffer>(resource) };
+    let Some((device, length)) = buffer.device_copy() else {
+        return;
+    };
+    let (host, offset) = buffer.host_range(0, length);
+    let region = vk::BufferCopy::default()
+        .src_offset(0)
+        .dst_offset(offset)
+        .size(length);
+    encoder.track_copy(
+        Operand::Buffer(device, 0, length),
+        Operand::Buffer(host, offset, length),
+    );
+    // SAFETY: recording into this command buffer.
+    encoder.record_named("blit synchronizeResource", || unsafe {
+        command
+            .gpu
+            .device
+            .cmd_copy_buffer(command.command_buffer, device, host, &[region]);
+    });
+}
+
 pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
     receiver: Id,
     _sel: Sel,
@@ -74,17 +112,40 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
     destination_offset: u64,
     size: u64,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_buffer_to_buffer(
+            encoder,
+            source.id(),
+            source_offset,
+            destination.id(),
+            destination_offset,
+            size,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_buffer_to_buffer(
+    encoder: &mut Encoder,
+    source: Id,
+    source_offset: u64,
+    destination: Id,
+    destination_offset: u64,
+    size: u64,
+) {
     if source.is_null() || destination.is_null() || size == 0 {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
     // SAFETY: only buffers of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
-            object::body::<Buffer>(source),
-            object::body::<Buffer>(destination),
+            object::body_ref::<Buffer>(source),
+            object::body_ref::<Buffer>(destination),
         )
     };
     if !holds(from, source_offset, size) || !holds(to, destination_offset, size) {
@@ -105,7 +166,10 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
         .src_offset(source_offset)
         .dst_offset(destination_offset)
         .size(size);
-    encoder.track_copy(Operand::Buffer, Operand::Buffer);
+    encoder.track_copy(
+        Operand::Buffer(from, source_offset, size),
+        Operand::Buffer(to, destination_offset, size),
+    );
     // SAFETY: recording into this command buffer.
     encoder.record_named("blit copyBuffer", || unsafe {
         command
@@ -113,8 +177,52 @@ pub(super) unsafe extern "C" fn copy_buffer_to_buffer(
             .device
             .cmd_copy_buffer(command.command_buffer, from, to, &[region]);
     });
-    command.retain(source);
-    command.retain(destination);
+}
+
+/// `-fillBuffer:range:value:`.
+pub(super) unsafe extern "C" fn fill_buffer(
+    receiver: Id,
+    _sel: Sel,
+    destination: Id,
+    range: NsRange,
+    value: u8,
+) {
+    if destination.is_null() || range.length == 0 {
+        return;
+    }
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let destination = encoder.keep(destination);
+    encoder.call(move |encoder| record_fill_buffer(encoder, destination.id(), range, value));
+}
+
+fn record_fill_buffer(encoder: &mut Encoder, destination: Id, range: NsRange, value: u8) {
+    let command = encoder.command();
+    // SAFETY: only buffers of this crate's reach a blit encoder.
+    let buffer = unsafe { object::body_ref::<Buffer>(destination) };
+    let (offset, size) = (range.location, range.length);
+    // macOS asks for multiples of four, as Vulkan does.
+    if !holds(buffer, offset, size) || !(offset | size).is_multiple_of(4) {
+        return refuse(
+            "fillBuffer:range:value:",
+            format!(
+                "{size} bytes at {offset} of a {}-byte buffer",
+                buffer.inner.length
+            ),
+        );
+    }
+    let (to, at) = buffer.device_range(offset, size);
+    encoder.track_fill(Operand::Buffer(to, at, size));
+    // SAFETY: recording into this command buffer.
+    encoder.record_named("blit fillBuffer", || unsafe {
+        command.gpu.device.cmd_fill_buffer(
+            command.command_buffer,
+            to,
+            at,
+            size,
+            u32::from_ne_bytes([value; 4]),
+        );
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,16 +286,49 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
     origin: MtlOrigin,
     options: u64,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_buffer_to_texture_options(
+            encoder,
+            source.id(),
+            source_offset,
+            bytes_per_row,
+            bytes_per_image,
+            size,
+            destination.id(),
+            slice,
+            level,
+            origin,
+            options,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_buffer_to_texture_options(
+    encoder: &mut Encoder,
+    source: Id,
+    source_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    size: MtlSize,
+    destination: Id,
+    slice: u64,
+    level: u64,
+    origin: MtlOrigin,
+    options: u64,
+) {
     if source.is_null() || destination.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
-            object::body::<Buffer>(source),
+            object::body_ref::<Buffer>(source),
             object::body_ref::<Texture>(destination),
         )
     };
@@ -242,7 +383,14 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
             height: checked.size[1],
             depth: checked.size[2],
         });
-    encoder.track_copy(Operand::Buffer, Operand::Texture(destination, aspect));
+    encoder.track_copy(
+        Operand::Buffer(buffer, source_offset, total),
+        Operand::Texture(
+            destination,
+            to.image.image,
+            Texels::of(aspect, &checked, checked.size),
+        ),
+    );
     // SAFETY: recording into this command buffer; the image is in GENERAL.
     encoder.record_named("blit copyBufferToTexture", || unsafe {
         command.gpu.device.cmd_copy_buffer_to_image(
@@ -253,8 +401,6 @@ pub(super) unsafe extern "C" fn copy_buffer_to_texture_options(
             &[region],
         );
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,17 +450,50 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
     bytes_per_image: u64,
     options: u64,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_texture_to_buffer_options(
+            encoder,
+            source.id(),
+            slice,
+            level,
+            origin,
+            size,
+            destination.id(),
+            destination_offset,
+            bytes_per_row,
+            bytes_per_image,
+            options,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_texture_to_buffer_options(
+    encoder: &mut Encoder,
+    source: Id,
+    slice: u64,
+    level: u64,
+    origin: MtlOrigin,
+    size: MtlSize,
+    destination: Id,
+    destination_offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+    options: u64,
+) {
     if source.is_null() || destination.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
     // SAFETY: only resources of this crate's reach a blit encoder.
     let (from, to) = unsafe {
         (
             object::body_ref::<Texture>(source),
-            object::body::<Buffer>(destination),
+            object::body_ref::<Buffer>(destination),
         )
     };
     if from.is_texture_buffer() {
@@ -368,7 +547,14 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
             height: checked.size[1],
             depth: checked.size[2],
         });
-    encoder.track_copy(Operand::Texture(source, aspect), Operand::Buffer);
+    encoder.track_copy(
+        Operand::Texture(
+            source,
+            from.image.image,
+            Texels::of(aspect, &checked, checked.size),
+        ),
+        Operand::Buffer(buffer, destination_offset, total),
+    );
     // SAFETY: recording into this command buffer; the image is in GENERAL.
     encoder.record_named("blit copyTextureToBuffer", || unsafe {
         command.gpu.device.cmd_copy_image_to_buffer(
@@ -379,8 +565,6 @@ pub(super) unsafe extern "C" fn copy_texture_to_buffer_options(
             &[region],
         );
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -397,11 +581,42 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
     destination_level: u64,
     destination_origin: MtlOrigin,
 ) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let source = encoder.keep(source);
+    let destination = encoder.keep(destination);
+    encoder.call(move |encoder| {
+        record_copy_texture_to_texture(
+            encoder,
+            source.id(),
+            source_slice,
+            source_level,
+            source_origin,
+            size,
+            destination.id(),
+            destination_slice,
+            destination_level,
+            destination_origin,
+        )
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_copy_texture_to_texture(
+    encoder: &mut Encoder,
+    source: Id,
+    source_slice: u64,
+    source_level: u64,
+    source_origin: MtlOrigin,
+    size: MtlSize,
+    destination: Id,
+    destination_slice: u64,
+    destination_level: u64,
+    destination_origin: MtlOrigin,
+) {
     if source.is_null() || destination.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
     // SAFETY: only textures of this crate's reach a blit encoder.
     let (from, to) = unsafe {
@@ -470,9 +685,19 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
             height: source_checked.size[1].min(destination_checked.size[1]),
             depth: source_checked.size[2].min(destination_checked.size[2]),
         });
+    let extent = region.extent;
+    let copied = [extent.width, extent.height, extent.depth];
     encoder.track_copy(
-        Operand::Texture(source, from.image.aspect),
-        Operand::Texture(destination, to.image.aspect),
+        Operand::Texture(
+            source,
+            from.image.image,
+            Texels::of(from.image.aspect, &source_checked, copied),
+        ),
+        Operand::Texture(
+            destination,
+            to.image.image,
+            Texels::of(to.image.aspect, &destination_checked, copied),
+        ),
     );
     // SAFETY: recording into this command buffer; both images are in GENERAL.
     encoder.record_named("blit copyTexture", || unsafe {
@@ -485,25 +710,29 @@ pub(super) unsafe extern "C" fn copy_texture_to_texture(
             &[region],
         );
     });
-    command.retain(source);
-    command.retain(destination);
 }
 
 /// `-generateMipmapsForTexture:`: a chain of halving blits, which is what
 /// Metal's own implementation does for a colour texture.
 pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, texture: Id) {
+    // SAFETY: an encoder of this crate's.
+    let encoder = unsafe { EncoderHandle::of(receiver) };
+    let texture = encoder.keep(texture);
+    encoder.call(move |encoder| record_generate_mipmaps(encoder, texture.id()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_generate_mipmaps(encoder: &mut Encoder, texture: Id) {
     if texture.is_null() {
         return;
     }
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
     let command = encoder.command();
     // SAFETY: only a texture of this crate's reaches a blit encoder.
     let image = unsafe { object::body_ref::<Texture>(texture) };
     if image.is_texture_buffer() {
         return gpu::trace("generateMipmapsForTexture: of a texture buffer, which has no image");
     }
-    let whole = Operand::Texture(texture, image.image.aspect);
+    let whole = Operand::Texture(texture, image.image.image, Texels::all(&image.image));
     encoder.track_copy(whole, whole);
     let device = &command.gpu.device;
     let vk_command = command.command_buffer;
@@ -515,7 +744,7 @@ pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, textur
     for level in base + 1..base + image.image.levels {
         if level > base + 1 {
             // Each level is made from the one the last blit made.
-            wait_for_previous_blit(command);
+            command.order_copies();
         }
         let next_width = (width / 2).max(1);
         let next_height = (height / 2).max(1);
@@ -563,24 +792,4 @@ pub(super) unsafe extern "C" fn generate_mipmaps(receiver: Id, _sel: Sel, textur
         width = next_width;
         height = next_height;
     }
-    command.retain(texture);
-}
-
-fn wait_for_previous_blit(command: &CommandBuffer) {
-    let memory = vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-    // SAFETY: recording into this command buffer, outside a render pass.
-    unsafe {
-        command.gpu.device.cmd_pipeline_barrier(
-            command.command_buffer,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[memory],
-            &[],
-            &[],
-        )
-    };
-    count_barrier();
 }

@@ -22,6 +22,13 @@ const KERN_BOOTTIME: i32 = 21;
 pub const KERN_OSVERSION: i32 = 65;
 const KERN_OSPRODUCTVERSION: i32 = 138;
 const KERN_OSPRODUCTVERSIONCOMPAT: i32 = 137;
+/// Darwin numbers these at boot (`OID_AUTO`); they are this module's numbers.
+const KERN_MEMORYSTATUS_LEVEL: i32 = 139;
+const KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL: i32 = 140;
+const KERN_HV_VMM_PRESENT: i32 = 141;
+
+/// `kVMPressureNormal`.
+const VM_PRESSURE_NORMAL: u32 = 1;
 
 /// `CTL_VM` second-level identifiers.
 const VM_SWAPUSAGE: i32 = 5;
@@ -54,6 +61,14 @@ pub enum GuestArch {
 }
 
 impl GuestArch {
+    /// The architecture as this runtime's options and files spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuestArch::X86_64 => "x86-64",
+            GuestArch::Arm64 => "arm64",
+        }
+    }
+
     /// `hw.machine`, which is what `uname -m` prints.
     fn machine(self) -> &'static str {
         match self {
@@ -136,12 +151,13 @@ fn reports_translation(value: Option<&std::ffi::OsStr>) -> bool {
 ///
 /// Only Apple silicon has Rosetta, so an Intel Mac answers `ENOENT`; a program
 /// reads that as "native x86-64". An arm64 host is Apple silicon, where
-/// a native process reads 0. A translated guest reads 1 on every host, because
-/// that is what an x86-64 binary sees on the only Macs that translate.
+/// a native process reads 0, as an arm64 guest does on every host. A translated guest
+/// reads 1 on every host, because that is what an x86-64 binary sees on the only Macs
+/// that translate.
 fn proc_translated() -> Option<u32> {
     match is_translated() {
         true => Some(1),
-        false if cfg!(target_arch = "aarch64") => Some(0),
+        false if cfg!(target_arch = "aarch64") || guest_arch() == GuestArch::Arm64 => Some(0),
         false => None,
     }
 }
@@ -352,6 +368,24 @@ const KEYS: &[Key] = &[
         source: Source::Host(boot_time),
     },
     Key {
+        name: "kern.memorystatus_level",
+        mib: &[CTL_KERN, KERN_MEMORYSTATUS_LEVEL],
+        source: Source::Host(|| Some(Value::U32(memorystatus_level()))),
+    },
+    // `kVMPressureNormal`: no host here tells a process it is short of memory
+    // the way Darwin's does.
+    Key {
+        name: "kern.memorystatus_vm_pressure_level",
+        mib: &[CTL_KERN, KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL],
+        source: Source::Host(|| Some(Value::U32(VM_PRESSURE_NORMAL))),
+    },
+    // Whether Darwin is itself a virtual machine's guest, which Rosemary is not.
+    Key {
+        name: "kern.hv_vmm_present",
+        mib: &[CTL_KERN, KERN_HV_VMM_PRESENT],
+        source: Source::Host(|| Some(Value::U32(0))),
+    },
+    Key {
         name: "vm.swapusage",
         mib: &[CTL_VM, VM_SWAPUSAGE],
         source: Source::Host(swap_usage),
@@ -448,7 +482,7 @@ const KEYS: &[Key] = &[
     Key {
         name: "hw.pagesize",
         mib: &[CTL_HW, HW_PAGESIZE],
-        source: Source::Host(|| Some(Value::U32(page_size()))),
+        source: Source::Host(|| Some(Value::U32(starnix::system::page_size() as u32))),
     },
     Key {
         name: "hw.memsize",
@@ -756,7 +790,7 @@ fn swap_usage() -> Option<Value> {
     for field in [swap.total, swap.free, swap.total - swap.free] {
         bytes.extend_from_slice(&field.to_ne_bytes());
     }
-    bytes.extend_from_slice(&page_size().to_ne_bytes());
+    bytes.extend_from_slice(&(starnix::system::page_size() as u32).to_ne_bytes());
     // `xsu_encrypted`, which this layer has no way to know of the host's swap.
     bytes.extend_from_slice(&0u32.to_ne_bytes());
     Some(Value::Bytes(bytes))
@@ -826,10 +860,6 @@ pub(crate) fn physical_cpus() -> u32 {
     starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
 }
 
-pub(crate) fn page_size() -> u32 {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u32
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn memsize() -> u64 {
     let mut size = 0u64;
@@ -846,6 +876,15 @@ pub(crate) fn memsize() -> u64 {
     size
 }
 
+/// The percentage of physical memory available without paging anything out,
+/// which XNU counts as free plus inactive pages.
+fn memorystatus_level() -> u32 {
+    let memory = starnix::system::memory();
+    let available = memory.free.saturating_add(memory.inactive);
+    let total = memsize().max(1);
+    (available.saturating_mul(100) / total).min(100) as u32
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn memsize() -> u64 {
     // SAFETY: as above; both parameters are plain counts.
@@ -855,7 +894,7 @@ pub(crate) fn memsize() -> u64 {
         // conventional one: a guest sizing a cache off zero divides by it.
         return 8 * 1024 * 1024 * 1024;
     }
-    pages as u64 * page_size() as u64
+    pages as u64 * starnix::system::page_size()
 }
 
 /// Copy `value` out under the `oldp`/`oldlenp` protocol every `sysctl` key follows.
@@ -1188,7 +1227,7 @@ unsafe extern "C" fn sysctlnametomib(
     mibp: *mut libc::c_int,
     sizep: *mut libc::size_t,
 ) -> i32 {
-    if name.is_null() || mibp.is_null() || sizep.is_null() {
+    if name.is_null() || sizep.is_null() {
         crate::errno::set(libc::EFAULT);
         return -1;
     }
@@ -1208,6 +1247,12 @@ unsafe extern "C" fn sysctlnametomib(
         crate::errno::set(libc::ENOENT);
         return -1;
     }
+    // A null buffer asks only for the MIB's length, as `sysctl` does.
+    if mibp.is_null() {
+        // SAFETY: the caller states `sizep` is a writable `size_t`.
+        unsafe { *sizep = key.mib.len() };
+        return 0;
+    }
     // SAFETY: the caller states `sizep` is a writable `size_t`.
     let available = unsafe { *sizep };
     if available < key.mib.len() {
@@ -1224,7 +1269,7 @@ unsafe extern "C" fn sysctlnametomib(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "sysctl" => sysctl,
         "sysctlbyname" => sysctlbyname,
         "sysctlnametomib" => sysctlnametomib,
@@ -1512,6 +1557,26 @@ mod tests {
         let rc = unsafe { sysctlnametomib(name.as_ptr(), mib.as_mut_ptr(), &mut len) };
         assert_eq!(rc, 0);
         assert_eq!(&mib[..len], &[CTL_HW, HW_MACHINE]);
+    }
+
+    /// CoreCLR's GC sizes its MIB buffer this way before resolving the name.
+    #[test]
+    fn a_null_mib_buffer_asks_for_the_mibs_length() {
+        let name = std::ffi::CString::new("hw.machine").unwrap();
+        let mut len: libc::size_t = 0;
+        // SAFETY: `name` outlives the call and `len` is a live local.
+        let rc = unsafe { sysctlnametomib(name.as_ptr(), std::ptr::null_mut(), &mut len) };
+        assert_eq!(rc, 0);
+        assert_eq!(len, 2);
+    }
+
+    #[test]
+    fn memorystatus_level_is_a_percentage() {
+        let Some(bytes) = ask_name("kern.memorystatus_level") else {
+            panic!("kern.memorystatus_level is unanswered");
+        };
+        let level = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+        assert!(level <= 100);
     }
 
     #[test]

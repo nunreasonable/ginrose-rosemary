@@ -15,10 +15,10 @@
 //! another process ([`perform`]) go over a connection of the asking thread's
 //! own, so they neither hold the shared one nor hit its timeout.
 
+use libc::os::fd::IntoRawFd;
+use libc::os::net::UnixStream;
 use std::cell::{RefCell, UnsafeCell};
 use std::io;
-use std::os::fd::IntoRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -230,6 +230,9 @@ fn pid() -> i32 {
 
 /// How long a process waits for a server it launched to start listening.
 const STARTUP: Duration = Duration::from_secs(5);
+/// How long a process waits for an idle server to leave before giving up on a
+/// successor. Longer than an empty launchd takes to exit.
+const SUCCESSION: Duration = Duration::from_secs(10);
 /// How long after a failure before trying again.
 const RETRY: Duration = Duration::from_secs(2);
 
@@ -237,7 +240,8 @@ fn open(config: &Config, launch: bool) -> io::Result<Client> {
     let socket = location::socket_in(&config.directory);
     match Client::connect(&socket) {
         Ok(client) => return Ok(client),
-        Err(e) if !launch => return Err(e),
+        // One started from inside a sandbox would be in it, for every guest.
+        Err(e) if !launch || starnix::sandbox::confined(starnix::process::me()) => return Err(e),
         Err(_) => {}
     }
     let Some(start) = config.launch else {
@@ -261,6 +265,48 @@ fn open(config: &Config, launch: bool) -> io::Result<Client> {
     }
 }
 
+/// Check in on a fresh connection, if this process has said who it is.
+fn introduce(client: &mut Client, checkin: Option<&mut Checkin>) -> io::Result<()> {
+    let Some(checkin) = checkin else {
+        return Ok(());
+    };
+    checkin.pid = pid();
+    match client.call(&Request::Checkin(checkin.clone()))? {
+        // From now on this process is who the server says, and a later
+        // checkin - a `fork` child's, or one after the server restarted
+        // - says so rather than inheriting afresh.
+        Reply::CheckedIn {
+            server_pid,
+            credentials,
+            launchd,
+            image,
+        } => {
+            LAUNCHD.store(launchd, Ordering::Relaxed);
+            SERVER_PID.store(server_pid, Ordering::Relaxed);
+            IMAGE.store(image, Ordering::Relaxed);
+            checkin.credentials = credentials;
+            checkin.fresh = false;
+            checkin.setid = Default::default();
+            Ok(())
+        }
+        Reply::Leaving => Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "the last server is still shutting down",
+        )),
+        Reply::Refused(why) => Err(io::Error::other(why)),
+        _ => Err(io::Error::other("unexpected reply to a checkin")),
+    }
+}
+
+/// Whether `error` is what a server that left, or is leaving, gives a process
+/// that had just reached it.
+fn left(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Make sure `session` has a connection that is this process's own, checking
 /// in on a fresh one.
 fn ensure(session: &mut Session, launch: bool) -> Option<()> {
@@ -282,32 +328,20 @@ fn ensure(session: &mut Session, launch: bool) -> Option<()> {
     if session.failed_at.is_some_and(|at| at.elapsed() < RETRY) {
         return None;
     }
-    let attempt = open(config, launch).and_then(|mut client| {
-        if let Some(checkin) = &mut session.checkin {
-            checkin.pid = pid();
-            match client.call(&Request::Checkin(checkin.clone()))? {
-                // From now on this process is who the server says, and a later
-                // checkin - a `fork` child's, or one after the server restarted
-                // - says so rather than inheriting afresh.
-                Reply::CheckedIn {
-                    server_pid,
-                    credentials,
-                    launchd,
-                    image,
-                } => {
-                    LAUNCHD.store(launchd, Ordering::Relaxed);
-                    SERVER_PID.store(server_pid, Ordering::Relaxed);
-                    IMAGE.store(image, Ordering::Relaxed);
-                    checkin.credentials = credentials;
-                    checkin.fresh = false;
-                    checkin.setid = Default::default();
-                }
-                Reply::Refused(why) => return Err(io::Error::other(why)),
-                _ => return Err(io::Error::other("unexpected reply to a checkin")),
+    let deadline = Instant::now() + SUCCESSION;
+    let attempt = loop {
+        let attempt = open(config, launch).and_then(|mut client| {
+            introduce(&mut client, session.checkin.as_mut())?;
+            Ok(client)
+        });
+        match attempt {
+            // Its successor is started once it is gone.
+            Err(e) if launch && left(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
             }
+            attempt => break attempt,
         }
-        Ok(client)
-    });
+    };
     match attempt {
         Ok(client) => {
             session.client = Some(client);
@@ -635,12 +669,18 @@ mod tests {
     fn a_server_run_by_another_user_is_refused() {
         // SAFETY: `getuid` has no preconditions.
         let me = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
         let other = Peer {
             pid: Some(1),
             uid: me.wrapping_add(1),
+            gid,
         };
         assert!(!is_this_user(Some(other)));
         assert!(!is_this_user(None));
-        assert!(is_this_user(Some(Peer { pid: None, uid: me })));
+        assert!(is_this_user(Some(Peer {
+            pid: None,
+            uid: me,
+            gid
+        })));
     }
 }

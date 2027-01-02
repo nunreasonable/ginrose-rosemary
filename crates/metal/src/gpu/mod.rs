@@ -148,10 +148,22 @@ pub struct Gpu {
     /// The thread drawables are presented on, so presentation never holds
     /// up a commit.
     pub(crate) presenter: crate::present::Presenter,
+    /// The thread encoders' calls are recorded on.
+    pub(crate) recorder: crate::encoder::Recorder,
     /// VK_ERROR_DEVICE_LOST invalidates the logical device, not one window.
     pub(crate) lost: AtomicBool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
+    /// Whether the device works in the CPU's memory, as an integrated GPU
+    /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
+    /// buffer needs a copy of its own in device memory.
+    pub(crate) unified_memory: bool,
+    /// Whether an image in memory the driver has only just handed over reads as zeros,
+    /// as Metal promises and Vulkan does not.
+    fresh_images_are_zero: bool,
+    /// Whether the device reports what each memory heap has left
+    /// (`VK_EXT_memory_budget`).
+    memory_budget: bool,
     pub(crate) max_viewports: u32,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
@@ -205,6 +217,7 @@ pub struct Gpu {
     host_query_reset: bool,
     /// Whether the device has timeline semaphores, which `MTLEvent`s are.
     pub(crate) timeline_semaphores: bool,
+    pub(crate) supports_bc: bool,
     /// Command pools, descriptor pools and upload chunks whose submission has
     /// retired, kept for the next command buffer. A game commits several
     /// command buffers a frame, and creating and destroying each one's pool,
@@ -253,6 +266,8 @@ pub struct Gpu {
     /// Whether present operations can carry fences which retire their wait
     /// semaphores and swapchain resources without making the whole queue idle.
     swapchain_maintenance1: bool,
+    /// `VK_EXT_metal_objects`, where the device offers it: Vulkan on Metal.
+    metal_objects: Option<ash::ext::metal_objects::Device>,
     /// Depth/stencil resolve, where the device has it. `None` is a device
     /// which cannot resolve a multisampled depth or stencil attachment at
     /// all, and a pass which asks for one is reported and left unresolved.
@@ -270,6 +285,8 @@ pub struct Gpu {
 /// What importing a dma-buf as an image takes.
 pub(crate) struct DmabufImport {
     pub memory_fd: ash::khr::external_memory_fd::Device,
+    /// Where the device can share semaphores too.
+    pub semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// Whether ownership comes from `VK_QUEUE_FAMILY_FOREIGN_EXT`, rather
     /// than the less specific `VK_QUEUE_FAMILY_EXTERNAL`.
     pub foreign: bool,
@@ -332,11 +349,11 @@ impl ContextBudget {
         }
     }
 
-    /// How many retired command contexts are kept for reuse. A larger budget
-    /// lets more command buffers retire together, and each one past this is
-    /// rebuilt from scratch on the next acquire.
+    /// How many retired command contexts are kept for reuse: every one the
+    /// budget allows, because rebuilding a pool and fence can stall for
+    /// milliseconds while other threads do the same.
     fn recycled_contexts(&self) -> usize {
-        self.limit.div_ceil(2)
+        self.limit
     }
 
     /// How many upload chunks are kept for reuse, in proportion to the
@@ -381,6 +398,11 @@ pub(crate) static TEST_WITHOUT_PUSH_DESCRIPTORS: AtomicBool = AtomicBool::new(fa
 /// dynamic rendering are tested on one which has it.
 #[cfg(test)]
 pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next device report memory of its own, so the copies a managed
+/// buffer keeps on a discrete GPU are tested on an integrated one.
+#[cfg(test)]
+pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
 
 /// How many occlusion queries one pool holds; a command buffer which needs
 /// more takes another pool.
@@ -674,6 +696,10 @@ impl Gpu {
         if swapchain_maintenance1 {
             enabled.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
         }
+        let metal_objects = presents && has(ash::ext::metal_objects::NAME);
+        if metal_objects {
+            enabled.push(ash::ext::metal_objects::NAME.as_ptr());
+        }
         let pushes = has(ash::khr::push_descriptor::NAME);
         if pushes {
             enabled.push(ash::khr::push_descriptor::NAME.as_ptr());
@@ -691,6 +717,9 @@ impl Gpu {
         }
         if target.vulkan_version < (1, 2) && target.shader_output_viewport_index {
             enabled.push(ash::ext::shader_viewport_index_layer::NAME.as_ptr());
+        }
+        if target.shader_stencil_export {
+            enabled.push(ash::ext::shader_stencil_export::NAME.as_ptr());
         }
         if target.vulkan_version < (1, 3) && target.demote_to_helper_invocation {
             enabled.push(ash::ext::shader_demote_to_helper_invocation::NAME.as_ptr());
@@ -816,6 +845,7 @@ impl Gpu {
             && has(ash::ext::image_drm_format_modifier::NAME)
             && (target.vulkan_version >= (1, 2) || has(ash::khr::image_format_list::NAME));
         let foreign = dmabuf && has(ash::ext::queue_family_foreign::NAME);
+        let semaphore_fd = dmabuf && has(ash::khr::external_semaphore_fd::NAME);
         if dmabuf {
             enabled.push(ash::khr::external_memory_fd::NAME.as_ptr());
             enabled.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
@@ -826,10 +856,17 @@ impl Gpu {
             if foreign {
                 enabled.push(ash::ext::queue_family_foreign::NAME.as_ptr());
             }
+            if semaphore_fd {
+                enabled.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+            }
         }
         let host_import = has(ash::ext::external_memory_host::NAME);
         if host_import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        let memory_budget = has(ash::ext::memory_budget::NAME);
+        if memory_budget {
+            enabled.push(ash::ext::memory_budget::NAME.as_ptr());
         }
         // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
         // but RADV gates its PS epilog cache on the EXT feature bit, which is
@@ -924,6 +961,21 @@ impl Gpu {
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let pipeline_cache = pipeline_cache::PipelineCache::open(&device, &properties);
+        let unified_memory = matches!(
+            properties.device_type,
+            vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+        );
+        #[cfg(test)]
+        let unified_memory = unified_memory
+            && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
+
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut versions = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // A Vulkan older than the structure leaves it as it is.
+        // SAFETY: the physical device belongs to this live instance; the chain lives here.
+        unsafe { instance.get_physical_device_properties2(physical, &mut versions) };
+        // Apple's drivers fill a private texture with magenta.
+        let fresh_images_are_zero = driver.driver_id != vk::DriverId::MOLTENVK;
 
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
@@ -931,8 +983,12 @@ impl Gpu {
             support,
         });
         let swapchain_api = presents.then(|| ash::khr::swapchain::Device::new(instance, &device));
+        let metal_objects =
+            metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, &device),
+            semaphore_fd: semaphore_fd
+                .then(|| ash::khr::external_semaphore_fd::Device::new(instance, &device)),
             foreign,
             render_node,
         });
@@ -978,9 +1034,13 @@ impl Gpu {
             submissions: crate::submission::Tracker::new(),
             deferred: deferred::Deferred::default(),
             presenter: crate::present::Presenter::new(),
+            recorder: crate::encoder::Recorder::default(),
             lost: AtomicBool::new(false),
             memory,
             limits: properties.limits,
+            unified_memory,
+            fresh_images_are_zero,
+            memory_budget,
             layouts: Mutex::new(HashMap::new()),
             render_passes: Mutex::new(Default::default()),
             pipeline_cache,
@@ -1008,6 +1068,7 @@ impl Gpu {
             dynamic_raster,
             host_query_reset,
             timeline_semaphores,
+            supports_bc: features.texture_compression_bc == vk::TRUE,
             contexts: Mutex::new(Vec::new()),
             secondaries: Mutex::new(Vec::new()),
             context_budget: ContextBudget::new(),
@@ -1025,6 +1086,7 @@ impl Gpu {
             inline_samplers: Mutex::new(HashMap::new()),
             swapchain_api,
             swapchain_maintenance1,
+            metal_objects,
             depth_stencil_resolve,
             dmabuf,
             host_import,
@@ -1094,6 +1156,8 @@ pub struct GpuImage {
     /// The placement heap memory it is bound into, instead of `memory`.
     pub placement: Option<Arc<Placement>>,
     pub view: vk::ImageView,
+    /// The swizzle `view` applies: a copy or blit of the image bypasses it.
+    pub components: vk::ComponentMapping,
     pub format: vk::Format,
     pub aspect: vk::ImageAspectFlags,
     pub width: u32,
@@ -1151,6 +1215,12 @@ pub struct CheckedRegion {
 }
 
 impl GpuImage {
+    /// Whether `view` applies exactly `components`.
+    pub fn viewed_through(&self, components: vk::ComponentMapping) -> bool {
+        let swizzles = |c: vk::ComponentMapping| [c.r, c.g, c.b, c.a];
+        swizzles(self.components) == swizzles(components)
+    }
+
     /// The extent of one mip level, which is the base extent halved `level`
     /// times and never below one texel.
     pub fn level_extent(&self, level: u32) -> [u32; 3] {
@@ -1239,6 +1309,7 @@ impl GpuImage {
             heap: None,
             placement: None,
             view: vk::ImageView::null(),
+            components: vk::ComponentMapping::default(),
             format: vk::Format::UNDEFINED,
             aspect: vk::ImageAspectFlags::COLOR,
             width: 0,

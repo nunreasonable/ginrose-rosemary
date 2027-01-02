@@ -50,6 +50,8 @@ fn library() -> TranslatedLibrary {
         }],
         entries: vec![
             EntryArtifact {
+                argument_buffers: Vec::new(),
+                max_total_threads: Some(48),
                 name: "kernel_store_const".to_owned(),
                 stage: Stage::Kernel,
                 words: vec![0x0723_0203, 1, 2, 3, u32::MAX],
@@ -64,7 +66,9 @@ fn library() -> TranslatedLibrary {
                         access: Access::ReadWrite,
                         sampled: false,
                         texel_buffer: false,
+                        cube_faces: false,
                         inline_sampler: None,
+                        argument_offset: Some(16),
                     },
                     ResourceBinding {
                         stage: Stage::Fragment,
@@ -76,7 +80,9 @@ fn library() -> TranslatedLibrary {
                         access: Access::Sample,
                         sampled: true,
                         texel_buffer: false,
+                        cube_faces: false,
                         inline_sampler: None,
+                        argument_offset: None,
                     },
                 ],
                 required: RequiredFeatures {
@@ -91,6 +97,8 @@ fn library() -> TranslatedLibrary {
                 varyings: Vec::new(),
             },
             EntryArtifact {
+                argument_buffers: Vec::new(),
+                max_total_threads: None,
                 name: String::new(),
                 stage: Stage::Vertex,
                 words: vec![],

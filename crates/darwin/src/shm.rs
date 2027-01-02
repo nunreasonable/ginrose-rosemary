@@ -47,7 +47,7 @@ fn to_host_name(name: &CStr) -> Option<CString> {
 /// # Safety
 ///
 /// `name` is null or a NUL-terminated string.
-unsafe fn host_name(name: *const c_char) -> Option<CString> {
+pub unsafe fn host_name(name: *const c_char) -> Option<CString> {
     if name.is_null() {
         crate::errno::set(libc::EINVAL);
         return None;
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "shm_open" => shm_open,
         "shm_unlink" => shm_unlink,
     }

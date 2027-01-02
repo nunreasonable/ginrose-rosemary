@@ -143,22 +143,44 @@ fn notification_class() -> &'static Class {
     corefoundation::base::register(c"NSNotification", None, size_of::<Notification>(), false)
 }
 
-/// Build a notification, autoreleased, as every method that hands one out does.
+/// Build a notification the caller owns.
 ///
 /// `name` is text rather than an `NSString` because every caller here has text:
 /// the constants are `&'static str` in this crate and in AppKit.
-pub fn make(name: &str, object: Id, user_info: Id) -> Id {
+fn new(name: &str, object: Id, user_info: Id) -> Id {
     crate::bootstrap();
     // SAFETY: `Notification` is the layout `notification_class` was registered
     // with, and its first field is the `isa`.
     let n = unsafe { corefoundation::base::allocate::<Notification>(notification_class()) };
     // SAFETY: freshly allocated, and every field is written before it is read.
     unsafe {
-        (*n).name = objc::arc::retain(crate::string::from_str(name));
+        (*n).name = crate::string::from_str(name);
         (*n).object = objc::arc::retain(object);
         (*n).user_info = objc::arc::retain(user_info);
     }
-    objc::arc::autorelease(n as Id)
+    n as Id
+}
+
+/// Build a notification, autoreleased, as every method that hands one out does.
+pub fn make(name: &str, object: Id, user_info: Id) -> Id {
+    objc::arc::autorelease(new(name, object, user_info))
+}
+
+/// Send a notification with `send`, and let go of it at once. `object` may be
+/// posting from its own `-dealloc`, which an autoreleased one would outlive.
+pub fn sending(name: &str, object: Id, user_info: Id, send: impl FnOnce(Id)) {
+    let notification = new(name, object, user_info);
+    send(notification);
+    objc::arc::release(notification);
+}
+
+unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+    // SAFETY: a notification, whose last reference is gone.
+    let n = unsafe { &*(receiver as *const Notification) };
+    for held in [n.name, n.object, n.user_info] {
+        objc::arc::release(held);
+    }
+    objc::arc::finalize(receiver);
 }
 
 /// Post `name` to every observer that asked for it.
@@ -197,13 +219,9 @@ fn post_to(center: Id, name: &str, object: Id, user_info: Id) {
              {center:p}"
         );
     }
-    deliver_to_all(
-        center,
-        make(name, object, user_info),
-        name,
-        object,
-        user_info,
-    );
+    sending(name, object, user_info, |notification| {
+        deliver_to_all(center, notification, name, object, user_info);
+    });
 }
 
 /// Hand `notification`, whose fields are `name`, `object` and `user_info`, to
@@ -417,10 +435,7 @@ fn own_fields(notification: Id) -> Option<&'static Notification> {
 /// Send `notification` an accessor that is `id (id, SEL)`.
 fn accessor(notification: Id, selector: &str) -> Id {
     // SAFETY: `-name`, `-object` and `-userInfo` are all `id (id, SEL)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(notification, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(notification, objc::sel::get(selector); Id) }
 }
 
 /// A notification's name, object and user info.
@@ -466,6 +481,18 @@ unsafe extern "C" fn notification_with_name(class: Id, _sel: Sel, name: Id, send
     // SAFETY: `name` is null or a string.
     let text = unsafe { text_of(name) };
     make(&text, sender, std::ptr::null_mut())
+}
+
+unsafe extern "C" fn notification_with_name_user_info(
+    _class: Id,
+    _sel: Sel,
+    name: Id,
+    sender: Id,
+    user_info: Id,
+) -> Id {
+    // SAFETY: `name` is null or a string.
+    let text = unsafe { text_of(name) };
+    make(&text, sender, user_info)
 }
 
 unsafe extern "C" fn default_center(class: Id, _sel: Sel) -> Id {
@@ -711,6 +738,50 @@ pub mod cf {
         crate::distributed::center()
     }
 
+    /// The center for the names of `<notify.h>`, which carry no object or user
+    /// info. Darwin's is no `NSNotificationCenter` anyone else can reach.
+    unsafe extern "C" fn CFNotificationCenterGetDarwinNotifyCenter() -> Id {
+        darwin_center()
+    }
+
+    fn darwin_center() -> Id {
+        static CENTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CENTER.get_or_init(|| {
+            let class = objc::class::lookup(c"NSNotificationCenter").expect("registered");
+            let center = objc::object::create_instance(class, 0);
+            objc::arc::make_immortal(center);
+            center as usize
+        }) as Id
+    }
+
+    /// Hear `name` for the Darwin center's callbacks, which run on the main
+    /// thread.
+    fn hear_darwin_name(name: &str) {
+        static HEARD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
+        if !heard.iter().any(|known| known == name) {
+            heard.push(name.to_owned());
+            darwin::notify::subscribe(name, |name| {
+                let context = Box::into_raw(Box::new(name.to_owned())) as u64;
+                let function = post_darwin_name as *const () as u64;
+                let main = darwin::dispatch::queue::main_queue();
+                // SAFETY: the box is consumed once by `post_darwin_name`.
+                unsafe { darwin::dispatch::queue::async_f(main, context, function) };
+            });
+        }
+    }
+
+    unsafe extern "C" fn post_darwin_name(context: *mut c_void) {
+        // SAFETY: the box `hear_darwin_name` made for this call.
+        let name = unsafe { Box::from_raw(context.cast::<String>()) };
+        super::post_to_callbacks(
+            darwin_center(),
+            &name,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+    }
+
     /// `CFNotificationCenterAddObserver(center, observer, callback, name,
     /// object, suspensionBehavior)`
     ///
@@ -729,6 +800,13 @@ pub mod cf {
         };
         // SAFETY: null or a string.
         let name = (!name.is_null()).then(|| unsafe { super::text_of(name) });
+        if center == darwin_center() {
+            // Its names are the only thing it knows a registration by.
+            let Some(name) = &name else {
+                return;
+            };
+            hear_darwin_name(name);
+        }
         CALLBACK_OBSERVERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -755,6 +833,30 @@ pub mod cf {
         super::REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
+    /// `CFNotificationCenterRemoveObserver(center, observer, name, object)`: a
+    /// null name or object matches every observation of that observer.
+    unsafe extern "C" fn CFNotificationCenterRemoveObserver(
+        center: Id,
+        observer: *const c_void,
+        name: Id,
+        object: *const c_void,
+    ) {
+        // SAFETY: null or a string.
+        let name = (!name.is_null()).then(|| unsafe { super::text_of(name) });
+        CALLBACK_OBSERVERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|o| {
+                o.center != center
+                    || o.observer != observer
+                    || name
+                        .as_ref()
+                        .is_some_and(|name| o.name.as_ref() != Some(name))
+                    || (!object.is_null() && o.object != object)
+            });
+        super::REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     /// `CFNotificationCenterPostNotification(center, name, object, userInfo,
     /// deliverImmediately)`
     ///
@@ -776,6 +878,8 @@ pub mod cf {
         if center == crate::distributed::center() {
             // The callbacks hear it when it arrives, as every process does.
             crate::distributed::post(&text, object as Id, user_info);
+        } else if center == darwin_center() {
+            darwin::notify::post(&text);
         } else if center == local_center() {
             super::post(&text, object as Id, user_info);
         } else {
@@ -788,8 +892,10 @@ pub mod cf {
             "CFNotificationCenterPostNotification" => CFNotificationCenterPostNotification,
             "CFNotificationCenterGetLocalCenter" => CFNotificationCenterGetLocalCenter,
             "CFNotificationCenterGetDistributedCenter" => CFNotificationCenterGetDistributedCenter,
+            "CFNotificationCenterGetDarwinNotifyCenter" => CFNotificationCenterGetDarwinNotifyCenter,
             "CFNotificationCenterAddObserver" => CFNotificationCenterAddObserver,
             "CFNotificationCenterRemoveEveryObserver" => CFNotificationCenterRemoveEveryObserver,
+            "CFNotificationCenterRemoveObserver" => CFNotificationCenterRemoveObserver,
         }
     }
 }
@@ -808,9 +914,12 @@ pub(crate) fn install() {
         "name" => name, c"@16@0:8";
         "object" => object, c"@16@0:8";
         "userInfo" => user_info, c"@16@0:8";
+        "dealloc" => dealloc, c"v16@0:8";
     });
     class_methods!(notification, {
         "notificationWithName:object:" => notification_with_name, c"@32@0:8@16@24";
+        "notificationWithName:object:userInfo:"
+            => notification_with_name_user_info, c"@40@0:8@16@24@32";
     });
 
     let center =
@@ -853,6 +962,25 @@ mod tests {
             "heard:" => record, c"v24@0:8@16";
         });
         objc::object::create_instance(class, 0)
+    }
+
+    #[test]
+    fn a_post_holds_its_sender_only_while_it_is_sent() {
+        crate::bootstrap();
+        let object = crate::string::from_str("sender");
+        let info = crate::string::from_str("info");
+        post("RosemaryLifetimeNotification", object, info);
+        assert_eq!(objc::arc::retain_count(object), 1);
+        assert_eq!(objc::arc::retain_count(info), 1);
+
+        let pool = objc::arc::pool_push();
+        make("RosemaryLifetimeNotification", object, info);
+        assert_eq!(objc::arc::retain_count(object), 2);
+        objc::arc::pool_pop(pool);
+        assert_eq!(objc::arc::retain_count(object), 1);
+        assert_eq!(objc::arc::retain_count(info), 1);
+        objc::arc::release(object);
+        objc::arc::release(info);
     }
 
     static REMOVED_BY_HANDLER: AtomicUsize = AtomicUsize::new(0);
@@ -964,10 +1092,7 @@ mod tests {
 
     fn send0(receiver: Id, selector: &str) -> Id {
         // SAFETY: every selector sent here is `id (id, SEL)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get(selector))
-        }
+        unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
     }
 
     /// What each center's observer heard, as `(center, name)`.
@@ -1206,10 +1331,8 @@ mod tests {
         crate::bootstrap();
         let class = objc::class::lookup(c"NSOperationQueue").expect("registered by `operation`");
         // SAFETY: `+new` is `id (Class, SEL)`.
-        let queue = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(objc::class::ptr(class) as Id, objc::sel::get("new"))
-        };
+        let queue =
+            unsafe { objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("new"); Id) };
         assert!(!queue.is_null());
 
         let (token, _block) =

@@ -72,7 +72,7 @@ pub(super) fn record_depth_stencil_bridge(
     let buffer = if bridge.staging == vk::Buffer::null() {
         let staging = command.gpu.create_staging_buffer(length)?;
         let buffer = staging.buffer;
-        command.staging.push(staging);
+        command.arena.hold(staging);
         bridge.staging = buffer;
         buffer
     } else {
@@ -166,6 +166,8 @@ pub(super) fn record_depth_stencil_bridge(
 
 pub(crate) const RENDER_TARGETS: usize = 8;
 
+/// Holds references to its textures, its visibility buffer and its attachment
+/// objects, which its `-dealloc` gives up.
 pub(crate) struct RenderPassDescriptor {
     pub colors: [AttachmentDescriptor; RENDER_TARGETS],
     pub depth: AttachmentDescriptor,
@@ -211,7 +213,6 @@ pub(super) fn level_extent(base: u32, level: u32) -> u32 {
 
 // `MTLLoadAction`.
 const MTL_LOAD_ACTION_DONT_CARE: u64 = 0;
-const MTL_LOAD_ACTION_LOAD: u64 = 1;
 const MTL_LOAD_ACTION_CLEAR: u64 = 2;
 
 // `MTLStoreAction`.
@@ -220,13 +221,17 @@ const MTL_STORE_ACTION_STORE: u64 = 1;
 const MTL_STORE_ACTION_MULTISAMPLE_RESOLVE: u64 = 2;
 const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: u64 = 3;
 
-// FIXME (ACCURACY): DONT_CARE semantics probably follow the same rule for loads as they
-// do for stores that caused us lots of problems. TODO: should we just remove DONT_CARE here?
+/// What an attachment holds when the pass begins: its old contents, unless
+/// the pass clears it.
+///
+/// Metal's `DontCare` loads too, for the reason `store_op` always stores. A
+/// pass can leave an attachment untouched and a later pass still read it.
+/// Vulkan's `DONT_CARE` makes the old contents undefined, and on a tile-based
+/// GPU the store then writes whatever the tile memory held over them.
 pub(super) fn load_op(metal: u64) -> vk::AttachmentLoadOp {
     match metal {
-        MTL_LOAD_ACTION_LOAD => vk::AttachmentLoadOp::LOAD,
         MTL_LOAD_ACTION_CLEAR => vk::AttachmentLoadOp::CLEAR,
-        _ => vk::AttachmentLoadOp::DONT_CARE,
+        _ => vk::AttachmentLoadOp::LOAD,
     }
 }
 
@@ -654,11 +659,11 @@ struct Attachments {
     /// The smallest attachment extent, which is the pass's own.
     width: u32,
     height: u32,
-    /// The textures the pass reads or writes, retained for its lifetime.
+    /// The textures the pass reads or writes. The command buffer keeps the
+    /// guest's.
     textures: Vec<Id>,
-    /// Fresh private textures whose creating references are transferred to
-    /// the command after it retains them.
-    owned_textures: Vec<Id>,
+    /// The fresh private textures among them, for the command to hold.
+    owned_textures: Vec<OwnedObjcRef>,
 }
 
 /// Record the sample count one attachment brings to a pass.
@@ -890,6 +895,7 @@ fn gather_attachments(
             depth_extent.0,
             depth_extent.1,
         )?;
+        owned_textures.push(OwnedObjcRef::from_retained(combined));
         // SAFETY: the texture this function just made.
         let image = unsafe { object::body_ref::<Texture>(combined) }.image.image;
         bridges.extend([
@@ -919,7 +925,6 @@ fn gather_attachments(
             },
         ]);
         textures.push(combined);
-        owned_textures.push(combined);
         Some(combined)
     } else {
         None
@@ -1199,16 +1204,14 @@ pub(super) fn record_pass_defaults(
     }
 }
 
-/// Begin the pass `descriptor` describes on `encoder_object`'s command
+/// Begin the pass `descriptor` describes on `encoder`'s command
 /// buffer. A parallel encoder's pass is begun for secondary command buffers,
 /// so nothing else is recorded into it here.
 pub(crate) fn begin_render_pass(
-    encoder_object: Id,
+    encoder: &mut Encoder,
     descriptor: &RenderPassDescriptor,
     secondary: bool,
 ) {
-    // SAFETY: an encoder this crate just made.
-    let encoder = unsafe { object::body::<Encoder>(encoder_object) };
     let command = encoder.command();
     let gpu = command.gpu;
 
@@ -1236,9 +1239,6 @@ pub(crate) fn begin_render_pass(
         owned_textures,
     } = attachments;
     if views.is_empty() {
-        for texture in owned_textures {
-            objc::arc::release(texture);
-        }
         gpu::trace("renderCommandEncoderWithDescriptor: has no attachments");
         return;
     }
@@ -1254,9 +1254,6 @@ pub(crate) fn begin_render_pass(
     let target = match PassTarget::new(gpu, &key, attachment_views, width, height) {
         Ok(target) => target,
         Err(reason) => {
-            for texture in owned_textures {
-                objc::arc::release(texture);
-            }
             return gpu::trace(reason);
         }
     };
@@ -1269,11 +1266,9 @@ pub(crate) fn begin_render_pass(
             .push((image.image, gpu::aspect_of(image.format)));
         // Memory another resource may share is not ordered by its image.
         encoder.writes_elsewhere |= hazards::tracked_image(texture).is_none();
-        command.retain(texture);
+        command.note_surface_write(texture);
     }
-    for texture in owned_textures {
-        objc::arc::release(texture);
-    }
+    command.retained.extend(owned_textures);
     // Sub-encoders record into command buffers of their own, query results
     // land in a buffer, and a resolve copy writes through a transfer: each
     // reaches memory other than through the attachments.
@@ -1282,7 +1277,6 @@ pub(crate) fn begin_render_pass(
         || !copies.is_empty()
         || !bridges.is_empty();
     encoder.visibility = VisibilityTarget::of(descriptor);
-    command.retain(descriptor.visibility_result_buffer);
     let area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent: vk::Extent2D { width, height },
@@ -1576,31 +1570,28 @@ pub(super) unsafe extern "C" fn pass_color_attachments(receiver: Id, _sel: Sel) 
     if !descriptor.color_objects.is_null() {
         return descriptor.color_objects;
     }
-    let elements = (0..RENDER_TARGETS)
-        .map(|index| {
-            object::make(
-                c"RosemaryMTLRenderPassAttachmentDescriptor",
-                AttachmentElement::new(receiver, AttachmentSlot::Color(index)),
-            )
-        })
-        .collect::<Vec<_>>();
     let collection = object::make(
         c"RosemaryMTLIndexedCollection",
-        crate::resource::IndexedCollection {
-            elements,
+        crate::resource::IndexedCollection::new(
+            receiver,
+            RENDER_TARGETS,
+            |owner, index| {
+                object::make(
+                    c"RosemaryMTLRenderPassAttachmentDescriptor",
+                    AttachmentElement::new(owner, AttachmentSlot::Color(index)),
+                )
+            },
             // SAFETY: every element here is an
             // `RosemaryMTLRenderPassAttachmentDescriptor`.
-            orphan: |element| unsafe {
-                crate::resource::orphan_element::<AttachmentElement>(element)
-            },
-            assign: |element, source| {
+            |element| unsafe { crate::resource::orphan_element::<AttachmentElement>(element) },
+            |element, source| {
                 // SAFETY: an attachment element of this crate's.
                 let slot = unsafe { object::body::<AttachmentElement>(element) }.slot;
                 if let Some(destination) = attachment_of(element) {
                     assign_attachment(destination, source, slot);
                 }
             },
-        },
+        ),
     );
     unsafe { object::body::<RenderPassDescriptor>(receiver) }.color_objects = collection;
     collection
@@ -1687,6 +1678,12 @@ pub(super) unsafe extern "C" fn set_attachment_number(receiver: Id, sel: Sel, va
             attachment.resolve_filter = value
         }
         b"setDepthPlane:" => (),
+        b"setResolveDepthPlane:" if value != 0 => {
+            gpu::trace(format!("setResolveDepthPlane: {value} is not supported"))
+        }
+        // Its only option keeps custom sample positions, which the device
+        // says it does not support.
+        b"setStoreActionOptions:" => (),
         _ => (),
     }
 }
@@ -1822,7 +1819,13 @@ pub(super) unsafe extern "C" fn attachment_clear_depth(receiver: Id, _sel: Sel) 
 }
 
 pub(super) unsafe extern "C" fn new_compute_encoder(receiver: Id, _sel: Sel) -> Id {
-    new_encoder(receiver, Kind::Compute)
+    EncoderHandle::vend(
+        receiver,
+        Op::Begin {
+            kind: Kind::Compute,
+            concurrent: false,
+        },
+    )
 }
 
 /// `MTLDispatchTypeConcurrent`.
@@ -1833,31 +1836,88 @@ pub(super) unsafe extern "C" fn new_compute_encoder_with_dispatch_type(
     _sel: Sel,
     dispatch_type: u64,
 ) -> Id {
-    let encoder = new_encoder(receiver, Kind::Compute);
-    if !encoder.is_null() {
-        // SAFETY: the encoder just made.
-        unsafe { object::body::<Encoder>(encoder) }.concurrent =
-            dispatch_type == DISPATCH_CONCURRENT;
+    EncoderHandle::vend(
+        receiver,
+        Op::Begin {
+            kind: Kind::Compute,
+            concurrent: dispatch_type == DISPATCH_CONCURRENT,
+        },
+    )
+}
+
+/// `MTLComputePassDescriptor`.
+///
+/// Counter sampling is the rest of one, and the device says it samples none.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ComputePassDescriptor {
+    dispatch_type: u64,
+}
+
+pub(super) unsafe extern "C" fn new_compute_pass_descriptor(_class: Id, _sel: Sel) -> Id {
+    objc::arc::autorelease(object::make(
+        c"MTLComputePassDescriptor",
+        ComputePassDescriptor::default(),
+    ))
+}
+
+pub(super) unsafe extern "C" fn copy_compute_pass_descriptor(
+    receiver: Id,
+    _sel: Sel,
+    _zone: *mut std::ffi::c_void,
+) -> Id {
+    // SAFETY: a compute pass descriptor of this crate's.
+    let copied = *unsafe { object::body::<ComputePassDescriptor>(receiver) };
+    object::make(c"MTLComputePassDescriptor", copied)
+}
+
+pub(super) unsafe extern "C" fn compute_pass_dispatch_type(receiver: Id, _sel: Sel) -> u64 {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type
+}
+
+pub(super) unsafe extern "C" fn set_compute_pass_dispatch_type(
+    receiver: Id,
+    _sel: Sel,
+    dispatch_type: u64,
+) {
+    // SAFETY: a compute pass descriptor of this crate's.
+    unsafe { object::body::<ComputePassDescriptor>(receiver) }.dispatch_type = dispatch_type;
+}
+
+pub(super) unsafe extern "C" fn new_compute_encoder_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    descriptor: Id,
+) -> Id {
+    if descriptor.is_null() {
+        return std::ptr::null_mut();
     }
-    encoder
+    // SAFETY: a command buffer and a descriptor of this crate's.
+    unsafe {
+        let dispatch_type = compute_pass_dispatch_type(descriptor, sel);
+        new_compute_encoder_with_dispatch_type(receiver, sel, dispatch_type)
+    }
 }
 
 pub(super) unsafe extern "C" fn new_blit_encoder(receiver: Id, _sel: Sel) -> Id {
-    new_encoder(receiver, Kind::Blit)
+    EncoderHandle::vend(
+        receiver,
+        Op::Begin {
+            kind: Kind::Blit,
+            concurrent: false,
+        },
+    )
 }
 
 pub(super) unsafe extern "C" fn new_render_encoder(receiver: Id, _sel: Sel, descriptor: Id) -> Id {
     if descriptor.is_null() {
         return std::ptr::null_mut();
     }
-    let encoder = new_encoder(receiver, Kind::Render);
-    if encoder.is_null() {
-        return encoder;
-    }
     // SAFETY: `MTLRenderPassDescriptor` is this crate's class.
-    let described = unsafe { object::body::<RenderPassDescriptor>(descriptor) };
-    begin_render_pass(encoder, described, false);
-    encoder
+    let described = unsafe { object::body_ref::<RenderPassDescriptor>(descriptor) };
+    // SAFETY: a command buffer of this crate's.
+    let pass = unsafe { CommandHandle::of(receiver) }.keep_pass(described);
+    EncoderHandle::vend(receiver, Op::BeginRender(pass))
 }
 
 #[cfg(test)]
@@ -2001,7 +2061,9 @@ mod tests {
                 pass,
                 objc::sel::get("depthAttachment"),
             ));
-            let color = object::body::<crate::resource::IndexedCollection>(colors).elements[0];
+            let color = object::body::<crate::resource::IndexedCollection>(colors)
+                .element(0)
+                .expect("attachment 0");
             set_attachment_number(color, objc::sel::get("setLoadAction:"), 2);
             render_pass_descriptor_init(pass, objc::sel::get("init"));
             assert_eq!(
@@ -2016,6 +2078,45 @@ mod tests {
             }
             objc::arc::release(colors);
             objc::arc::release(depth);
+        }
+    }
+
+    #[test]
+    fn colour_attachments_are_made_when_first_asked_for() {
+        crate::bootstrap();
+        let pass = object::make(c"MTLRenderPassDescriptor", RenderPassDescriptor::default());
+        // SAFETY: the registered methods of a descriptor this test made.
+        unsafe {
+            let colors = objc::arc::retain(pass_color_attachments(
+                pass,
+                objc::sel::get("colorAttachments"),
+            ));
+            let collection = object::body::<crate::resource::IndexedCollection>(colors);
+            assert!(collection.elements.iter().all(|element| element.is_null()));
+            let second = collection.element(1).expect("attachment 1");
+            assert_eq!(collection.element(1), Some(second));
+            assert_eq!(
+                collection
+                    .elements
+                    .iter()
+                    .filter(|element| !element.is_null())
+                    .count(),
+                1
+            );
+            set_attachment_number(second, objc::sel::get("setStoreAction:"), 0);
+            assert_eq!(
+                object::body::<RenderPassDescriptor>(pass).colors[1].store_action,
+                0
+            );
+            assert!(collection.element(RENDER_TARGETS).is_none());
+
+            // One made after the descriptor went holds its own values.
+            objc::arc::release(pass);
+            let late = collection.element(2).expect("attachment 2");
+            assert!(object::body::<AttachmentElement>(late).owner.is_null());
+            set_attachment_number(late, objc::sel::get("setLoadAction:"), 2);
+            assert_eq!(attachment_of(late).map(|a| a.load_action), Some(2));
+            objc::arc::release(colors);
         }
     }
 }

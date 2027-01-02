@@ -3,9 +3,11 @@
 
 use super::*;
 
+pub(super) mod argument;
 mod blit;
 mod callback;
 mod compute;
+pub(crate) use compute::default_language_version;
 mod depth;
 mod layer;
 mod render;
@@ -122,6 +124,7 @@ native_send!(host_send_bool() -> bool);
 native_send!(host_send_bool_u64(value: u64) -> bool);
 native_send!(host_send_bool_sel(value: HostSel) -> bool);
 native_send!(host_send_ptr() -> *mut c_void);
+native_send!(host_constant(index: u64) -> *mut u8);
 native_send!(host_send_void() -> ());
 native_send!(host_send_void_u64(value: u64) -> ());
 native_send!(host_send_void_f32(value: f32) -> ());
@@ -131,6 +134,7 @@ native_send!(
     host_send_void_f32_f32_f32_f32(first: f32, second: f32, third: f32, fourth: f32) -> ()
 );
 native_send!(host_send_void_id_u64(argument: HostId, index: u64) -> ());
+native_send!(host_send_void_id_f64(argument: HostId, value: f64) -> ());
 native_send!(host_send_void_u64_u64_u64(first: u64, second: u64, third: u64) -> ());
 native_send!(host_send_void_u64_u64(first: u64, second: u64) -> ());
 native_send!(
@@ -348,6 +352,8 @@ fn bootstrap() {
             "supportsFamily:" => device_supports_family, c"B24@0:8Q16";
             "supportsFeatureSet:" => device_supports_feature_set, c"B24@0:8Q16";
             "supportsTextureSampleCount:" => device_supports_texture_sample_count, c"B24@0:8Q16";
+            "supportsVertexAmplificationCount:" => crate::device::supports_vertex_amplification, c"B24@0:8Q16";
+            "newArgumentEncoderWithArguments:" => crate::argument::new_encoder, c"@24@0:8@16";
             "argumentBuffersSupport" => device_argument_buffers_support, c"Q16@0:8";
             "currentAllocatedSize" => current_allocated_size, c"Q16@0:8";
             "isDepth24Stencil8PixelFormatSupported" => device_depth24_stencil8_supported, c"B16@0:8";
@@ -401,6 +407,8 @@ fn bootstrap() {
             "addScheduledHandler:" => add_command_handler, c"v24@0:8@?16";
             "status" => command_status, c"Q16@0:8";
             "presentDrawable:" => layer::present_drawable, c"v24@0:8@16";
+            "presentDrawable:atTime:" => layer::present_drawable_at_time, c"v32@0:8@16d24";
+            "presentDrawable:afterMinimumDuration:" => layer::present_drawable_after_minimum_duration, c"v32@0:8@16d24";
             "blitCommandEncoder" => blit::new_blit_encoder, c"@16@0:8";
             "computeCommandEncoder" => compute::new_compute_encoder, c"@16@0:8";
             "renderCommandEncoderWithDescriptor:" => render::new_render_encoder, c"@24@0:8@16";
@@ -463,12 +471,7 @@ fn wrap_device(host: HostId) -> Id {
             foundation::string::from_str(&name.to_string_lossy())
         }
     };
-    let guest = object::make(c"RosemaryNativeMTLDevice", NativeDevice { host, name });
-    if guest.is_null() {
-        objc::arc::release(name);
-        unsafe { host_release(host) };
-    }
-    guest
+    object::make(c"RosemaryNativeMTLDevice", NativeDevice { host, name })
 }
 
 fn wrap_queue(host: HostId, device: Id) -> Id {
@@ -476,15 +479,10 @@ fn wrap_queue(host: HostId, device: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(device);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLCommandQueue",
         NativeQueue { host, device },
-    );
-    if guest.is_null() {
-        objc::arc::release(device);
-        unsafe { host_release(host) };
-    }
-    guest
+    )
 }
 
 fn wrap_buffer(host: HostId, device: Id) -> Id {
@@ -492,12 +490,7 @@ fn wrap_buffer(host: HostId, device: Id) -> Id {
         return std::ptr::null_mut();
     }
     objc::arc::retain(device);
-    let guest = object::make(c"RosemaryNativeMTLBuffer", NativeBuffer { host, device });
-    if guest.is_null() {
-        objc::arc::release(device);
-        unsafe { host_release(host) };
-    }
-    guest
+    object::make(c"RosemaryNativeMTLBuffer", NativeBuffer { host, device })
 }
 
 pub(super) fn devices() -> &'static [usize] {
@@ -627,16 +620,6 @@ unsafe extern "C" fn device_headless(receiver: Id, _sel: Sel) -> bool {
         host_send_bool(
             object::body::<NativeDevice>(receiver).host,
             sel(c"isHeadless"),
-        )
-    }
-}
-
-unsafe extern "C" fn currentAllocatedSize(receiver: Id, _sel: Sel) -> u64 {
-    let _pool = HostPool::new();
-    unsafe {
-        host_send_u64(
-            object::body::<NativeDevice>(receiver).host,
-            sel(c"currentAllocatedSize"),
         )
     }
 }
@@ -854,10 +837,6 @@ fn wrap_command_buffer(receiver: Id, host: HostId) -> Id {
             progress: Arc::new(crate::completion::CallbackProgress::new()),
         },
     );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
     objc::arc::autorelease(guest)
 }
 unsafe extern "C" fn buffer_device(receiver: Id, _sel: Sel) -> Id {
@@ -1242,6 +1221,8 @@ mod tests {
             unsafe { std::mem::transmute(objc::msg::entry()) };
         assert_eq!(unsafe { getter(texture, objc::sel::get("width")) }, 2);
         assert_eq!(unsafe { getter(texture, objc::sel::get("height")) }, 2);
+        let allocated = unsafe { getter(texture, objc::sel::get("allocatedSize")) };
+        assert!(allocated >= pixels.len() as u64);
         objc::arc::pool_pop(pool);
         objc::arc::release(texture);
         objc::arc::release(descriptor);
@@ -2725,7 +2706,8 @@ mod tests {
             c"MTLCompileOptions",
             pipeline::CompileOptions {
                 macros: vec![("WANT_SECOND".into(), "1".into())],
-                fast_math: Some(false),
+                math_mode: Some(pipeline::math_mode::SAFE),
+                math_functions: None,
                 preserve_invariance: Some(false),
                 language_version: None,
             },
@@ -3885,8 +3867,10 @@ mod tests {
             (MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR, true),
             (MTL_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER_COLOR + 1, false),
         ] {
-            let mut values = resource::SamplerDescriptor::default();
-            values.address = [mode; 3];
+            let values = resource::SamplerDescriptor {
+                address: [mode; 3],
+                ..Default::default()
+            };
             let descriptor = object::make(c"MTLSamplerDescriptor", values);
             let state = unsafe { sampler::new_sampler(device, std::ptr::null(), descriptor) };
             assert_eq!(!state.is_null(), accepted, "address mode {mode}");
@@ -4196,6 +4180,15 @@ mod tests {
         if !require_native_opt_in() {
             return;
         }
+        verify_native_presentation("presentDrawable:", None);
+        verify_native_presentation(
+            "presentDrawable:atTime:",
+            Some(darwin::mach::media_time() + 0.1),
+        );
+        verify_native_presentation("presentDrawable:afterMinimumDuration:", Some(0.02));
+    }
+
+    fn verify_native_presentation(selector: &str, timing: Option<f64>) {
         crate::bootstrap();
         let device = default_device();
         assert!(!device.is_null());
@@ -4207,6 +4200,8 @@ mod tests {
         let send_void: unsafe extern "C" fn(Id, Sel) =
             unsafe { std::mem::transmute(objc::msg::entry()) };
         let send_void_id: unsafe extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let send_void_id_f64: unsafe extern "C" fn(Id, Sel, Id, f64) =
             unsafe { std::mem::transmute(objc::msg::entry()) };
         let send_void_size: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSSize) =
             unsafe { std::mem::transmute(objc::msg::entry()) };
@@ -4264,11 +4259,20 @@ mod tests {
         assert!(!render.is_null());
         unsafe {
             send_void(render, objc::sel::get("endEncoding"));
-            send_void_id(command, objc::sel::get("presentDrawable:"), drawable);
+            let method = objc::sel::get(selector);
+            if let Some(timing) = timing {
+                send_void_id_f64(command, method, drawable, timing);
+            } else {
+                send_void_id(command, method, drawable);
+            }
             send_void(command, objc::sel::get("commit"));
             send_void(command, objc::sel::get("waitUntilCompleted"));
         }
-        assert_eq!(unsafe { command_status(command, std::ptr::null()) }, 4);
+        assert_eq!(
+            unsafe { command_status(command, std::ptr::null()) },
+            4,
+            "{selector}"
+        );
         objc::arc::pool_pop(pool);
         objc::arc::release(pass);
         objc::arc::release(queue);

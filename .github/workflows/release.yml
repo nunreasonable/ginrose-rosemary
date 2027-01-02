@@ -38,53 +38,27 @@ jobs:
         include:
           - arch: x86_64
             runner: ubuntu-latest
-          # aarch64 builds from the same flake but has not been run yet:
-          # - arch: aarch64
-          #   runner: ubuntu-24.04-arm
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
-
-      # The store, WebKitGTK's closure included, needs more than a stock
-      # runner leaves free.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
             access-tokens = github.com=${{ github.token }}
-            # A result symlink only pins an output's runtime closure. These two
-            # keep the build closure -- the Cargo dependency artifacts above
-            # all -- alive behind it, so trimming the store below cannot drop
-            # what the next run wants to restore.
-            keep-outputs = true
-            keep-derivations = true
 
-      # Carry /nix/store between runs. Rosemary's third-party crates build in
-      # their own derivation (crane's cargoArtifacts), which depends on
-      # Cargo.lock, the toolchain and the link-time libraries and nothing
-      # else. The key is therefore those inputs, not the sources: a change to
-      # Rosemary's own crates restores the store, recompiles only the
-      # workspace, and saves nothing. Pull requests restore main's cache but
-      # do not write one.
-      - uses: nix-community/cache-nix-action@v7
+      # Substitutes individual store paths on demand instead of restoring a
+      # whole store snapshot, so a run fetches only what it lacks. Crane's
+      # cargoArtifacts (third-party crates) and the overridden SDL3 are the
+      # paths that matter; anything cache.nixos.org has is never pushed.
+      # Without the token (forks, missing secret) the cache is read-only.
+      - uses: cachix/cachix-action@v16
         with:
-          primary-key: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', 'nix/**', 'flake.nix') }}
-          restore-prefixes-first-match: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
-          save: ${{ github.event_name == 'push' }}
-          # Actions' cache is 10 GB for the whole repository. This collects
-          # what went stale when a pin moved, without touching anything a
-          # later run can still use; raise it if a full build outgrows it.
-          gc-max-store-size-linux: 8G
-          purge: true
-          purge-prefixes: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-
-          purge-created: 0
-          purge-primary-key: never
+          name: rosemary
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      # -o, not --no-link: the symlinks are the roots the trim above reads.
       - name: Build Rosemary Steam tool
         run: nix build --print-build-logs -o result-steam .#rosemary-steam-tool-archive
 
@@ -153,9 +127,118 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # FreeBSD has no Nix to bundle from: the binary links the base system and
+  # packages, so it is built on the oldest supported FreeBSD release and runs
+  # on every later one. See packaging/freebsd/README.txt.
+  build-freebsd:
+    name: package (x86_64-freebsd)
+    needs: launcher
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "name=Rosemary-${version}-x86_64-freebsd" >> "$GITHUB_OUTPUT"
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      # FreeBSD's rust package can trail the toolchain this tree needs, as
+      # nixpkgs' can; rustup brings the current stable, as the flake does.
+      - name: Build and test in FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+        with:
+          release: "14.4"
+          mem: 12288
+          envs: NAME SOURCE_DATE_EPOCH
+          # git for the commit `rosemary --version` reports.
+          prepare: |
+            pkg install -y curl sdl3 pkgconf rustup-init git
+          run: |
+            set -eu
+            export TZ=UTC
+            rustup-init -y --profile minimal --default-toolchain stable
+            . "$HOME/.cargo/env"
+            # The synced checkout is owned by the runner's user, not root, and
+            # git refuses a repository it does not own.
+            git config --global --add safe.directory "$PWD"
+            # Outside the workspace, which is copied back to the runner.
+            export CARGO_TARGET_DIR=/var/tmp/target
+            cargo build --locked --release --bin rosemary
+            bin=$CARGO_TARGET_DIR/release/rosemary
+
+            # Every library it needs must be one 14.x and 15.x both carry
+            # under the same name: libutil, for one, changed soname in 15.
+            readelf -d "$bin" | grep NEEDED
+            if readelf -d "$bin" | grep NEEDED | grep -q libutil; then
+              echo "rosemary links libutil, whose soname differs across releases"
+              exit 1
+            fi
+
+            export ROSEMARY_PREFIX_SETUP=none
+            out=$("$bin" run /nonexistent 2>&1 || true)
+            echo "$out"
+            echo "$out" | grep -q "No such file"
+
+            mkdir -p "stage/Rosemary/bin" "stage/Rosemary/share/doc/rosemary" dist
+            install -m755 "$bin" stage/Rosemary/bin/rosemary
+            cp packaging/freebsd/README.txt stage/Rosemary/README.txt
+            cp LICENSE stage/Rosemary/share/doc/rosemary/LICENSE
+            # Sorted entries, fixed owners and the commit's time, as the Linux
+            # archives have.
+            stamp=$(date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+            cd stage
+            find Rosemary -exec touch -h -t "$stamp" {} +
+            find Rosemary | sort \
+              | tar -cf - -n --uid 0 --gid 0 --numeric-owner -T - \
+              | gzip -9n > "../dist/${NAME}.tar.gz"
+
+      - name: Collect
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * | tee SHA256SUMS.x86_64-freebsd
+
+      - name: Attest
+        if: github.event_name == 'push'
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Copy attestation to the correct directory
+        if: github.event_name == 'push'
+        run: cp '${{ steps.attest.outputs.bundle-path }}' 'dist/${{ steps.version.outputs.name }}.intoto.jsonl'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: dist/
+          if-no-files-found: error
+
+  # macOS archives; macos.yml can also be run on its own.
+  build-macos:
+    name: package (macOS)
+    needs: launcher
+    uses: ./.github/workflows/macos.yml
+    # For the Cachix token.
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
   release:
     name: release
-    needs: build
+    needs: [build, build-freebsd, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -345,10 +345,9 @@ fn forget_window(window: sdl3::Window) {
             if entry
                 .attached
                 .is_some_and(|a| a.window == key && a.window_id == id)
+                && let Some(attachment) = entry.attached.take()
             {
-                if let Some(attachment) = entry.attached.take() {
-                    retired.push(attachment);
-                }
+                retired.push(attachment);
             }
         }
     }
@@ -466,7 +465,7 @@ fn configure_host(layer: HostId, guest: Id, device: Id) {
         host_send_void_bool(
             layer,
             sel(c"setDisplaySyncEnabled:"),
-            crate::present::send_bool(guest, "displaySyncEnabled"),
+            !immediate_presentation() && crate::present::send_bool(guest, "displaySyncEnabled"),
         );
     }
 }
@@ -514,11 +513,6 @@ pub(super) unsafe extern "C" fn next_drawable(receiver: Id, _sel: Sel) -> Id {
             layer: receiver,
         },
     );
-    if guest.is_null() {
-        objc::arc::release(texture);
-        objc::arc::release(receiver);
-        unsafe { host_release(host_drawable) };
-    }
     objc::arc::autorelease(guest)
 }
 
@@ -551,20 +545,69 @@ unsafe extern "C" fn drawable_dealloc(receiver: Id, _sel: Sel) {
 }
 
 pub(super) unsafe extern "C" fn present_drawable(receiver: Id, _sel: Sel, guest: Id) {
+    with_present_drawable(receiver, guest, |command, drawable| unsafe {
+        host_send_void_id(command, sel(c"presentDrawable:"), drawable)
+    });
+}
+
+fn immediate_presentation() -> bool {
+    #[static_init::dynamic]
+    static IMMEDIATE: bool =
+        std::env::var("ROSEMARY_METAL_PRESENTATION_MODE").as_deref() == Ok("immediate");
+    *IMMEDIATE
+}
+
+pub(super) unsafe extern "C" fn present_drawable_at_time(
+    receiver: Id,
+    _sel: Sel,
+    guest: Id,
+    time: f64,
+) {
+    with_present_drawable(receiver, guest, |command, drawable| unsafe {
+        if immediate_presentation() {
+            host_send_void_id(command, sel(c"presentDrawable:"), drawable);
+        } else {
+            // Guest media time on macOS is already in Mach uptime seconds.
+            host_send_void_id_f64(command, sel(c"presentDrawable:atTime:"), drawable, time);
+        }
+    });
+}
+
+pub(super) unsafe extern "C" fn present_drawable_after_minimum_duration(
+    receiver: Id,
+    _sel: Sel,
+    guest: Id,
+    duration: f64,
+) {
+    with_present_drawable(receiver, guest, |command, drawable| unsafe {
+        if immediate_presentation() {
+            host_send_void_id(command, sel(c"presentDrawable:"), drawable);
+        } else {
+            host_send_void_id_f64(
+                command,
+                sel(c"presentDrawable:afterMinimumDuration:"),
+                drawable,
+                duration,
+            );
+        }
+    });
+}
+
+fn with_present_drawable(receiver: Id, guest: Id, present: impl FnOnce(HostId, HostId)) {
     if !object::is_kind(guest, c"RosemaryNativeCAMetalDrawable") {
         gpu::trace("native Metal presentDrawable requires a native drawable".to_string());
         return;
     }
     let command_device = unsafe { command_device(receiver, std::ptr::null()) };
-    let texture = unsafe { object::body::<NativeDrawable>(guest) }.texture;
-    if unsafe { object::body::<texture::NativeTexture>(texture) }.device != command_device {
+    let drawable = unsafe { object::body_ref::<NativeDrawable>(guest) };
+    let texture = unsafe { object::body_ref::<texture::NativeTexture>(drawable.texture) };
+    if texture.device != command_device {
         gpu::trace("native Metal drawable belongs to another device".to_string());
         return;
     }
-    let host_drawable = unsafe { object::body::<NativeDrawable>(guest) }.host;
-    let host_command = unsafe { object::body::<NativeCommandBuffer>(receiver) }.host;
+    let host_command = unsafe { object::body_ref::<NativeCommandBuffer>(receiver) }.host;
     let _pool = HostPool::new();
-    unsafe { host_send_void_id(host_command, sel(c"presentDrawable:"), host_drawable) };
+    present(host_command, drawable.host);
 }
 
 #[cfg(test)]

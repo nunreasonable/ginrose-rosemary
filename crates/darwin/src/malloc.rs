@@ -61,10 +61,10 @@
 #![cfg(not(target_os = "macos"))]
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
+use std::sync::Once;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering,
 };
-use std::sync::{Once, OnceLock};
 
 use libmimalloc_sys as mi;
 
@@ -360,10 +360,7 @@ const PURGEABLE_ZONE_NAME: &std::ffi::CStr = c"DefaultPurgeableMallocZone";
 
 /// The page size a guest is told (`vm_page_size`), which `valloc` aligns to.
 fn page_size() -> usize {
-    // Cached: `malloc` checks every request against a bound derived from it.
-    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
-    // SAFETY: a plain query.
-    *PAGE_SIZE.get_or_init(|| (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize)
+    starnix::system::page_size() as usize
 }
 
 /// `malloc_absolute_max_size`: the largest request worth passing on.
@@ -1683,7 +1680,7 @@ fn report(message: &str) {
     // SAFETY: a static C string.
     let name = unsafe { std::ffi::CStr::from_ptr(crate::progname::getprogname()) };
     // SAFETY: plain queries.
-    let (pid, thread) = unsafe { (libc::getpid(), libc::pthread_self()) };
+    let (pid, thread) = unsafe { (libc::getpid(), libc::pthread_self() as usize) };
     write_fd(
         2,
         &format!(
@@ -1707,15 +1704,13 @@ crate::variadic! {
 
 /// [`malloc_printf`]'s arguments as a `va_list`.
 unsafe extern "C" fn malloc_vprintf(format: *const c_char, args: std::ffi::VaList) {
-    unsafe extern "C" {
-        fn vasprintf(out: *mut *mut c_char, format: *const c_char, ap: std::ffi::VaList) -> c_int;
-    }
+    use crate::sprintf::rosemary_vasprintf;
     if format.is_null() {
         return;
     }
     let mut out: *mut c_char = std::ptr::null_mut();
     // SAFETY: the caller's format and arguments.
-    if unsafe { vasprintf(&mut out, format, args) } < 0 {
+    if unsafe { rosemary_vasprintf(&mut out, format, args) } < 0 {
         return;
     }
     // SAFETY: the host's NUL-terminated rendering, freed once reported.
@@ -2536,7 +2531,7 @@ pub extern "C" fn malloc_enter_process_memory_limit_warn_mode() {}
 
 /// `void malloc_memory_event_handler(unsigned long event)`: pressure relief
 /// for every zone, whatever the event.
-pub extern "C" fn malloc_memory_event_handler(_event: std::ffi::c_ulong) {
+pub extern "C" fn malloc_memory_event_handler(_event: libc::c_ulong) {
     // SAFETY: every registered zone, greedily.
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
 }
@@ -2682,7 +2677,7 @@ pub unsafe extern "C" fn malloc_type_zone_malloc_with_options(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_MALLOC {
         "malloc" => malloc,
         "malloc_printf" => malloc_printf,
         "calloc" => calloc,
@@ -2693,8 +2688,6 @@ exports::exports! {
         "vfree" => vfree,
         "realloc" => realloc,
         "reallocf" => reallocf,
-        "reallocarray" => reallocarray,
-        "reallocarrayf" => reallocarrayf,
         "malloc_size" => malloc_size,
         "malloc_good_size" => malloc_good_size,
         "malloc_default_zone" => malloc_default_zone,
@@ -2732,7 +2725,6 @@ exports::exports! {
         "malloc_zone_disable_discharge_checking" => malloc_zone_disable_discharge_checking,
         "malloc_zone_discharge" => malloc_zone_discharge,
         "malloc_zone_enumerate_discharged_pointers" => malloc_zone_enumerate_discharged_pointers,
-        "malloc_error_break" => malloc_error_break,
         "malloc_engaged_nano" => malloc_engaged_nano,
         "malloc_jumpstart" => malloc_jumpstart,
         "malloc_enter_process_memory_limit_warn_mode" => malloc_enter_process_memory_limit_warn_mode,
@@ -2754,6 +2746,11 @@ exports::exports! {
         "malloc_type_zone_valloc" => malloc_type_zone_valloc,
         "malloc_type_zone_memalign" => malloc_type_zone_memalign,
         "malloc_type_zone_malloc_with_options" => malloc_type_zone_malloc_with_options,
+    }
+    functions {
+        "reallocarray" => reallocarray,
+        "reallocarrayf" => reallocarrayf,
+        "malloc_error_break" => malloc_error_break,
     }
 }
 
@@ -2791,7 +2788,7 @@ mod tests {
     /// Run `test` in a child process, which libmalloc's report of a memory
     /// error must end.
     fn aborts_in_child(test: &str, report: &str) {
-        use std::os::unix::process::ExitStatusExt;
+        use libc::os::process::ExitStatusExt;
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("malloc::tests::{test}"), "--nocapture"])
             .env(CHILD, test)
@@ -3619,6 +3616,7 @@ mod tests {
     /// The fork handlers take the registry lock and every zone's, and give
     /// them back on both sides.
     #[test]
+    #[cfg_attr(windows, ignore = "no fork")]
     fn fork_handlers_lock_and_release_every_zone() {
         in_child("fork_handlers_child");
     }

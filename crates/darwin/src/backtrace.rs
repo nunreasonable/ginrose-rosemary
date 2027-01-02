@@ -208,7 +208,8 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
         // SAFETY: a descriptor the caller chose, and a buffer this process owns.
         let written = unsafe { libc::write(fd, bytes.as_ptr() as *const c_void, bytes.len()) };
         if written <= 0 {
-            if written < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            use libc::os::error::ErrorExt;
+            if written < 0 && std::io::Error::last_os_error().errno() == Some(libc::EINTR) {
                 continue;
             }
             return;
@@ -219,7 +220,7 @@ fn write_all(fd: c_int, mut bytes: &[u8]) {
 
 #[cfg(not(target_os = "macos"))]
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "backtrace" => backtrace,
         "backtrace_symbols" => backtrace_symbols,
         "backtrace_symbols_fd" => backtrace_symbols_fd,

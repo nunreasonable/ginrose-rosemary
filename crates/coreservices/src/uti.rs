@@ -67,9 +67,75 @@ pub unsafe extern "C" fn UTTypeConformsTo(identifier: *const c_void, other: *con
     }
 }
 
+/// What `UTTypeCopyDescription` says of each declared type, as macOS spells it.
+const DESCRIPTIONS: &[(&str, &str)] = &[
+    ("com.adobe.pdf", "PDF document"),
+    ("com.apple.application", "application"),
+    ("com.apple.application-bundle", "application"),
+    ("com.apple.bundle", "bundle"),
+    ("com.apple.framework", "framework"),
+    ("com.apple.m4v-video", "Apple MPEG-4 movie"),
+    ("com.apple.package", "Package"),
+    ("com.apple.quicktime-movie", "QuickTime movie"),
+    ("com.compuserve.gif", "GIF image"),
+    ("com.microsoft.bmp", "Windows BMP image"),
+    ("public.archive", "file archive"),
+    ("public.audio", "Audio"),
+    ("public.audiovisual-content", "Audiovisual Content"),
+    ("public.composite-content", "content"),
+    ("public.contact", "contact information"),
+    ("public.content", "content"),
+    ("public.data", "data"),
+    ("public.directory", "directory"),
+    ("public.executable", "executable"),
+    ("public.file-url", "file URL"),
+    ("public.folder", "folder"),
+    ("public.html", "HTML text"),
+    ("public.image", "image"),
+    ("public.item", "item"),
+    ("public.jpeg", "JPEG image"),
+    ("public.json", "JSON"),
+    ("public.movie", "movie"),
+    ("public.mp3", "MP3 audio"),
+    ("public.mpeg-4", "MPEG-4 movie"),
+    ("public.plain-text", "text"),
+    ("public.png", "PNG image"),
+    ("public.rtf", "rich text (RTF)"),
+    ("public.symlink", "symbolic link"),
+    ("public.text", "text"),
+    ("public.tiff", "TIFF image"),
+    ("public.unix-executable", "Unix executable"),
+    ("public.url", "URL"),
+    ("public.utf8-plain-text", "text"),
+    ("public.vcard", "electronic business card"),
+    ("public.volume", "volume"),
+    ("public.zip-archive", "Zip archive"),
+];
+
+/// The description of a declared type.
+pub(crate) fn description_of(identifier: &str) -> Option<&'static str> {
+    DESCRIPTIONS
+        .iter()
+        .find(|(id, _)| *id == identifier)
+        .map(|(_, text)| *text)
+}
+
+/// `CFStringRef UTTypeCopyDescription(CFStringRef inUTI)`, null for a type
+/// with no declaration here, as for one Launch Services has none for.
+pub unsafe extern "C" fn UTTypeCopyDescription(identifier: *const c_void) -> *const c_void {
+    let Some(identifier) = read(identifier) else {
+        return std::ptr::null();
+    };
+    match description_of(&identifier) {
+        Some(text) => make(text),
+        None => std::ptr::null(),
+    }
+}
+
 exports::exports! {
     functions {
         "UTTypeConformsTo" => UTTypeConformsTo,
+        "UTTypeCopyDescription" => UTTypeCopyDescription,
         "UTTypeCreatePreferredIdentifierForTag" => UTTypeCreatePreferredIdentifierForTag,
         "UTTypeCopyPreferredTagWithClass" => UTTypeCopyPreferredTagWithClass,
     }

@@ -119,6 +119,9 @@ struct ClassData {
     registered: AtomicUsize,
     /// Whether `+initialize` has been sent; see [`ensure_initialized`].
     initialized: AtomicBool,
+    /// Whether the class or an ancestor was registered with C++ ivars to
+    /// construct, which allocating an instance then does.
+    constructs: AtomicBool,
     /// For a metaclass, the class it is the metaclass of.
     instances: AtomicPtr<Class>,
     /// `class_getVersion`'s answer.
@@ -129,6 +132,10 @@ struct ClassData {
     /// For a class whose `class_ro_t` names none, what the lazy class namer
     /// answered when first asked.
     lazy_name: OnceLock<CString>,
+    /// The byte offset of the word an instance keeps its extra references in,
+    /// or zero for a class whose instances are counted in [`crate::arc`]'s
+    /// table. See [`Class::count_inline`].
+    inline_count: AtomicUsize,
 }
 
 /// The header words of a compiled `objc_class` before [`adopt_pair`] took
@@ -226,6 +233,8 @@ const OUTSIDE_SHARDS: usize = 64;
 /// every pointer asked about - is answered without hashing.
 static OUTSIDE_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static OUTSIDE_HI: AtomicUsize = AtomicUsize::new(0);
+/// Heap objects fall inside the bounds above; this keeps them off the locks.
+static OUTSIDE_FILTER: crate::address::AddressFilter = crate::address::AddressFilter::new();
 
 fn outside(p: usize) -> &'static RwLock<crate::address::AddressMap<()>> {
     &OUTSIDE[(crate::address::mix(p as u64) >> 58) as usize % OUTSIDE_SHARDS]
@@ -233,6 +242,7 @@ fn outside(p: usize) -> &'static RwLock<crate::address::AddressMap<()>> {
 
 fn note_outside(class: &'static Class) {
     let p = std::ptr::from_ref(class) as usize;
+    OUTSIDE_FILTER.insert(p);
     outside(p)
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -261,6 +271,7 @@ pub fn is_known(p: *const Class) -> bool {
     }
     let p = p as usize;
     (OUTSIDE_LO.load(Ordering::Acquire)..OUTSIDE_HI.load(Ordering::Acquire)).contains(&p)
+        && OUTSIDE_FILTER.may_contain(p)
         && outside(p)
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -314,12 +325,14 @@ impl Class {
             is_meta,
             registered: AtomicUsize::new(0),
             initialized: AtomicBool::new(false),
+            constructs: AtomicBool::new(false),
             instances: AtomicPtr::new(std::ptr::null_mut()),
             // What Apple's runtime starts a class at when it realizes one.
             version: AtomicI32::new(if is_meta { 7 } else { 0 }),
             contents: RwLock::new(Contents::default()),
             compiled: None,
             lazy_name: OnceLock::new(),
+            inline_count: AtomicUsize::new(0),
         };
         match at {
             // SAFETY: the caller's obligation.
@@ -462,6 +475,40 @@ impl Class {
         self.data().instance_size.load(Ordering::Acquire)
     }
 
+    /// Count this class's instances in their own last word, as Apple counts in
+    /// the `isa`, rather than in [`crate::arc`]'s locked table. Subclasses
+    /// allocated from now on count in the same word, which their ivars follow.
+    ///
+    /// Only for a class the host declared with that word reserved at the end
+    /// of its instance size, before it is registered, so before any instance
+    /// or subclass of it exists. Every
+    /// instance must start with the word zeroed, as `class_createInstance`
+    /// and `objc_constructInstance`'s zero-filled bytes do: never a static
+    /// object in an image.
+    pub fn count_inline(&self) {
+        let size = self.instance_size();
+        assert!(
+            !self.is_registered()
+                && size >= 2 * size_of::<usize>()
+                && size.is_multiple_of(size_of::<usize>()),
+            "{} cannot keep its count in its instances",
+            self.name_str()
+        );
+        self.data()
+            .inline_count
+            .store(size - size_of::<usize>(), Ordering::Release);
+    }
+
+    /// The offset [`Class::count_inline`] set for this class or the
+    /// superclass it inherited the word from, if it did.
+    #[inline]
+    pub fn inline_count_offset(&self) -> Option<usize> {
+        match self.data().inline_count.load(Ordering::Acquire) {
+            0 => None,
+            offset => Some(offset),
+        }
+    }
+
     /// This class and every superclass, nearest first.
     pub fn chain(&'static self) -> impl Iterator<Item = &'static Class> {
         let mut next = Some(self);
@@ -470,6 +517,11 @@ impl Class {
             next = current.superclass();
             Some(current)
         })
+    }
+
+    /// Whether an instance has C++ ivars that allocating it constructs.
+    pub(crate) fn constructs(&self) -> bool {
+        self.data().constructs.load(Ordering::Acquire)
     }
 
     /// The method this class itself declares for `sel`, ignoring superclasses.
@@ -821,6 +873,9 @@ pub fn ensure_initialized(class: &'static Class) {
     }
 }
 
+/// What the compiler names the method that constructs a class's C++ ivars.
+pub(crate) const CONSTRUCT: &str = ".cxx_construct";
+
 #[cold]
 fn initialize(class: &'static Class) {
     let class = match class.is_meta() {
@@ -1003,6 +1058,12 @@ unsafe fn pair(
         )
     };
 
+    // A subclass counts where its superclass does, so an object whose class
+    // becomes a subclass of its own - as KVO makes - keeps its count in place.
+    if let Some(offset) = superclass.and_then(|s| s.inline_count_offset()) {
+        class.data().inline_count.store(offset, Ordering::Release);
+    }
+
     // The metaclass's superclass is the superclass's metaclass, and a root
     // metaclass's superclass is the root class itself - which is what makes
     // `+alloc` findable from a metaclass.
@@ -1086,6 +1147,11 @@ pub fn register_pair(class: &'static Class) {
             class.name_str()
         );
     }
+    // Before the class can be instantiated. A constructor added any later is
+    // never run, as with Apple's, which goes by what the compiler emitted.
+    let constructs = class.superclass().is_some_and(Class::constructs)
+        || class.own_method(crate::sel::get(CONSTRUCT)).is_some();
+    class.data().constructs.store(constructs, Ordering::Release);
     if class.data().registered.swap(1, Ordering::AcqRel) != 0 {
         return;
     }

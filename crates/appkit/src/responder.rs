@@ -85,10 +85,7 @@ pub(crate) unsafe fn forward(receiver: Id, sel: Sel, event: Id) {
             .is_some_and(|c| c.method(objc::sel::get("nextResponder")).is_some());
     let set = match responds {
         // SAFETY: `-nextResponder` is `id (id, SEL)` on every responder.
-        true => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(receiver, objc::sel::get("nextResponder"))
-        },
+        true => unsafe { objc::msg_send!(receiver, objc::sel::get("nextResponder"); Id) },
         false => std::ptr::null_mut(),
     };
     // SAFETY: null or an object this runtime allocated.
@@ -104,8 +101,7 @@ pub(crate) unsafe fn forward(receiver: Id, sel: Sel, event: Id) {
     }
     // SAFETY: the prototype the caller vouches for.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(next, sel, event);
+        objc::msg_send!(next, sel, event => Id; ());
     }
 }
 
@@ -163,10 +159,7 @@ fn chain(receiver: Id) -> Vec<Id> {
     push(&mut out, application);
     if !application.is_null() {
         // SAFETY: `-delegate` is `id (id, SEL)` on the application.
-        let delegate = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(application, objc::sel::get("delegate"))
-        };
+        let delegate = unsafe { objc::msg_send!(application, objc::sel::get("delegate"); Id) };
         push(&mut out, delegate);
     }
     out
@@ -374,8 +367,7 @@ unsafe extern "C" fn send_action(_receiver: Id, _sel: Sel, action: Sel, to: Id, 
     // SAFETY: an action method is `void (id, SEL, id)`; sent rather than
     // called so a guest's forwarding runs.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(target, action, from);
+        objc::msg_send!(target, action, from => Id; ());
     }
     1
 }
@@ -400,7 +392,11 @@ unsafe extern "C" fn target_for_action_only(_receiver: Id, _sel: Sel, action: Se
 /// taken by none unless one of them - a guest's override - takes it.
 unsafe extern "C" fn view_perform_key_equivalent(receiver: Id, sel: Sel, event: Id) -> u8 {
     // SAFETY: a view this method was installed on.
-    for child in unsafe { crate::view::children(receiver) } {
+    let children = unsafe { crate::view::children(receiver) };
+    for child in &children {
+        crate::event::keep_through_event(*child);
+    }
+    for child in children {
         // SAFETY: `-performKeyEquivalent:` is `BOOL (id, SEL, NSEvent *)`.
         let taken = unsafe {
             let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
@@ -420,6 +416,8 @@ unsafe extern "C" fn window_perform_key_equivalent(receiver: Id, sel: Sel, event
     if content.is_null() {
         return 0;
     }
+    crate::event::keep_through_event(receiver);
+    crate::event::keep_through_event(content);
     // SAFETY: `-performKeyEquivalent:` is `BOOL (id, SEL, NSEvent *)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 = std::mem::transmute(objc::msg::entry());
@@ -450,9 +448,36 @@ unsafe extern "C" fn forward_event(receiver: Id, sel: Sel, event: Id) {
     unsafe { forward(receiver, sel, event) }
 }
 
+/// The key `-userActivity` is kept under, as an associated object.
+static USER_ACTIVITY: u8 = 0;
+
+/// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`: the responder holds its activity.
+const RETAIN: usize = 1;
+
+unsafe extern "C" fn user_activity(receiver: Id, _sel: Sel) -> Id {
+    objc::arc::associated(receiver, (&raw const USER_ACTIVITY).cast())
+}
+
+/// `-setUserActivity:`. A Mac also makes the activity current while the
+/// responder's window is key, for Handoff, which no host here has.
+unsafe extern "C" fn set_user_activity(receiver: Id, _sel: Sel, activity: Id) {
+    let key = (&raw const USER_ACTIVITY).cast();
+    objc::arc::set_associated_with_policy(receiver, key, activity, RETAIN);
+}
+
+unsafe extern "C" fn ignored_coder(_receiver: Id, _sel: Sel, _coder: Id) {}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSResponder").expect("declared before its methods");
     methods!(class, {
+        "userActivity" => user_activity, c"@16@0:8";
+        // Kept for the program; there is no Touch Bar to show it on.
+        "touchBar" => crate::props::get_object, c"@16@0:8";
+        "setTouchBar:" => crate::props::set_retained, c"v24@0:8@16";
+        // No state is saved for a next launch, so there is none to add to.
+        "encodeRestorableStateWithCoder:" => ignored_coder, c"v24@0:8@16";
+        "restoreStateWithCoder:" => ignored_coder, c"v24@0:8@16";
+        "setUserActivity:" => set_user_activity, c"v24@0:8@16";
         "menu" => menu, c"@16@0:8";
         "setMenu:" => set_menu, c"v24@0:8@16";
         "nextResponder" => next_responder, c"@16@0:8";
@@ -525,6 +550,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_responder_keeps_the_user_activity_set_on_it() {
+        let view = responder(c"NSView");
+        let activity = responder(c"NSObject");
+        // SAFETY: the accessors on a responder of this crate's.
+        unsafe {
+            assert!(user_activity(view, objc::sel::get("userActivity")).is_null());
+            set_user_activity(view, objc::sel::get("setUserActivity:"), activity);
+            assert_eq!(
+                user_activity(view, objc::sel::get("userActivity")),
+                activity
+            );
+        }
+    }
+
     /// `-mouseUp:` climbs to the first ancestor that overrides it.
     #[test]
     fn mouse_up_reaches_an_overriding_superview() {
@@ -553,6 +593,7 @@ mod tests {
 
     /// Cocoa declares every pointer method on `NSResponder`, so a guest
     /// override may call `super` without reaching message forwarding.
+    /// `NSView` overrides only `-rightMouseDown:`, for its context menu.
     #[test]
     fn pointer_event_methods_are_inherited_from_the_responder() {
         crate::bootstrap();
@@ -561,7 +602,6 @@ mod tests {
         for name in [
             "mouseDown:",
             "mouseUp:",
-            "rightMouseDown:",
             "rightMouseUp:",
             "otherMouseDown:",
             "otherMouseUp:",
@@ -699,8 +739,7 @@ mod tests {
         let sender = responder(c"NSView");
         // SAFETY: `-addSubview:` is `void (id, SEL, id)` on views of this crate's.
         unsafe {
-            let add: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            add(parent, objc::sel::get("addSubview:"), child);
+            objc::msg_send!(parent, objc::sel::get("addSubview:"), child => Id; ());
         }
         // SAFETY: `-tryToPerform:with:` is `BOOL (id, SEL, SEL, id)`.
         let answered =

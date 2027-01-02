@@ -60,7 +60,7 @@ macro_rules! framework {
 }
 
 const LIBSYSTEM: &str = "/usr/lib/libSystem.B.dylib";
-const LIBOBJC: &str = "/usr/lib/libobjc.A.dylib";
+pub(crate) const LIBOBJC: &str = "/usr/lib/libobjc.A.dylib";
 const LIBOBJC_NAMES: &[&str] = &[LIBOBJC, "/usr/lib/libobjc.dylib"];
 /// Foundation's Swift half, which Apple links into the framework itself and a
 /// Darwin base builds from swift-foundation as an image of its own.
@@ -70,6 +70,30 @@ const SWIFT_FOUNDATION: &str = "/usr/lib/swift/libswiftFoundation.dylib";
 // `otool -L` on macOS, cut to libraries this runtime provides, and not checked
 // against a real install. A row standing for several frameworks - AppKit with
 // CoreGraphics - answers for all of them wherever any one is linked.
+
+/// A framework of the `unavailable` crate. Its few functions are published with
+/// each, all under names of their own.
+macro_rules! unavailable {
+    ($leaf:literal) => {
+        Framework {
+            leaf: $leaf,
+            version: 'A',
+            umbrellas: &[],
+            provide: Some(unavailable::provide),
+            data: Some(|| unavailable::constants::of($leaf)),
+            symbol: Some(unavailable::symbol),
+            links: Links {
+                reexports: &[],
+                dependencies: &[
+                    framework!("Foundation"),
+                    framework!("CoreFoundation"),
+                    LIBOBJC,
+                    LIBSYSTEM,
+                ],
+            },
+        }
+    };
+}
 
 static FRAMEWORKS: &[Framework] = &[
     Framework {
@@ -140,6 +164,18 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "CoreMIDI",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(coremidi::provide),
+        data: Some(coremidi::data_symbols),
+        symbol: Some(coremidi::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[framework!("CoreFoundation"), LIBSYSTEM],
+        },
+    },
+    Framework {
         leaf: "Network",
         version: 'A',
         umbrellas: &[],
@@ -175,9 +211,12 @@ static FRAMEWORKS: &[Framework] = &[
     Framework {
         leaf: "AppKit",
         version: 'C',
-        // AppKit's crate also implements Quartz, so a `dlopen` of
-        // CoreGraphics by path has to find these too.
-        umbrellas: &["Cocoa", "CoreGraphics"],
+        // The Carbon keyboard symbols are implemented by AppKit.
+        umbrellas: &[
+            "Cocoa",
+            "CoreGraphics",
+            "Carbon.framework/Versions/A/Frameworks/HIToolbox",
+        ],
         provide: Some(appkit::provide),
         data: Some(appkit::data_symbols),
         symbol: Some(appkit::symbol),
@@ -238,7 +277,7 @@ static FRAMEWORKS: &[Framework] = &[
         version: 'A',
         umbrellas: &["Carbon"],
         provide: Some(coreservices::provide),
-        data: None,
+        data: Some(coreservices::launch::data_symbols),
         symbol: Some(coreservices::symbol),
         links: Links {
             reexports: &[],
@@ -489,6 +528,22 @@ static FRAMEWORKS: &[Framework] = &[
             ],
         },
     },
+    unavailable!("Accessibility"),
+    unavailable!("ScreenCaptureKit"),
+    unavailable!("AVFAudio"),
+    unavailable!("AuthenticationServices"),
+    unavailable!("CoreBluetooth"),
+    unavailable!("CoreHaptics"),
+    unavailable!("CoreImage"),
+    unavailable!("CoreLocation"),
+    unavailable!("IOBluetooth"),
+    unavailable!("MediaAccessibility"),
+    unavailable!("MediaPlayer"),
+    unavailable!("NetworkExtension"),
+    unavailable!("OpenDirectory"),
+    unavailable!("ServiceManagement"),
+    unavailable!("UserNotifications"),
+    unavailable!("Vision"),
 ];
 
 /// Frameworks that macOS keeps in `/System/Library/PrivateFrameworks`.
@@ -504,15 +559,16 @@ fn framework_dir(leaf: &str) -> &'static str {
 
 fn paths_of(framework: &Framework) -> Vec<String> {
     let mut out = Vec::new();
-    for leaf in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
-        let version = if leaf == framework.leaf {
+    for name in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
+        let leaf = name.rsplit('/').next().expect("a framework name");
+        let version = if name == framework.leaf {
             framework.version
         } else {
             'A'
         };
         let dir = framework_dir(leaf);
-        out.push(format!("{dir}/{leaf}.framework/Versions/{version}/{leaf}"));
-        out.push(format!("{dir}/{leaf}.framework/{leaf}"));
+        out.push(format!("{dir}/{name}.framework/Versions/{version}/{leaf}"));
+        out.push(format!("{dir}/{name}.framework/{leaf}"));
         out.push(leaf.to_string());
     }
     out
@@ -537,14 +593,36 @@ fn register_dlopen_names() {
 }
 
 fn register_system_libraries() {
+    let (sublibraries, umbrella): (Vec<&str>, Vec<&str>) = darwin::LIBRARY_NAMES
+        .iter()
+        .partition(|name| name.starts_with(SUBLIBRARY_DIRECTORY));
     crate::dyld::register_synthetic(
-        darwin::LIBRARY_NAMES,
+        &umbrella,
         libsystem_symbol,
         Links {
             reexports: darwin::reexports(),
             dependencies: &[],
         },
     );
+    // Each is its own image, so a handle opened with `RTLD_FIRST` finds only
+    // what that library really exports.
+    // FIXME (ACCURACY): a search without `RTLD_FIRST` follows a sublibrary's
+    // links only into those `darwin::LIBRARY_NAMES` stands in for, so names it
+    // records under another (`libsystem_m`, `libsystem_info`) are not found.
+    for library in sublibraries {
+        crate::dyld::register_synthetic(
+            &[library],
+            move |name| {
+                (system_library_of(name) == Some(library))
+                    .then(|| libsystem_symbol(name))
+                    .flatten()
+            },
+            Links {
+                reexports: &[],
+                dependencies: darwin::library::links(library),
+            },
+        );
+    }
     crate::dyld::register_synthetic(
         LIBOBJC_NAMES,
         crate::objc::host::symbol,
@@ -555,10 +633,26 @@ fn register_system_libraries() {
     );
 }
 
+/// Where the libraries libSystem re-exports are installed.
+const SUBLIBRARY_DIRECTORY: &str = "/usr/lib/system/";
+
+/// The library re-exported by libSystem that really exports the C identifier
+/// `name`, for a name [`libsystem_symbol`] implements, in the same order.
+pub(crate) fn system_library_of(name: &str) -> Option<&'static str> {
+    crate::dyld::library_of(name)
+        .or_else(|| crate::shims::runtime::library_of(name))
+        .or_else(|| darwin::library_of(&format!("_{name}")))
+        .or_else(|| objc::block::symbol(name).map(|_| darwin::library::SYSTEM_BLOCKS))
+}
+
 /// What libSystem's own image exports: `darwin`, and libclosure, which is
 /// `libsystem_blocks` and which nothing on a host off Darwin defines.
 fn libsystem_symbol(name: &str) -> Option<u64> {
-    crate::dyld::libsystem_symbol(name).or_else(|| objc::block::symbol(name))
+    // libdyld is re-exported by libSystem, and its names must not fall through
+    // to the host's.
+    crate::dyld::provided(name)
+        .or_else(|| crate::dyld::libsystem_symbol(name))
+        .or_else(|| objc::block::symbol(name))
 }
 
 fn register_opengl_framework() {
@@ -721,6 +815,14 @@ const AV_CONSTANTS: &[(&str, &str)] = &[
         "AVCaptureSessionRuntimeErrorNotification",
     ),
     ("_AVCaptureSessionErrorKey", "AVCaptureSessionErrorKey"),
+    (
+        "_AVCaptureDeviceTypeContinuityCamera",
+        "AVCaptureDeviceTypeContinuityCamera",
+    ),
+    (
+        "_AVCaptureDeviceTypeMicrophone",
+        "AVCaptureDeviceTypeMicrophone",
+    ),
     ("_AVMediaTypeVideo", "vide"),
     ("_AVMediaTypeAudio", "soun"),
     ("_AVMediaTypeText", "text"),
@@ -871,6 +973,49 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVPixelBufferPoolAllocationThresholdKey",
         "kCVPixelBufferPoolAllocationThresholdKey",
     ),
+    // Clean aperture, colour and pixel-format keys.
+    (
+        "_kCVImageBufferAmbientViewingEnvironmentKey",
+        "AmbientViewingEnvironment",
+    ),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferColorPrimaries_DCI_P3", "DCI_P3"),
+    ("_kCVImageBufferColorPrimaries_P3_D65", "P3_D65"),
+    (
+        "_kCVImageBufferContentLightLevelInfoKey",
+        "ContentLightLevelInfo",
+    ),
+    ("_kCVImageBufferGammaLevelKey", "CVImageBufferGammaLevel"),
+    (
+        "_kCVImageBufferMasteringDisplayColorVolumeKey",
+        "MasteringDisplayColorVolume",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_ITU_R_2100_HLG",
+        "ITU_R_2100_HLG",
+    ),
+    ("_kCVImageBufferTransferFunction_Linear", "Linear"),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
+        "SMPTE_ST_2084_PQ",
+    ),
+    (
+        "_kCVImageBufferTransferFunction_SMPTE_ST_428_1",
+        "SMPTE_ST_428_1",
+    ),
+    ("_kCVImageBufferTransferFunction_UseGamma", "UseGamma"),
+    ("_kCVImageBufferTransferFunction_sRGB", "IEC_sRGB"),
+    ("_kCVPixelFormatComponentRange", "ComponentRange"),
+    ("_kCVPixelFormatComponentRange_FullRange", "FullRange"),
 ];
 
 /// CoreFoundation's `CFUserNotification` keys.
@@ -955,6 +1100,7 @@ fn avfoundation_data() -> Vec<(String, u64)> {
 fn shimmed() -> Vec<(&'static str, *const ())> {
     vec![
         ("NSLog", crate::shims::nslog::native::nslog() as *const ()),
+        ("NSLogv", crate::shims::nslog::native::nslogv() as *const ()),
         (
             "NSRunAlertPanel",
             crate::shims::nslog::native::run_alert_panel() as *const (),
@@ -1005,6 +1151,22 @@ fn framework_symbol(row: usize, name: &str) -> Option<u64> {
 /// A variable the flat provider publishes for the framework at `row`, by its C
 /// name.
 fn data_symbol(row: usize, name: &str) -> Option<u64> {
+    published_data(name)
+        .filter(|(owner, _)| *owner == row)
+        .map(|(_, addr)| addr)
+}
+
+/// A variable any of these frameworks publishes, by its C name: what
+/// `dlsym(RTLD_DEFAULT)` answers before it looks at the host's libraries.
+pub fn data(name: &str) -> Option<u64> {
+    if !using_builtin() {
+        return None;
+    }
+    published_data(name).map(|(_, addr)| addr)
+}
+
+/// `(row, address)` of the variable `name`, unless it is withheld.
+fn published_data(name: &str) -> Option<(usize, u64)> {
     // Built once: the tables allocate their objects on first use and answer
     // the same addresses after, which is what makes a cache of them correct.
     static DATA: std::sync::OnceLock<std::collections::HashMap<String, (usize, u64)>> =
@@ -1022,9 +1184,7 @@ fn data_symbol(row: usize, name: &str) -> Option<u64> {
     if withheld(&mangled) {
         return None;
     }
-    data.get(&mangled)
-        .filter(|(owner, _)| *owner == row)
-        .map(|&(_, addr)| addr)
+    data.get(&mangled).copied()
 }
 
 pub fn set_main_bundle(executable: &std::path::Path) {
@@ -1049,6 +1209,11 @@ pub fn no_host_frameworks() -> bool {
     static ON: bool =
         cfg!(target_os = "macos") && std::env::var_os("ROSEMARY_NO_FOREIGN").is_some();
     *ON
+}
+
+/// Whether `path` names a framework that is part of the system.
+pub fn is_system_framework_path(path: &str) -> bool {
+    path.starts_with("/System/Library/")
 }
 
 /// Whether `path` names a library inside a host framework directory.
@@ -1080,11 +1245,163 @@ pub fn deny_host_frameworks(provider: &mut NativeDylibProvider) {
     ] {
         provider.deny_prefix(prefix);
     }
+    deny_window_server_spaces(provider);
+    for name in HOST_STATE.iter().chain(&HOST_DESCRIPTORS) {
+        provider.deny(name);
+    }
+}
+
+/// Calls that fill or read an `AEDesc`. The host's would put its own handle in
+/// one that `foundation::appleevent` later reads and releases as an object.
+const HOST_DESCRIPTORS: [&str; 3] = ["_AECreateAppleEvent", "_AEGetParamDesc", "_AEPutParamDesc"];
+
+/// Calls that change the user's own Mac: its files, disks, launchd jobs or
+/// input. The host's would do it to what a guest path or name means there.
+const HOST_STATE: [&str; 22] = [
+    "_AuthorizationExecuteWithPrivileges",
+    "_DADiskClaim",
+    "_DADiskEject",
+    "_DADiskMount",
+    "_DADiskMountWithArguments",
+    "_DADiskRename",
+    "_DADiskSetOptions",
+    "_DADiskUnclaim",
+    "_DADiskUnmount",
+    "_FSMoveObjectToTrashAsync",
+    "_FSMoveObjectToTrashSync",
+    "_FSPathMoveObjectToTrashAsync",
+    "_FSPathMoveObjectToTrashSync",
+    "_RegisterEventHotKey",
+    "_SMJobBless",
+    "_SMJobRemove",
+    "_SMJobSubmit",
+    "_SMLoginItemSetEnabled",
+    "_bootstrap_create_server",
+    "_bootstrap_create_service",
+    "_bootstrap_subset",
+    "_bootstrap_unprivileged",
+];
+
+/// The window server's private Spaces calls, which a program finds with
+/// `dlsym` and does without when it cannot. They take this runtime's window
+/// numbers in this runtime's `CFArray`s, which the host's window server cannot
+/// read; it crashes reading them.
+const WINDOW_SERVER_SPACES: [&str; 5] = [
+    "_CGSGetActiveSpace",
+    "_CGSCopyManagedDisplaySpaces",
+    "_CGSCopySpacesForWindows",
+    "_CGSAddWindowsToSpaces",
+    "_CGSRemoveWindowsFromSpaces",
+];
+
+fn deny_window_server_spaces(provider: &mut NativeDylibProvider) {
+    for name in WINDOW_SERVER_SPACES {
+        provider.deny(name);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mac's window server answers these, so the host has them to refuse.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_window_servers_spaces_calls_are_not_the_hosts() {
+        use machish::fixups::{LibraryRef, SymbolRef};
+        use machish::resolve::SymbolProvider;
+        let reference = |name| SymbolRef {
+            name,
+            library: LibraryRef::Flat,
+            weak_import: false,
+        };
+        let mut host = NativeDylibProvider::system();
+        host.allow_everything();
+        let name = "_CGSCopySpacesForWindows";
+        assert!(host.resolve(&reference(name)).is_some());
+        deny_window_server_spaces(&mut host);
+        assert!(host.resolve(&reference(name)).is_none());
+    }
+
+    /// `symbol -> install name` for every library a `libSystem.B.tbd` stub
+    /// describes, from `ROSEMARY_SDK_TBD` or the installed macOS SDK.
+    fn sdk_system_owners() -> Option<std::collections::HashMap<String, String>> {
+        let path = match std::env::var("ROSEMARY_SDK_TBD") {
+            Ok(path) => path,
+            Err(_) => {
+                let sdk = std::process::Command::new("xcrun")
+                    .args(["--sdk", "macosx", "--show-sdk-path"])
+                    .output()
+                    .ok()?;
+                let sdk = String::from_utf8(sdk.stdout).ok()?;
+                format!("{}/usr/lib/libSystem.B.tbd", sdk.trim())
+            }
+        };
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut owners = std::collections::HashMap::new();
+        for document in text.split("--- !tapi-tbd").skip(1) {
+            let Some(library) = document
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("install-name:"))
+                .map(|name| name.trim().trim_matches('\'').to_string())
+            else {
+                continue;
+            };
+            for list in ["symbols:", "weak-symbols:", "thread-local-symbols:"] {
+                for (_, rest) in document
+                    .match_indices(list)
+                    .map(|(at, _)| ((), &document[at + list.len()..]))
+                {
+                    let Some(body) = rest.trim_start().strip_prefix('[') else {
+                        continue;
+                    };
+                    let body = &body[..body.find(']').unwrap_or(body.len())];
+                    for symbol in body.split(',') {
+                        let symbol = symbol.trim().trim_matches('\'');
+                        if !symbol.is_empty() {
+                            owners
+                                .entry(symbol.to_string())
+                                .or_insert_with(|| library.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Some(owners)
+    }
+
+    /// Every name libSystem's stand-in implements names the library the SDK
+    /// says really exports it, so a sublibrary handle answers what Apple's
+    /// does. Skipped without an SDK, which is not coverage: point
+    /// `ROSEMARY_SDK_TBD` at a copy of `libSystem.B.tbd` off macOS.
+    #[test]
+    fn every_system_name_records_the_library_the_sdk_does() {
+        let Some(owners) = sdk_system_owners() else {
+            eprintln!("skipped: no macOS SDK and no ROSEMARY_SDK_TBD");
+            return;
+        };
+        let mut names: Vec<String> = darwin::implemented_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        machish::resolve::SymbolProvider::enumerate(&crate::dyld::provider(), &mut |symbol, _| {
+            names.extend(symbol.strip_prefix('_').map(String::from))
+        });
+        machish::resolve::SymbolProvider::enumerate(
+            &crate::shims::runtime::provider(),
+            &mut |symbol, _| names.extend(symbol.strip_prefix('_').map(String::from)),
+        );
+        names.extend(objc::block::names().into_iter().map(String::from));
+        let wrong: Vec<String> = names
+            .iter()
+            .filter_map(|name| {
+                let sdk = owners.get(&format!("_{name}"))?;
+                let recorded = system_library_of(name);
+                (recorded != Some(sdk.as_str())).then(|| format!("{name}: {recorded:?}, SDK {sdk}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     fn published() -> exports::Recording {
         let mut out = exports::Recording::default();
@@ -1152,15 +1469,78 @@ mod tests {
     fn every_framework_answers_a_dlopen_by_its_leaf() {
         for framework in FRAMEWORKS {
             let paths = paths_of(framework);
-            for leaf in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
+            for name in std::iter::once(framework.leaf).chain(framework.umbrellas.iter().copied()) {
+                let leaf = name.rsplit('/').next().unwrap();
                 assert!(paths.iter().any(|p| p == leaf), "{leaf}");
                 assert!(
                     paths
                         .iter()
-                        .any(|p| p == &format!("{}/{leaf}.framework/{leaf}", framework_dir(leaf))),
+                        .any(|p| p == &format!("{}/{name}.framework/{leaf}", framework_dir(leaf))),
                     "{leaf}: the install name"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hitoolbox_bundle_resolves_keyboard_functions_and_data() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        foundation::bootstrap();
+        let identifier = foundation::string::from_str("com.apple.HIToolbox");
+        // SAFETY: CoreFoundation's registered signatures and live CFString arguments.
+        unsafe {
+            let lookup: unsafe extern "C" fn(objc::object::Id) -> objc::object::Id =
+                std::mem::transmute(
+                    foundation::symbol("CFBundleGetBundleWithIdentifier").unwrap() as usize,
+                );
+            let function: unsafe extern "C" fn(
+                objc::object::Id,
+                objc::object::Id,
+            ) -> *mut std::ffi::c_void = std::mem::transmute(
+                foundation::symbol("CFBundleGetFunctionPointerForName").unwrap() as usize,
+            );
+            let data: unsafe extern "C" fn(
+                objc::object::Id,
+                objc::object::Id,
+            ) -> *mut std::ffi::c_void = std::mem::transmute(
+                foundation::symbol("CFBundleGetDataPointerForName").unwrap() as usize,
+            );
+            let bundle = lookup(identifier);
+            assert!(!bundle.is_null());
+            assert_eq!(bundle, lookup(identifier));
+            let handle = darwin::images::open(Some("HIToolbox")).expect("the registered framework");
+            for name in [
+                "TISCopyCurrentKeyboardLayoutInputSource",
+                "TISGetInputSourceProperty",
+                "LMGetKbdType",
+            ] {
+                assert_eq!(
+                    function(bundle, foundation::string::from_str(name)) as usize as u64,
+                    darwin::images::symbol(handle, name).unwrap()
+                );
+            }
+            let key = data(
+                bundle,
+                foundation::string::from_str("kTISPropertyUnicodeKeyLayoutData"),
+            );
+            assert!(!key.is_null());
+            assert!(!key.cast::<objc::object::Id>().read().is_null());
+            assert!(
+                function(
+                    bundle,
+                    foundation::string::from_str("RosemaryMissingFunction")
+                )
+                .is_null()
+            );
+            assert!(
+                lookup(foundation::string::from_str(
+                    "com.example.RosemaryMissingBundle"
+                ))
+                .is_null()
+            );
         }
     }
 

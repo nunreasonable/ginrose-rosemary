@@ -3,21 +3,38 @@
 //! turns readable when its event happens; the queue's backend watches that
 //! descriptor to end a wait, and [`Source::collect`] reads what it has to say
 //! into the pending event. What the descriptor is depends on the host: see
-//! `linux` and `freebsd`. This module holds what Darwin means by each filter.
+//! `descriptors`, `linux`, `windows` and `bsd`. This module holds what Darwin means by each filter.
 
+use libc::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ffi::c_int;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use super::{EV_CLEAR, EV_EOF, EV_ONESHOT, EVFILT_PROC, EVFILT_TIMER, EVFILT_VNODE, Kevent};
 
-#[cfg(target_os = "freebsd")]
-mod freebsd;
-#[cfg(target_os = "freebsd")]
-use freebsd as host;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+mod bsd;
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+use bsd as host;
+#[cfg(any(target_os = "linux", windows))]
+mod descriptors;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(any(target_os = "linux", windows))]
+use descriptors::{expirations, timer};
+
+/// Where the host keeps what is behind each filter.
 #[cfg(target_os = "linux")]
-use linux as host;
+mod host {
+    pub(super) use super::descriptors::*;
+    pub(super) use super::linux::*;
+}
+#[cfg(windows)]
+mod host {
+    pub(super) use super::descriptors::*;
+    pub(super) use super::windows::*;
+}
 
 /// The filters this module answers.
 pub(super) const FILTERS: [i16; 3] = [EVFILT_TIMER, EVFILT_VNODE, EVFILT_PROC];
@@ -64,7 +81,7 @@ const PROC_REFUSED: &[(u32, &str)] = &[
 ];
 
 /// Where Darwin's `W_EXITCODE` places an exit code in a wait status.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
 const EXIT_CODE_SHIFT: u32 = 8;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -137,8 +154,8 @@ struct Schedule {
     period: u64,
     absolute: bool,
     /// What `mach_absolute_time` or `mach_continuous_time` count here. A
-    /// FreeBSD host times a registration on its own uptime clock instead.
-    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
+    /// BSD host times a registration on its own uptime clock instead.
+    #[cfg_attr(any(target_os = "freebsd", target_os = "macos"), allow(dead_code))]
     clock: libc::clockid_t,
 }
 
@@ -148,15 +165,15 @@ fn schedule(change: &Kevent) -> Result<Schedule, c_int> {
         NOTE_SECONDS => NANOS_PER_SEC,
         NOTE_USECONDS => NANOS_PER_MICRO,
         NOTE_NSECONDS => 1,
-        // `mach_absolute_time` counts nanoseconds of `CLOCK_MONOTONIC` here.
+        // `mach_absolute_time` counts nanoseconds here.
         NOTE_MACHTIME => 1,
         0 => NANOS_PER_MILLI,
         _ => return Err(libc::EINVAL),
     };
     // `mach_continuous_time` and `mach_absolute_time`, as `mach` answers them.
     let clock = match fflags & NOTE_MACH_CONTINUOUS_TIME {
-        0 => libc::CLOCK_MONOTONIC,
-        _ => crate::mach::CONTINUOUS_CLOCK,
+        0 => crate::clock::ABSOLUTE_TIME,
+        _ => crate::clock::CONTINUOUS_TIME,
     };
     let absolute = fflags & NOTE_ABSOLUTE != 0;
     let scaled = || (change.data as u64).checked_mul(unit).ok_or(libc::ERANGE);
@@ -558,7 +575,7 @@ mod tests {
     /// A fresh directory of this test's own.
     fn scratch() -> std::path::PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = libc::os::fs::temp_dir().join(format!(
             "rosemary-kqueue-vnode-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -638,12 +655,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "files keep one permission bit")]
     fn changing_permissions_is_note_attrib() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, path) = file(b"");
         let event = vnode_event(&path, all_vnode_notes(), || {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .expect("a chmod");
+            libc::os::fs::set_mode(&path, 0o600).expect("a chmod");
         })
         .expect("an event");
         assert_eq!(event.fflags, NOTE_ATTRIB);
@@ -665,7 +681,7 @@ mod tests {
     fn unlinking_a_file_is_note_delete() {
         let (dir, path) = file(b"");
         let event = vnode_event(&path, NOTE_DELETE, || {
-            std::fs::remove_file(&path).expect("an unlink");
+            libc::os::fs::remove_file(&path).expect("an unlink");
         })
         .expect("an event");
         assert_eq!(event.fflags, NOTE_DELETE | NOTE_LINK);
@@ -695,6 +711,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "Wine still counts a name for a removed directory")]
     fn removing_a_directory_is_note_delete() {
         let parent = scratch();
         let dir = parent.join("doomed");
@@ -779,6 +796,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn a_child_exit_reports_its_status_with_note_exitstatus() {
         let event = exit_event(NOTE_EXIT | NOTE_EXITSTATUS, 3);
         assert_eq!(event.fflags, NOTE_EXIT | NOTE_EXITSTATUS);
@@ -787,6 +805,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn note_exit_alone_reports_no_status() {
         let event = exit_event(NOTE_EXIT, 3);
         assert_eq!(event.fflags, NOTE_EXIT);
@@ -813,6 +832,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "no shell")]
     fn an_unsupported_process_note_is_refused() {
         let mut child = child(0);
         let queue = kqueue();

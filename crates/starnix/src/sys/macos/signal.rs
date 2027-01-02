@@ -4,6 +4,9 @@ use crate::signal::{Code, Context};
 
 pub const SIGEMT: Option<c_int> = Some(libc::SIGEMT);
 pub const SIGINFO: Option<c_int> = Some(libc::SIGINFO);
+/// XNU raises `SIGSEGV` for an address with nothing mapped and `SIGBUS` for every
+/// other bad access, and on arm64 its codes say nothing more.
+pub const FAULT_SIGNAL_IS_THE_REASON: bool = true;
 /// XNU reports `kill` with code 0 and still names the sender.
 pub const KERNEL_CODE_HAS_SENDER: bool = true;
 
@@ -247,6 +250,10 @@ pub fn private_signal(_index: u8) -> Option<c_int> {
 }
 
 pub fn send_to_thread(_tid: i32, _signo: c_int) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+pub fn send_to_thread_of(_pid: i32, _tid: i32, _signo: c_int) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

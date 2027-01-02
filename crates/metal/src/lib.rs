@@ -1,5 +1,6 @@
 #![allow(non_snake_case)]
 
+mod argument;
 mod capture;
 mod compile;
 mod completion;
@@ -8,6 +9,7 @@ mod device;
 mod encoder;
 mod event;
 mod exports;
+mod frame_pace;
 mod gpu;
 mod hash;
 mod heap;
@@ -63,8 +65,29 @@ enum LibraryInput {
     Msl(metal_translate::MslSource),
 }
 
+/// A function declared by a precompiled metallib, read before any of its
+/// module's bitcode is translated.
+struct AirFunction {
+    name: String,
+    stage: metal_translate::ir::Stage,
+}
+
+/// A precompiled AIR module, translated when a function in it first needs
+/// code.
+struct AirModule {
+    bitcode: Vec<u8>,
+    functions: Vec<AirFunction>,
+    translation: OnceLock<Result<metal_translate::TranslatedLibrary, String>>,
+}
+
 struct Library {
+    /// Source libraries and metallibs whose metadata could not be read.
     translated: metal_translate::TranslatedLibrary,
+    /// Precompiled modules, translated on first use.
+    air: Vec<AirModule>,
+    /// The hash `ROSEMARY_METAL_PROFILE` labels lazily translated entries
+    /// with; resolved before any module translates.
+    air_hash: Option<u64>,
     /// Retained only when function constants can require another translation.
     input: Option<LibraryInput>,
     /// The profile of the device which made the library.
@@ -79,6 +102,9 @@ struct Function {
     name: String,
     stage: metal_translate::ir::Stage,
     base_entry: Option<usize>,
+    /// The `Library::air` module this function belongs to, when its library
+    /// translates modules lazily.
+    air_module: Option<usize>,
     /// Only the library constants this entry point uses.
     constants: Vec<metal_translate::FunctionConstantInfo>,
     /// The entry point translated for the function constants this function
@@ -99,7 +125,10 @@ impl Function {
             // outlives every pipeline made from it.
             return Some(unsafe { &*(artifact as *const metal_translate::EntryArtifact) });
         }
-        let library = unsafe { object::body::<Library>(self.library) };
+        let library = unsafe { object::body_ref::<Library>(self.library) };
+        if let Some(module) = self.air_module {
+            return library.air_artifact(module, &self.name);
+        }
         self.base_entry
             .and_then(|entry| library.translated.entries.get(entry))
     }
@@ -180,6 +209,16 @@ pub(crate) fn gpu_of_device(device: Id) -> Option<&'static Gpu> {
     object::is_kind(device, c"RosemaryMTLDevice").then(|| gpu_of(device))?
 }
 
+/// The `MTLDevice` that owns `gpu`, which is what a resource made on it answers
+/// to `-device`. Devices are immortal, so the answer is at +0 for good.
+pub(crate) fn device_of_gpu(gpu: &'static Gpu) -> Id {
+    exports::devices()
+        .iter()
+        .map(|&device| device as Id)
+        .find(|&device| gpu_of_device(device).is_some_and(|owner| std::ptr::eq(owner, gpu)))
+        .unwrap_or(std::ptr::null_mut())
+}
+
 pub fn bootstrap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -198,13 +237,14 @@ pub fn bootstrap() {
             "isLowPower" => no, c"B16@0:8";
             "isHeadless" => no, c"B16@0:8";
             "isRemovable" => no, c"B16@0:8";
-            "hasUnifiedMemory" => no, c"B16@0:8";
+            "hasUnifiedMemory" => has_unified_memory, c"B16@0:8";
             "isDepth24Stencil8PixelFormatSupported" => no, c"B16@0:8";
             "recommendedMaxWorkingSetSize" => recommended_working_set, c"Q16@0:8";
             "maxBufferLength" => max_buffer_length, c"Q16@0:8";
             "maxThreadgroupMemoryLength" => max_threadgroup_memory, c"Q16@0:8";
             "supportsFeatureSet:" => supports_feature_set, c"B24@0:8Q16";
             "supportsFamily:" => supports_family, c"B24@0:8Q16";
+            "newArgumentEncoderWithArguments:" => argument::new_encoder, c"@24@0:8@16";
             "argumentBuffersSupport" => argument_buffers_tier, c"Q16@0:8";
             "argumentBuffersTier" => argument_buffers_tier, c"Q16@0:8";
             "supportsShaderBarycentricCoordinates" => no, c"B16@0:8";
@@ -233,16 +273,25 @@ pub fn bootstrap() {
             "peerGroupID" => zero, c"Q16@0:8";
             "peerIndex" => zero, c"I16@0:8";
             "supportsTextureSampleCount:" => supports_sample_count, c"B24@0:8Q16";
+            "supportsVertexAmplificationCount:" => supports_vertex_amplification, c"B24@0:8Q16";
             "newCommandQueue" => new_command_queue, c"@16@0:8";
             "newCommandQueueWithMaxCommandBufferCount:" => new_command_queue_with_count,
                 c"@24@0:8Q16";
+            "newCommandQueueWithDescriptor:" => new_command_queue_with_descriptor,
+                c"@24@0:8@16";
             "newBufferWithLength:options:" => new_buffer, c"@32@0:8Q16Q24";
+            "newBufferWithBytesNoCopy:length:options:deallocator:" => new_buffer_no_copy,
+                c"@48@0:8^v16Q24Q32@?40";
             "newBufferWithBytes:length:options:" => new_buffer_with_bytes, c"@40@0:8^v16Q24Q32";
             "newTextureWithDescriptor:" => new_texture, c"@24@0:8@16";
+            "newTextureWithDescriptor:iosurface:plane:" => resource::surface::new_surface_texture,
+                c"@40@0:8@16^{__IOSurface=}24Q32";
             "newSamplerStateWithDescriptor:" => new_sampler_state, c"@24@0:8@16";
             "newDepthStencilStateWithDescriptor:" => new_depth_stencil_state, c"@24@0:8@16";
             "newDefaultLibrary" => new_default_library, c"@16@0:8";
             "newLibraryWithData:error:" => new_library_with_data, c"@32@0:8@16^@24";
+            "newLibraryWithFile:error:" => new_library_with_file, c"@32@0:8@16^@24";
+            "newLibraryWithURL:error:" => new_library_with_url, c"@32@0:8@16^@24";
             "newLibraryWithSource:options:error:" => new_library_with_source, c"@40@0:8@16@24^@32";
             "newLibraryWithSource:options:completionHandler:" => compile::new_library_with_source,
                 c"v40@0:8@16@24@?32";
@@ -307,6 +356,8 @@ pub fn bootstrap() {
             "patchControlPointCount" => zero, c"q16@0:8";
             "functionConstantsDictionary" => function_constants_dictionary, c"@16@0:8";
             "device" => function_device, c"@16@0:8";
+            "newArgumentEncoderWithBufferIndex:" => argument::new_function_encoder,
+                c"@24@0:8Q16";
             "setLabel:" => no_op, c"v24@0:8@16";
         });
         methods!(constant_values_class, {
@@ -319,6 +370,7 @@ pub fn bootstrap() {
                 c"v48@0:8r^v16Q24{_NSRange=QQ}32";
         });
 
+        argument::install();
         resource::install();
         encoder::install();
         pipeline::install();

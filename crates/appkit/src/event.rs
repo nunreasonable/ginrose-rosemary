@@ -15,15 +15,21 @@ pub fn pump(app: Id) {
     // a thread that is not drawing, and reaching here is what says this one has
     // finished with it. See `opengl::release_for_other_threads`.
     crate::opengl::release_for_other_threads();
-    gamecontroller::pump();
-    debug_resize();
-    debug_key();
-    crate::script::run();
-    trace_views();
-    while let Some(event) = sdl3::video::poll() {
-        deliver(event);
+    let window_system_due = window_system_due();
+    let mut delivered = false;
+    if window_system_due {
+        gamecontroller::pump();
+        debug_resize();
+        debug_key();
+        crate::script::run();
+        trace_views();
+        while let Some(event) = sdl3::video::poll() {
+            delivered = true;
+            deliver(event);
+        }
+        window::settle_refused_size();
+        sdl3::pointer::service();
     }
-    sdl3::pointer::service();
     service_presentation();
     // General pump hooks may run guest code and are not modal-safe.
     let hooks = PUMP_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -31,7 +37,31 @@ pub fn pump(app: Id) {
         hook();
     }
     crate::application::check_last_window_closed();
-    crate::backing::pump();
+    if window_system_due {
+        crate::backing::pump_if_due(delivered);
+    }
+}
+
+/// The shortest time between two event reads and view redraws: a game not held
+/// to the display turns its loop thousands of times a second, and these change
+/// far less often than that.
+const WINDOW_SYSTEM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether this turn reads events and redraws views.
+fn window_system_due() -> bool {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+    let now = std::time::Instant::now();
+    LAST.with(|last| {
+        let due = last
+            .get()
+            .is_none_or(|at| now.duration_since(at) >= WINDOW_SYSTEM_INTERVAL);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    })
 }
 
 /// Service SDL surface work and publication on the video thread. Both the
@@ -59,8 +89,10 @@ fn service_presentation() {
 }
 
 /// Keep completed host presentation moving without delivering guest input or
-/// running the general callbacks, which may call back into guest code.
-pub(crate) fn service_modal_presentation() {
+/// running the general callbacks, which may call back into guest code. For a
+/// video thread that is inside guest code and cannot return to the pump: a
+/// modal loop, or a wait on a presentation.
+pub fn service_presentation_only() {
     service_presentation();
     // Copy before callbacks, since these can reenter the modal loop.
     let hooks = MODAL_PRESENTATION_HOOKS
@@ -313,9 +345,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 // SAFETY: `-terminate:` is `void (id, SEL, id)` on the shared
                 // application, which this crate installed.
                 unsafe {
-                    let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                        std::mem::transmute(objc::msg::entry());
-                    f(app, objc::sel::get("terminate:"), std::ptr::null_mut());
+                    objc::msg_send!(
+                        app,
+                        objc::sel::get("terminate:"),
+                        std::ptr::null_mut() => Id; ()
+                    );
                 }
             }
         }
@@ -323,6 +357,12 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // title bar's close button is on a Mac: `-performClose:`, so the
         // delegate may refuse and `-close` does the rest.
         Event::WindowClosed { window } => {
+            let object = object_for(window);
+            // The host does not know of modal sessions. Qt answers yes to
+            // `-windowShouldClose:` for a window one blocks.
+            if crate::application::blocked_by_modal(object) {
+                return;
+            }
             crate::screen::release_relative_pointer(window);
             LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
                 captures.remove(&window);
@@ -330,14 +370,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if crate::decor::window_closed(window) {
                 return;
             }
-            let object = object_for(window);
             if !object.is_null() {
                 // SAFETY: `-performClose:` is `void (id, SEL, id)` on a window
                 // this crate made.
                 unsafe {
-                    let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                        std::mem::transmute(objc::msg::entry());
-                    f(object, objc::sel::get("performClose:"), object);
+                    objc::msg_send!(object, objc::sel::get("performClose:"), object => Id; ());
                 }
             }
         }
@@ -349,11 +386,10 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             let object = object_for(window);
             if !object.is_null() {
                 // Synchronous resize/move delegates may release their window.
-                objc::arc::retain(object);
+                let _held = objc::arc::Held::new(object);
                 if let Some(name) = window::window_state_changed(object) {
                     post_for(object, name);
                 }
-                objc::arc::release(object);
             }
         }
         // A program that keeps its own copy of where its window is - a Win32
@@ -363,12 +399,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         // program that only listens for the moves it makes itself would keep
         // mapping the pointer against the origin it asked for.
         Event::WindowMoved { window } => {
+            crate::decor::present_popup_again(window);
             crate::screen::refresh_relative_pointer(window);
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             let object = object_for(window);
             if !window::fullscreen_state_pending(object)
                 && !window::redundant_fullscreen_geometry(object, None)
             {
+                window::autosave_frame(object);
                 post(window, window::DID_MOVE);
             }
         }
@@ -412,6 +450,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             if !window::fullscreen_state_pending(object)
                 && !window::redundant_fullscreen_geometry(object, Some((width, height)))
             {
+                window::autosave_frame(object);
                 post(window, window::DID_RESIZE);
             }
         }
@@ -421,6 +460,11 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         Event::WindowBackingChanged { window } => {
             sdl3::video::invalidate_presentation_window(window, &window::sdl_windows());
             post(window, window::DID_CHANGE_BACKING_PROPERTIES);
+        }
+        // Contents that did not change are not presented again on their own.
+        Event::WindowExposed { window } => {
+            crate::decor::present_popup_again(window);
+            crate::backing::present_again(sdl3::video::window_from_id(window));
         }
         Event::WindowMouse { window, entered } => {
             // A disassociated pointer never leaves: its cursor is frozen where
@@ -453,6 +497,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
         }
         Event::WindowFocus { window, gained } => {
             crate::decor::focus_changed(window, gained);
+            coreservices::process::set_in_front(window::has_host_focus());
             // Control may be let go where this pump never hears of it.
             if !gained {
                 leave_edit_chord(0);
@@ -462,12 +507,14 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             }
             let object = object_for(window);
             if !gained {
+                PRESSED_BUTTONS.store(0, std::sync::atomic::Ordering::Relaxed);
                 crate::screen::forget_recentring();
                 crate::screen::release_relative_pointer(window);
             }
             // A key popup over this window keeps key across the program
             // losing the host's focus and getting it back.
             let key = window::key_target(object);
+            let _held = [object, key, main_window()].map(objc::arc::Held::new);
             if !object.is_null() && gained {
                 if key == object {
                     window::set_key_window(object);
@@ -491,6 +538,9 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                         }
                     }
                 }
+                // A menu opened from this window's chrome took the keyboard,
+                // which a Mac's menu bar does without the window resigning.
+                false if crate::decor::menu_open_over(object) => {}
                 false => {
                     resign_key(key);
                     // The main window stays main while focus is on another
@@ -619,6 +669,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             let (x, y) = if crate::screen::end_recentring_if_idle((x, y)) {
                 pointer_position()
             } else if crate::screen::recentring() {
+                crate::screen::hold_recentred_cursor(id);
                 let (px, py) = pointer_position();
                 warp_pointer(px + dx, py + dy);
                 (px + dx, py + dy)
@@ -659,7 +710,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             // pointer on every move rather than only when a rectangle changes.
             crate::cursor::apply();
             crate::cursor::update_tracking(object_for(id), held.is_some());
-            let fields = |window, location, area| Fields {
+            let fields = |window, location| Fields {
                 kind: crate::button::dragged_kind(held),
                 modifiers: current_modifiers(),
                 location,
@@ -669,25 +720,17 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 },
                 button: held.map_or(0, crate::button::number),
                 window,
-                tracking_area: area,
                 ..Fields::default()
             };
-            if held.is_none() {
-                // An area made with `NSTrackingMouseMoved` has its owner sent
-                // the move, and that is the whole of the delivery: the view
-                // under the pointer is not sent it a second time.
-                let window = object_for(id);
-                let areas = crate::cursor::mouse_moved_areas(window);
-                if !areas.is_empty() {
-                    let location = location(window, x, y);
-                    for area in &areas {
-                        dispatch(window, nsevent::make(fields(window, location, *area)));
-                    }
-                    areas.into_iter().for_each(objc::arc::release);
-                    return;
-                }
-            }
-            if held.is_none() && !wants_mouse_moved(object_for(id)) {
+            // One move is one event through the monitors and the application,
+            // however many tracking areas then hand it to their owners.
+            let areas = match held {
+                Some(_) => Vec::new(),
+                None => crate::cursor::mouse_moved_areas(object_for(id)),
+            };
+            let to_areas = !areas.is_empty();
+            areas.into_iter().for_each(objc::arc::release);
+            if held.is_none() && !to_areas && !wants_mouse_moved(object_for(id)) {
                 if tracing() {
                     eprintln!(
                         "rosemary: appkit: -mouseMoved: dropped: the window did not ask for it \
@@ -696,9 +739,7 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
                 }
                 return;
             }
-            send(id, Some((x, y)), |window, location| {
-                fields(window, location, std::ptr::null_mut())
-            });
+            send(id, Some((x, y)), fields);
         }
         Event::MouseButton {
             window: id,
@@ -708,6 +749,17 @@ pub(crate) fn deliver_past_modal(event: sdl3::video::Event) {
             x,
             y,
         } => {
+            // Before anything can consume the release, so the cursor is freed
+            // with the drag; the release then lands where the guest's pointer
+            // is, not at SDL's relative-mode position.
+            let buttons = note_button(button, down);
+            if !down && buttons == 0 {
+                crate::screen::suspend_relative_pointer();
+            }
+            let (x, y) = match !down && crate::screen::end_recentring_on_release((x, y), buttons) {
+                true => pointer_position(),
+                false => (x, y),
+            };
             // The point the guest sees: a disassociated pointer's click lands
             // where its cursor froze, not where SDL's integrated position is.
             let (cx, cy) = track_pointer(id, x, y);
@@ -1023,6 +1075,30 @@ fn mouse_inside_logical_window(id: u32, x: f32, y: f32) -> bool {
     !object.is_null() && window::accepts_surface_point(object, x, y)
 }
 
+/// The SDL button mask as of the button event being handled. SDL's own state
+/// already includes events still queued behind it.
+static PRESSED_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether any mouse button is down, as of the events delivered so far.
+pub(crate) fn button_is_down() -> bool {
+    PRESSED_BUTTONS.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// The button held, as of the events delivered so far.
+pub(crate) fn held_button() -> Option<u8> {
+    crate::button::held(PRESSED_BUTTONS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Record a press or release, returning the buttons held after it.
+pub(crate) fn note_button(button: u8, down: bool) -> u32 {
+    let mask = sdl3::mouse::mask(button);
+    let order = std::sync::atomic::Ordering::Relaxed;
+    match down {
+        true => PRESSED_BUTTONS.fetch_or(mask, order) | mask,
+        false => PRESSED_BUTTONS.fetch_and(!mask, order) & !mask,
+    }
+}
+
 fn capture_mouse_button(id: u32, button: u8, down: bool, inside: bool) -> bool {
     LOGICAL_MOUSE_CAPTURE.with_borrow_mut(|captures| {
         let held = captures.entry(id).or_default();
@@ -1060,6 +1136,12 @@ fn location(window: Id, x: f32, y: f32) -> NSPoint {
     {
         return point;
     }
+    crate::geometry::point_in_window(x as f64, y as f64, base_height(window))
+}
+
+/// The height of a window's base coordinate system: its content and the
+/// titlebar this runtime draws above it.
+pub(crate) fn base_height(window: Id) -> f64 {
     let content = window::content_view_of(window);
     let height = match content.is_null() {
         true => 0.0,
@@ -1072,8 +1154,7 @@ fn location(window: Id, x: f32, y: f32) -> NSPoint {
             f(content, objc::sel::get("bounds")).size.height
         },
     };
-    let height = height + window::content_inset(window);
-    crate::geometry::point_in_window(x as f64, y as f64, height)
+    height + window::content_inset(window)
 }
 
 /// Queue one mouse event for its window, which `-[NSApplication sendEvent:]`
@@ -1111,14 +1192,18 @@ pub(crate) fn dispatch(window: Id, event: Id) {
     send_to_window(window, event);
 }
 
+/// Keep `object` until the pool around the event drains. A handler may drop the
+/// last other reference to its own view and window and return into them.
+pub(crate) fn keep_through_event(object: Id) {
+    objc::arc::autorelease(objc::arc::retain(object));
+}
+
 fn send_to_window(window: Id, event: Id) {
     let sel = objc::sel::get("sendEvent:");
     // SAFETY: `-sendEvent:` is `void (id, SEL, NSEvent *)`, and every window
     // has one - this crate installs the default on `NSWindow`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-            std::mem::transmute(objc::msg::entry());
-        f(window, sel, event);
+        objc::msg_send!(window, sel, event => Id; ());
     }
     if nsevent::kind_of(event) == kind::KEY_DOWN {
         window::follow_key_interpretation(window);
@@ -1138,6 +1223,7 @@ pub(crate) fn route_from_application(event: Id) {
     if window.is_null() {
         return;
     }
+    keep_through_event(window);
     // A key equivalent is the menu's, offered before the key reaches the first
     // responder, and after an override of this method has seen the key.
     if fields.kind == kind::KEY_DOWN {
@@ -1325,6 +1411,34 @@ fn pressed_view(window: Id, kind: u64, under_pointer: Id) -> Target {
     }
 }
 
+/// Send a tracking area's event to the area's owner, which need not be a view
+/// and is not reached by walking up from one.
+fn send_to_tracking_owner(area: Id, selector: &str, event: Id) {
+    let sel = objc::sel::get(selector);
+    let owner = crate::cursor::tracking_owner_of(area);
+    // SAFETY: null or a live object: an owner removes its areas before
+    // it goes, as AppKit requires.
+    let method = unsafe { objc::object::class_of(owner) }.and_then(|c| c.method(sel));
+    if tracing() {
+        eprintln!(
+            "rosemary: appkit: -{selector} to tracking area owner {owner:p}{}",
+            match method.is_some() {
+                true => "",
+                false => " - NOT implemented",
+            }
+        );
+    }
+    if let Some(method) = method {
+        keep_through_event(owner);
+        // SAFETY: every tracking method is `void (id, SEL, NSEvent *)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+                std::mem::transmute(method.implementation());
+            f(owner, sel, event);
+        }
+    }
+}
+
 pub fn route(window: Id, event: Id) {
     let kind = nsevent::kind_of(event);
     log_route(window, event, kind);
@@ -1332,32 +1446,25 @@ pub fn route(window: Id, event: Id) {
         return;
     };
     let sel = objc::sel::get(selector);
-    // A tracking area's events are its owner's, which need not be a view and
-    // is not reached by walking up from one.
+    keep_through_event(window);
     let area = nsevent::tracking_area_of(event);
     if !area.is_null() {
-        let owner = crate::cursor::tracking_owner_of(area);
-        // SAFETY: null or a live object: an owner removes its areas before
-        // it goes, as AppKit requires.
-        let method = unsafe { objc::object::class_of(owner) }.and_then(|c| c.method(sel));
-        if tracing() {
-            eprintln!(
-                "rosemary: appkit: -{selector} to tracking area owner {owner:p}{}",
-                match method.is_some() {
-                    true => "",
-                    false => " - NOT implemented",
-                }
-            );
-        }
-        if let Some(method) = method {
-            // SAFETY: every tracking method is `void (id, SEL, NSEvent *)`.
-            unsafe {
-                let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                    std::mem::transmute(method.implementation());
-                f(owner, sel, event);
-            }
-        }
+        send_to_tracking_owner(area, selector, event);
         return;
+    }
+    // An area made with `NSTrackingMouseMoved` has its owner sent the move,
+    // and that is the whole of the delivery: the view under the pointer is not
+    // sent it a second time.
+    if kind == kind::MOUSE_MOVED {
+        let areas = crate::cursor::mouse_moved_areas(window);
+        let delivered = !areas.is_empty();
+        for area in areas {
+            send_to_tracking_owner(area, selector, event);
+            objc::arc::release(area);
+        }
+        if delivered {
+            return;
+        }
     }
     let target = match positional(kind) {
         // SAFETY: null or the content view, which this crate made.
@@ -1385,6 +1492,7 @@ pub fn route(window: Id, event: Id) {
             class.map_or("no class", |c| c.name_str()),
         );
     }
+    keep_through_event(responder);
     // SAFETY: every responder method here is `void (id, SEL, NSEvent *)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
@@ -1401,7 +1509,7 @@ pub(crate) fn accepts_first_responder(view: Id) -> bool {
     let Some(method) = unsafe { objc::object::class_of(view) }.and_then(|c| c.method(sel)) else {
         return false;
     };
-    if crate::view::is_default_accepts_first_responder(method.implementation()) {
+    if crate::view::is_default_accepts_first_responder(method) {
         return false;
     }
     // SAFETY: `BOOL (id, SEL)`, the class's own implementation.
@@ -1494,6 +1602,15 @@ pub(crate) fn handing_out(event: Id) {
     };
     if fields.kind == kind::KEY_DOWN && !fields.window.is_null() {
         crate::text::begin_key_interpretation(responder_of(fields.window));
+    }
+    if matches!(
+        fields.kind,
+        kind::MOUSE_MOVED
+            | kind::LEFT_MOUSE_DRAGGED
+            | kind::RIGHT_MOUSE_DRAGGED
+            | kind::OTHER_MOUSE_DRAGGED
+    ) {
+        crate::screen::motion_taken();
     }
 }
 
@@ -1716,11 +1833,7 @@ fn wants_mouse_moved(window: Id) -> bool {
 fn responder_of(window: Id) -> Id {
     let sel = objc::sel::get("firstResponder");
     // SAFETY: `-firstResponder` is `id (id, SEL)` on a window this crate made.
-    let responder = unsafe {
-        let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-            std::mem::transmute(objc::msg::entry());
-        f(window, sel)
-    };
+    let responder = unsafe { objc::msg_send!(window, sel; Id) };
     match responder == window || responder.is_null() {
         true => window::content_view_of(window),
         false => responder,
@@ -1815,6 +1928,7 @@ pub(crate) fn announce_key(object: Id) {
         true => MAIN.swap(object as usize, std::sync::atomic::Ordering::AcqRel) as Id,
         false => object,
     };
+    let _held = [object, key, main].map(objc::arc::Held::new);
     if key != object && !key.is_null() {
         post_for(key, window::DID_RESIGN_KEY);
     }
@@ -1838,6 +1952,7 @@ pub(crate) fn announce_main(object: Id) {
     if main == object {
         return;
     }
+    let _held = [object, main].map(objc::arc::Held::new);
     if !main.is_null() {
         post_for(main, window::DID_RESIGN_MAIN);
     }
@@ -1858,6 +1973,7 @@ pub(crate) fn forget(slot: &std::sync::atomic::AtomicUsize, object: Id) -> bool 
 /// `object` stops being key and main, whichever it was: focus left it, or it
 /// left the screen.
 pub(crate) fn announce_resign(object: Id) {
+    let _held = objc::arc::Held::new(object);
     resign_key(object);
     resign_main(object);
     forget(&RESIGNED_MAIN, object);
@@ -1891,15 +2007,13 @@ pub(crate) fn forget_announced(object: Id) {
 /// Send the window notification `name` about `object` to its delegate and to
 /// observers.
 pub(crate) fn post_for(object: Id, name: &str) {
+    let _held = objc::arc::Held::new(object);
     let delegate = window::delegate_of(object);
     if tracing() {
         eprintln!("rosemary: appkit: {name}: window {object:p}, delegate {delegate:p}");
     }
     if !delegate.is_null() {
         let selector = delegate_selector(name);
-        let notification = foundation::notification::make(name, object, std::ptr::null_mut());
-        // SAFETY: a window delegate method is
-        // `void (id, SEL, NSNotification *)`.
         let sel = objc::sel::get(selector);
         // SAFETY: null or a live object this runtime allocated.
         let method = unsafe { objc::object::class_of(delegate) }.and_then(|c| c.method(sel));
@@ -1913,12 +2027,14 @@ pub(crate) fn post_for(object: Id, name: &str) {
             );
         }
         if let Some(method) = method {
-            // SAFETY: the prototype above.
-            unsafe {
+            let info = std::ptr::null_mut();
+            // SAFETY: a window delegate method is
+            // `void (id, SEL, NSNotification *)`.
+            foundation::notification::sending(name, object, info, |notification| unsafe {
                 let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
                     std::mem::transmute(method.implementation());
                 f(delegate, sel, notification);
-            }
+            });
         }
     }
     foundation::notification::post(name, object, std::ptr::null_mut());
@@ -1957,6 +2073,7 @@ fn delegate_selector(name: &str) -> &'static str {
         "NSWindowWillMiniaturizeNotification" => "windowWillMiniaturize:",
         "NSWindowWillMoveNotification" => "windowWillMove:",
         "NSWindowDidChangeOcclusionStateNotification" => "windowDidChangeOcclusionState:",
+        "NSWindowDidUpdateNotification" => "windowDidUpdate:",
         other => objc::fail!("appkit::event: {other} has no delegate method in this table"),
     }
 }
@@ -1964,6 +2081,216 @@ fn delegate_selector(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing a dialog from its own key handler drops the view and the window
+    /// the key is still being delivered through.
+    #[test]
+    fn a_view_and_window_dropped_by_their_key_handler_live_until_the_pool_drains() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::bootstrap();
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        static FREED_IN_HANDLER: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn key_down(view: Id, _sel: Sel, _event: Id) {
+            // SAFETY: the view is in the window the test made.
+            let window = unsafe { crate::view::window_of(view) };
+            // SAFETY: `-setContentView:` is `void (id, SEL, id)`.
+            unsafe {
+                objc::msg_send!(
+                    window,
+                    objc::sel::get("setContentView:"),
+                    std::ptr::null_mut() => Id; ()
+                );
+            }
+            objc::arc::release(view);
+            objc::arc::release(window);
+            FREED_IN_HANDLER.store(FREED.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        unsafe extern "C" fn dealloc(object: Id, _sel: Sel) {
+            FREED.fetch_add(1, Ordering::SeqCst);
+            objc::arc::finalize(object);
+        }
+        let make = |superclass, name: &std::ffi::CStr| {
+            let class =
+                objc::class::allocate_pair(objc::class::lookup(superclass), name, 0).unwrap();
+            class.add_method(
+                objc::sel::get("dealloc"),
+                dealloc as objc::class::Imp,
+                c"v16@0:8",
+            );
+            class.add_method(
+                objc::sel::get("keyDown:"),
+                key_down as objc::class::Imp,
+                c"v24@0:8@16",
+            );
+            objc::class::register_pair(class);
+            objc::object::create_instance(class, 0)
+        };
+        let window = make(c"NSWindow", c"DroppedByKeyWindow");
+        let view = make(c"NSView", c"DroppedByKeyView");
+        let pool = objc::arc::pool_push();
+        // SAFETY: `-setContentView:` and `-makeFirstResponder:` take one object.
+        unsafe {
+            objc::msg_send!(window, objc::sel::get("setContentView:"), view => Id; ());
+            objc::msg_send!(window, objc::sel::get("makeFirstResponder:"), view => Id; u8);
+        }
+        objc::arc::pool_pop(pool);
+
+        let pool = objc::arc::pool_push();
+        let event = nsevent::make(Fields {
+            kind: kind::KEY_DOWN,
+            window,
+            ..Fields::default()
+        });
+        route(window, event);
+        assert_eq!(FREED_IN_HANDLER.load(Ordering::SeqCst), 0);
+        assert_eq!(FREED.load(Ordering::SeqCst), 0);
+        objc::arc::pool_pop(pool);
+        assert_eq!(FREED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_window_dropped_by_its_delegate_lives_until_observers_have_heard() {
+        use objc::sel::Sel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::bootstrap();
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        static FREED_WHEN_OBSERVED: AtomicUsize = AtomicUsize::new(usize::MAX);
+        unsafe extern "C" fn will_close(_delegate: Id, _sel: Sel, notification: Id) {
+            // SAFETY: `-object` is `id (id, SEL)`.
+            let window = unsafe { objc::msg_send!(notification, objc::sel::get("object"); Id) };
+            objc::arc::release(window);
+        }
+        unsafe extern "C" fn observed(_observer: Id, _sel: Sel, _notification: Id) {
+            FREED_WHEN_OBSERVED.store(FREED.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        unsafe extern "C" fn dealloc(object: Id, _sel: Sel) {
+            FREED.fetch_add(1, Ordering::SeqCst);
+            objc::arc::finalize(object);
+        }
+        let make = |superclass, name, methods: &[(&str, objc::class::Imp)]| {
+            let class =
+                objc::class::allocate_pair(objc::class::lookup(superclass), name, 0).unwrap();
+            for (selector, imp) in methods {
+                class.add_method(objc::sel::get(selector), *imp, c"v24@0:8@16");
+            }
+            objc::class::register_pair(class);
+            objc::object::create_instance(class, 0)
+        };
+        let window = make(
+            c"NSWindow",
+            c"DroppedByDelegateWindow",
+            &[("dealloc", dealloc as objc::class::Imp)],
+        );
+        let delegate = make(
+            c"NSObject",
+            c"DroppingDelegate",
+            &[
+                ("windowWillClose:", will_close as objc::class::Imp),
+                ("observed:", observed as objc::class::Imp),
+            ],
+        );
+        // SAFETY: the declared signatures.
+        unsafe {
+            objc::msg_send!(window, objc::sel::get("setDelegate:"), delegate => Id; ());
+            let center = objc::msg_send!(
+                objc::class::lookup(c"NSNotificationCenter").unwrap()
+                    as *const objc::class::Class as Id,
+                objc::sel::get("defaultCenter"); Id
+            );
+            let add: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute(objc::msg::entry());
+            add(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                delegate,
+                objc::sel::get("observed:"),
+                std::ptr::null_mut(),
+                window,
+            );
+            objc::msg_send!(window, objc::sel::get("close"); ());
+        }
+        assert_eq!(FREED_WHEN_OBSERVED.load(Ordering::SeqCst), 0);
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn one_mouse_move_reaches_every_tracking_area_owner_as_the_same_event() {
+        use foundation::geometry::{NSRect, NSSize};
+        use objc::sel::Sel;
+        crate::bootstrap();
+        static RECEIVED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn record(receiver: Id, _sel: Sel, event: Id) {
+            RECEIVED
+                .lock()
+                .unwrap()
+                .push((receiver as usize, event as usize));
+        }
+        let class =
+            objc::class::allocate_pair(objc::class::lookup(c"NSView"), c"MoveRecorder", 0).unwrap();
+        class.add_method(
+            objc::sel::get("mouseMoved:"),
+            record as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(class);
+        let rect = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 100.0,
+                height: 100.0,
+            },
+        };
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let [outer, inner] = [
+            objc::object::create_instance(class, 0),
+            objc::object::create_instance(class, 0),
+        ];
+        // SAFETY: objects this test allocated and the declared signatures.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let init_area: unsafe extern "C" fn(Id, Sel, NSRect, usize, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            for view in [outer, inner] {
+                crate::view::init_with_frame(view, objc::sel::get("initWithFrame:"), rect);
+                let area = objc::object::create_instance(
+                    objc::class::lookup(c"NSTrackingArea").unwrap(),
+                    0,
+                );
+                init_area(
+                    area,
+                    objc::sel::get("initWithRect:options:owner:userInfo:"),
+                    NSRect::default(),
+                    crate::cursor::tracking::MOUSE_MOVED
+                        | crate::cursor::tracking::ACTIVE_ALWAYS
+                        | crate::cursor::tracking::IN_VISIBLE_RECT,
+                    view,
+                    std::ptr::null_mut(),
+                );
+                send(view, objc::sel::get("addTrackingArea:"), area);
+                objc::arc::release(area);
+            }
+            send(window, objc::sel::get("setContentView:"), outer);
+            send(outer, objc::sel::get("addSubview:"), inner);
+        }
+        let event = nsevent::make(Fields {
+            kind: kind::MOUSE_MOVED,
+            window,
+            ..Fields::default()
+        });
+
+        window::TEST_POINTER.set(Some(NSPoint { x: 10.0, y: 10.0 }));
+        route(window, event);
+        window::TEST_POINTER.set(None);
+
+        assert_eq!(
+            *RECEIVED.lock().unwrap(),
+            vec![
+                (inner as usize, event as usize),
+                (outer as usize, event as usize)
+            ]
+        );
+    }
 
     #[test]
     fn a_press_keeps_its_drags_and_release_wherever_the_pointer_goes() {

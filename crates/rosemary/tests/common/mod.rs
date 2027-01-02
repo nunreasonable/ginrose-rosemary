@@ -13,34 +13,86 @@ fn fixture_dir() -> PathBuf {
 /// Whether this host can build x86_64 Mach-O binaries.
 pub fn can_build_x86_64() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let dir = fixture_dir();
-        let src = dir.join("probe.c");
-        if std::fs::write(&src, "int main(void){return 0;}").is_err() {
-            return false;
-        }
-        Command::new("cc")
-            .args(["-arch", "x86_64", "-o"])
-            .arg(dir.join("probe"))
-            .arg(&src)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    })
+    *OK.get_or_init(|| can_build("x86_64"))
+}
+
+/// Whether this host can build arm64 Mach-O binaries.
+pub fn can_build_arm64() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| can_build("arm64"))
+}
+
+fn can_build(arch: &str) -> bool {
+    compile_for(
+        arch,
+        &format!("probe_{arch}"),
+        "int main(void){return 0;}",
+        &[],
+    )
+    .is_some()
+}
+
+/// The fixture `name`, made by `build` the first time this process asks for it.
+/// Tests run at once, and one that rebuilt a fixture would take it from under
+/// another that is running it.
+fn build_once(
+    name: &str,
+    source: &str,
+    flags: &[&str],
+    build: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    struct Fixture {
+        recipe: (String, Vec<String>),
+        built: OnceLock<Option<String>>,
+    }
+    static FIXTURES: Mutex<Option<HashMap<String, Arc<Fixture>>>> = Mutex::new(None);
+
+    let recipe = (
+        source.to_string(),
+        flags.iter().map(|f| f.to_string()).collect(),
+    );
+    let fixture = FIXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default()
+        .entry(name.to_string())
+        .or_insert_with(|| {
+            Arc::new(Fixture {
+                recipe: recipe.clone(),
+                built: OnceLock::new(),
+            })
+        })
+        .clone();
+    assert!(fixture.recipe == recipe, "two fixtures are named {name}");
+    fixture.built.get_or_init(build).clone()
 }
 
 /// Compile `source` into an x86_64 Mach-O and return its path.
 pub fn build_x86_64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
-    if !can_build_x86_64() {
-        return None;
-    }
+    let flags = [&["-arch", "x86_64"], extra].concat();
+    build_once(name, source, &flags, || {
+        can_build_x86_64().then(|| compile_for("x86_64", name, source, extra))?
+    })
+}
+
+/// Compile `source` into an arm64 Mach-O and return its path.
+pub fn build_arm64(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    let flags = [&["-arch", "arm64"], extra].concat();
+    build_once(name, source, &flags, || {
+        can_build_arm64().then(|| compile_for("arm64", name, source, extra))?
+    })
+}
+
+fn compile_for(arch: &str, name: &str, source: &str, extra: &[&str]) -> Option<String> {
     let dir = fixture_dir();
     let src = dir.join(format!("{name}.c"));
     let out = dir.join(name);
     std::fs::write(&src, source).ok()?;
 
     let status = Command::new("cc")
-        .args(["-arch", "x86_64"])
+        .args(["-arch", arch])
         .args(extra)
         .arg("-o")
         .arg(&out)
@@ -74,6 +126,111 @@ pub fn hello() -> Option<String> {
         .get_or_init(|| build_x86_64("hello", HELLO_C, &[]))
         .clone()
 }
+
+/// Calls `step` until `shared[0]` is set, counting in `shared[1]`. `argv` is the
+/// host's `shared`, so a test can watch and stop a loop that never leaves linked code.
+pub const SPIN_C: &str = r#"
+long __attribute__((noinline)) step(long a) { return a + 1; }
+
+int main(int argc, char **argv) {
+    volatile long *shared = (volatile long *)argv;
+    while (!shared[0]) {
+        shared[1] = step(shared[1]);
+    }
+    return 0;
+}
+"#;
+
+pub fn spin_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("spin", SPIN_C, &["-O1"]))
+        .clone()
+}
+
+/// Loops that only the one signal sent during each ends: on memory, on a register alone,
+/// and through code too far away to be translated with them.
+pub const SIGNAL_LOOPS_C: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+/// Each goes around until its argument is zero.
+void spin(long turns);
+void spin_far(long turns);
+#ifdef __x86_64__
+__asm__(".globl _spin, _spin_far, _spin_back\n"
+        "_spin: testq %rdi, %rdi; jnz _spin; ret\n"
+        "_spin_far: testq %rdi, %rdi; jnz _spin_back; ret\n"
+        ".space 0x100000, 0xcc\n"
+        "_spin_back: jmp _spin_far\n");
+#else
+__asm__(".globl _spin, _spin_far, _spin_back\n"
+        ".p2align 2\n"
+        "_spin: cbnz x0, _spin\n ret\n"
+        "_spin_far: cbnz x0, 1f\n ret\n 1: b _spin_back\n"
+        ".space 0x100000\n"
+        "_spin_back: b _spin_far\n");
+#endif
+
+static volatile sig_atomic_t delivered;
+static volatile int edits;
+
+static void handler(int signo, siginfo_t *info, void *context) {
+    mcontext_t machine = ((ucontext_t *)context)->uc_mcontext;
+    delivered++;
+    if (!edits) return;
+#ifdef __x86_64__
+    machine->__ss.__rdi = 0;
+#else
+    machine->__ss.__x[0] = 0;
+#endif
+}
+
+static void *give_up(void *unused) {
+    sleep(10);
+    _exit(2);
+}
+
+static void *interrupt(void *looping) {
+    usleep(100000);
+    pthread_kill(looping, SIGUSR1);
+    return 0;
+}
+
+static void soon(void) {
+    pthread_t thread;
+    pthread_create(&thread, 0, interrupt, pthread_self());
+}
+
+int main(void) {
+    pthread_t thread;
+    struct sigaction action = {0};
+    setvbuf(stdout, 0, _IONBF, 0);
+    pthread_create(&thread, 0, give_up, 0);
+    action.sa_sigaction = handler;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &action, 0);
+
+    soon();
+    while (!delivered) {}
+    printf("memory %d\n", (int)delivered);
+
+    edits = 1;
+    soon();
+    spin(1);
+    printf("register %d\n", (int)delivered);
+
+    soon();
+    spin_far(1);
+    printf("far %d\n", (int)delivered);
+    return 0;
+}
+"#;
+
+pub const SIGNAL_LOOPS_EXPECTED: &str = "memory 1\nregister 2\nfar 3\n";
 
 pub const LINK_C: &str = r#"
 #include <stdio.h>
@@ -597,21 +754,116 @@ pub const LONGJMP_ACROSS_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 
-static jmp_buf env;
+static jmp_buf outer, middle;
+static int unsorted[4] = {5, 9, 1, 7};
 
-static int by_int(const void *a, const void *b) {
-    if (*(const int *)a == 9) longjmp(env, 5);
-    return 0;
+static int by_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static int leave(const void *a, const void *b) { (void)a, (void)b; longjmp(outer, 5); }
+static int leave_middle(const void *a, const void *b) { (void)a, (void)b; longjmp(middle, 6); }
+
+/* Another host frame, and then out of both or of the inner one alone. */
+static int nest(const void *a, const void *b) {
+    int v[2] = {2, 1};
+    if (setjmp(middle) == 0) qsort(v, 2, sizeof(int), leave_middle);
+    else qsort(v, 2, sizeof(int), leave);
+    return by_int(a, b);
 }
 
 int main(void) {
-    int v[4] = {5, 9, 1, 7};
-    if (setjmp(env) == 0) {
-        qsort(v, 4, sizeof(int), by_int);
-        printf("no jump\n");
-    } else {
-        printf("jumped out of the comparator\n");
+    /* More than callbacks may nest, so one still counted after its jump shows. */
+    volatile int jumps = 0;
+    for (volatile int i = 0; i < 200; i++) {
+        int *v = unsorted;
+        int came = setjmp(outer);
+        if (came == 0) {
+            qsort(v, 4, sizeof(int), i % 2 ? nest : leave);
+            printf("BUG: the sort returned\n");
+        }
+        jumps += came == 5;
     }
+    printf("jumped %d times\n", jumps);
+    int v[4] = {5, 9, 1, 7};
+    qsort(v, 4, sizeof(int), by_int);
+    printf("sorted %d %d %d %d\n", v[0], v[1], v[2], v[3]);
+    return 0;
+}
+"#;
+
+/// Handlers that leave the host call they interrupted, as a shell's `SIGINT` handler
+/// leaves the `read` of its prompt.
+pub const LONGJMP_FROM_HANDLER_C: &str = r#"
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static sigjmp_buf env;
+static volatile sig_atomic_t handled;
+
+static void leave(int sig) { siglongjmp(env, sig); }
+static void count(int sig) { (void)sig; handled++; }
+
+static pthread_t interrupted;
+
+static void *interrupt(void *arg) {
+    usleep(20000);
+    pthread_kill(interrupted, SIGALRM);
+    return arg;
+}
+
+static pthread_t interrupt_soon(void) {
+    pthread_t thread;
+    interrupted = pthread_self();
+    pthread_create(&thread, 0, interrupt, 0);
+    return thread;
+}
+
+static int blocked(int sig) {
+    sigset_t set;
+    sigprocmask(SIG_BLOCK, 0, &set);
+    return sigismember(&set, sig);
+}
+
+int main(void) {
+    struct sigaction action = {.sa_handler = leave, .sa_flags = SA_RESTART};
+    sigaction(SIGALRM, &action, 0);
+    sigaction(SIGUSR1, &action, 0);
+    static pthread_t thread;
+    int fds[2];
+    char byte;
+    pipe(fds);
+
+    /* Nothing is ever written, and the read would be restarted. */
+    for (volatile int i = 0; i < 3; i++) {
+        int came = sigsetjmp(env, 1);
+        if (came == 0) {
+            thread = interrupt_soon();
+            read(fds[0], &byte, 1);
+            printf("BUG: the read returned\n");
+        }
+        printf("left a read with %d, blocked %d\n", came == SIGALRM, blocked(SIGALRM));
+        pthread_join(thread, 0);
+    }
+
+    volatile int jumps = 0;
+    for (volatile int i = 0; i < 200; i++) {
+        if (sigsetjmp(env, 1) == 0) kill(getpid(), SIGUSR1);
+        else jumps++;
+    }
+    printf("jumped %d times\n", jumps);
+
+    /* Without a mask to restore, the handler's stays. */
+    if (sigsetjmp(env, 0) == 0) kill(getpid(), SIGUSR1);
+    printf("blocked %d\n", blocked(SIGUSR1));
+
+    /* A signal outside a call it may interrupt still waits for one that lets it in. */
+    signal(SIGALRM, count);
+    thread = interrupt_soon();
+    while (!handled) blocked(SIGALRM);
+    pthread_join(thread, 0);
+    write(fds[1], "x", 1);
+    printf("handled %d, read %zd\n", handled, read(fds[0], &byte, 1));
     return 0;
 }
 "#;
@@ -754,6 +1006,180 @@ pub fn objc_messages_fixture(name: &str, extra: &[&str]) -> Option<String> {
     build_x86_64(name, OBJC_MESSAGES_M, &flags)
 }
 
+/// Sends that are hot before what they mean changes, or that end in a jump.
+pub const OBJC_HOT_SENDS_M: &str = r#"
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define HOT 500
+
+typedef struct { double x, y; } Pair;
+typedef struct { long a, b, c, d; } Wide;
+
+static int initialized;
+
+static long replacement(id self, SEL _cmd) { return 100; }
+
+@interface Late : NSObject
++ (long)answer;
+@end
+@implementation Late
+/* Calls out while the send that caused it is still being resolved. */
++ (void)initialize {
+    initialized++;
+    class_addMethod(self, @selector(added), (IMP)replacement, "q@:");
+}
++ (long)answer { return 42 + initialized; }
+@end
+
+@interface A : NSObject
+- (long)value;
+- (long)other;
+- (double)scale:(double)d by:(float)f;
+- (Pair)pair;
+- (Wide)wide:(long)n;
+- (void)jump:(jmp_buf *)out;
+@end
+@implementation A
+- (long)value { return 1; }
+- (long)other { return 2; }
+- (double)scale:(double)d by:(float)f { return d * f; }
+- (Pair)pair { return (Pair){1.5, 2.5}; }
+- (Wide)wide:(long)n { return (Wide){n, n + 1, n + 2, n + 3}; }
+- (void)jump:(jmp_buf *)out { longjmp(*out, 7); }
+@end
+
+@interface B : A
+@end
+@implementation B
+- (long)value { return [super value] + 10; }
+@end
+
+@interface C : A
+@end
+@implementation C
+@end
+
+static long total(A *a) {
+    long sum = 0;
+    for (int i = 0; i < HOT; i++) sum += [a value];
+    return sum;
+}
+
+static int by_value(const void *l, const void *r) {
+    long a = [*(A *const *)l value], b = [*(A *const *)r value];
+    return a < b ? -1 : a > b;
+}
+
+static jmp_buf escape;
+static int calls;
+static int escapes(const void *l, const void *r) {
+    if (++calls == 20) [*(A *const *)l jump:&escape];
+    return by_value(l, r);
+}
+
+static atomic_int stop;
+static void *swizzles(void *arg) {
+    Method m = class_getInstanceMethod([C class], @selector(value));
+    IMP first = method_getImplementation(m);
+    for (int i = 0; i < 20000; i++) method_setImplementation(m, i & 1 ? first : (IMP)replacement);
+    method_setImplementation(m, first);
+    atomic_store(&stop, 1);
+    return NULL;
+}
+static void *sends(void *arg) {
+    long wrong = 0;
+    do {
+        for (int i = 0; i < HOT; i++) {
+            long v = [(A *)arg value];
+            wrong += v != 1 && v != 100;
+        }
+    } while (!atomic_load(&stop));
+    return (void *)wrong;
+}
+
+int main(void) {
+    @autoreleasepool {
+        long sum = 0;
+        for (int i = 0; i < HOT; i++) sum += [Late answer];
+        printf("initialize %d %ld\n", initialized, sum);
+
+        A *a = [A new], *b = [B new], *c = [C new];
+        printf("hot %ld %ld %ld\n", total(a), total(b), total(c));
+
+        class_addMethod([C class], @selector(value), (IMP)replacement, "q@:");
+        printf("added %ld %ld %ld\n", total(a), total(b), total(c));
+        Method value = class_getInstanceMethod([A class], @selector(value));
+        method_exchangeImplementations(value, class_getInstanceMethod([A class], @selector(other)));
+        printf("exchanged %ld %ld %ld\n", total(a), total(b), [a other]);
+        method_setImplementation(value, (IMP)replacement);
+        printf("replaced %ld %ld\n", total(a), total(b));
+        object_setClass(c, [B class]);
+        printf("isa %ld\n", total(c));
+
+        double scaled = 0;
+        Pair pairs = {0, 0};
+        Wide wide = {0};
+        A *nothing = nil;
+        for (int i = 0; i < HOT; i++) {
+            scaled += [a scale:i by:0.5f];
+            Pair p = [a pair];
+            pairs.x += p.x, pairs.y += p.y;
+            Wide w = [a wide:i];
+            wide.a += w.a, wide.d += w.d;
+            Pair none = [nothing pair];
+            scaled += [nothing scale:3 by:3] + none.x + none.y;
+            sum += [nothing value];
+        }
+        printf("values %g %g %g %ld %ld %ld\n", scaled, pairs.x, pairs.y, wide.a, wide.d, sum);
+
+        long equal = 0;
+        NSObject *plain = [NSObject new];
+        for (int i = 0; i < HOT; i++) {
+            equal += [plain isEqual:plain] + [plain isKindOfClass:[A class]];
+            equal += [a class] == [A class] && [a superclass] == [NSObject class];
+            [plain retain], [plain release];
+        }
+        printf("host %ld %lu\n", equal, (unsigned long)[plain retainCount]);
+
+        A *list[64];
+        for (int i = 0; i < 64; i++) list[i] = i % 3 ? a : b;
+        int landed = setjmp(escape);
+        if (!landed) qsort(list, 64, sizeof *list, escapes);
+        printf("landed %d after %d\n", landed, calls);
+        for (int i = 0; i < 64; i++) list[i] = i % 3 ? b : a;
+        qsort(list, 64, sizeof *list, by_value);
+        printf("sorted %ld %ld\n", [list[0] value], [list[63] value]);
+
+        A *shared = [C new];
+        method_setImplementation(class_getInstanceMethod([C class], @selector(value)), (IMP)replacement);
+        pthread_t writer, readers[3];
+        for (int i = 0; i < 3; i++) pthread_create(&readers[i], NULL, sends, shared);
+        pthread_create(&writer, NULL, swizzles, NULL);
+        long wrong = 0;
+        for (int i = 0; i < 3; i++) {
+            void *n;
+            pthread_join(readers[i], &n);
+            wrong += (long)n;
+        }
+        pthread_join(writer, NULL);
+        printf("raced %ld %ld\n", wrong, [shared value]);
+    }
+    return 0;
+}
+"#;
+
+pub const OBJC_HOT_SENDS_FLAGS: &[&str] = &["-x", "objective-c", "-framework", "Foundation"];
+
+pub fn objc_hot_sends_fixture() -> Option<String> {
+    build_x86_64("objc_hot_sends", OBJC_HOT_SENDS_M, OBJC_HOT_SENDS_FLAGS)
+}
+
 pub const OBJC_HOST_AGGREGATE_M: &str = r#"
 #import <Foundation/Foundation.h>
 
@@ -891,6 +1317,46 @@ pub fn objc_guest_union_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| build_objc("objc_guest_union", OBJC_GUEST_UNION_M))
+        .clone()
+}
+
+/// A guest that asks the runtime for host `IMP`s and calls them directly, as
+/// Unity's Metal backend does with `-methodForSelector:`.
+pub const OBJC_HOST_IMP_M: &str = r#"
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <stdio.h>
+
+int main(void) {
+    NSMutableString *s = [NSMutableString string];
+    void (*append)(id, SEL, NSString *) =
+        (void *)[s methodForSelector:@selector(appendString:)];
+    append(s, @selector(appendString:), @"abc");
+    append(s, @selector(appendString:), @"def");
+
+    NSUInteger (*length)(id, SEL) =
+        (void *)[NSString instanceMethodForSelector:@selector(length)];
+    printf("%s %lu\n", s.UTF8String, (unsigned long)length(s, @selector(length)));
+
+    unichar (*at)(id, SEL, NSUInteger) =
+        (void *)class_getMethodImplementation([s class], @selector(characterAtIndex:));
+    printf("char %c\n", (char)at(s, @selector(characterAtIndex:), 4));
+
+    /* MEMORY-class return: the hidden pointer comes first. */
+    NSValue *v = [NSValue valueWithRect:NSMakeRect(1.5, 2.5, 3.5, 4.5)];
+    Method m = class_getInstanceMethod([v class], @selector(rectValue));
+    NSRect (*rect)(id, SEL) = (void *)method_getImplementation(m);
+    NSRect r = rect(v, @selector(rectValue));
+    printf("rect %.1f %.1f %.1f %.1f\n", r.origin.x, r.origin.y, r.size.width, r.size.height);
+    return 0;
+}
+"#;
+
+/// Build [`OBJC_HOST_IMP_M`], or `None` if this host cannot.
+pub fn objc_host_imp_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_objc("objc_host_imp", OBJC_HOST_IMP_M))
         .clone()
 }
 
@@ -1058,7 +1524,7 @@ struct AB : A, B { };
 static void uncaught() { Trace t{"uncaught"}; throw Boom{1}; }
 
 static int compare(const void *a, const void *b) {
-    if (*(const int *)a == 9) throw Boom{2};
+    if (*(const int *)a == 9 || *(const int *)b == 9) throw Boom{2};
     return 0;
 }
 
@@ -1149,8 +1615,8 @@ int main(void) {
     sa.sa_sigaction = detailed;
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
-    sigaction(SIGUSR1, &sa, 0);
-    raise(SIGUSR1);
+    sigaction(SIGFPE, &sa, 0);
+    raise(SIGFPE);
     printf("done\n");
     return 0;
 }
@@ -1161,6 +1627,228 @@ pub fn siginfo_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| build_x86_64("siginfo", SIGINFO_C, &[]))
+        .clone()
+}
+
+/// Handlers for the signals `ud2`, `int3` and a bad divide raise: what they are told, what they can
+/// change, and leaving one with `siglongjmp`.
+pub const TRAP_C: &str = r#"
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/ucontext.h>
+
+extern char ud2_at[], int3_at[], zero_at[], overflow_at[], again_at[];
+static char *at;
+static int skip;
+static char alt[65536];
+static sigjmp_buf out;
+
+static int blocked(int sig) {
+    sigset_t now;
+    sigprocmask(0, 0, &now);
+    return sigismember(&now, sig);
+}
+static void fixup(int sig, siginfo_t *info, void *raw) {
+    ucontext_t *uc = raw;
+    _STRUCT_MCONTEXT64 *mc = uc->uc_mcontext;
+    char here;
+    printf("signal %d %d code %d addr %ld rip %ld trapno %d\n", sig, info->si_signo, info->si_code,
+           (long)((char *)info->si_addr - at), (long)((char *)mc->__ss.__rip - at),
+           mc->__es.__trapno);
+    printf("rbx %llx r12 %llx xmm7 %x carry %d on_alt %d masked %d blocked %d\n", mc->__ss.__rbx,
+           mc->__ss.__r12, *(unsigned *)&mc->__fs.__fpu_xmm7, (int)mc->__ss.__rflags & 1,
+           &here >= alt && &here < alt + sizeof alt, sigismember(&uc->uc_sigmask, sig),
+           blocked(sig));
+    __asm__ volatile("pxor %%xmm7, %%xmm7" ::: "xmm7");
+    mc->__ss.__rbx = 0x77;
+    mc->__ss.__rip += skip;
+}
+static void leave(int sig) { siglongjmp(out, sig); }
+
+#define TRAP(label, insn) ({ \
+    unsigned long long rbx, xmm7; \
+    __asm__ volatile("mov $0x22, %%rbx\n mov $0x44, %%r12\n movd %%ebx, %%xmm7\n" \
+        " movabs $0x8000000000000000, %%rax\n mov $-1, %%rdx\n mov $-1, %%rsi\n" \
+        " xor %%ecx, %%ecx\n stc\n" \
+        " .globl _" label "\n_" label ": " insn "\n mov %%rbx, %0\n movq %%xmm7, %1\n" \
+        : "=r"(rbx), "=r"(xmm7) :: "rax", "rbx", "rcx", "rdx", "rsi", "r12", "xmm7", \
+          "cc", "memory"); \
+    printf("after: rbx %llx xmm7 %llx\n", rbx, xmm7); })
+
+static void trips(const char *name, int save) {
+    for (volatile int i = 0; i < 3; i++)
+        if (!sigsetjmp(out, save)) __asm__ volatile("ud2");
+    printf("%s: left blocked %d\n", name, blocked(SIGILL));
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
+    sigaltstack(&ss, 0);
+
+    struct sigaction sa = { 0 }, old;
+    sa.sa_sigaction = fixup;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGILL, &sa, 0);
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTRAP, &sa, 0);
+    for (int i = 0; i < 2; i++) {
+        sigaction(SIGILL, 0, &old);
+        printf("queried is mine %d flags %x\n", old.sa_sigaction == fixup, old.sa_flags);
+    }
+
+    at = ud2_at, skip = 2;
+    TRAP("ud2_at", "ud2");
+    at = int3_at, skip = 0;
+    TRAP("int3_at", "int3");
+
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGFPE, &sa, 0);
+    at = zero_at, skip = 2;
+    TRAP("zero_at", "divl %%ecx");
+    sigaction(SIGFPE, &sa, 0);
+    at = overflow_at, skip = 3;
+    TRAP("overflow_at", "idivq %%rsi");
+    /* Darwin never resets this one. */
+    sigaction(SIGILL, &sa, 0);
+    at = again_at, skip = 2;
+    TRAP("again_at", "ud2");
+    sigaction(SIGILL, 0, &old);
+    printf("reset %d\n", old.sa_handler == SIG_DFL);
+
+    printf("previous is mine %d\n", signal(SIGILL, leave) == (void (*)(int))fixup);
+    trips("saving the mask", 1);
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, 0);
+    jmp_buf here;
+    if (!setjmp(here)) { sigprocmask(SIG_UNBLOCK, &set, 0); longjmp(here, 1); }
+    printf("setjmp: blocked %d\n", blocked(SIGUSR2));
+    if (!_setjmp(here)) { sigprocmask(SIG_UNBLOCK, &set, 0); _longjmp(here, 1); }
+    printf("_setjmp: blocked %d\n", blocked(SIGUSR2));
+    return 0;
+}
+"#;
+
+/// Build [`TRAP_C`], or `None` if this host cannot.
+pub fn trap_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("trap", TRAP_C, &["-O1"]))
+        .clone()
+}
+
+/// `SA_SIGINFO` handlers on an alternate stack, over a blocked call and a running
+/// loop, and one that edits the registers and the mask it returns to.
+pub const ASYNC_SIGINFO_C: &str = r#"
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+
+static volatile int handled, spinning, stop;
+static volatile unsigned long long seen_rsp;
+static char *volatile alt;
+static volatile int on_alt, code, number;
+
+static void note(int sig, siginfo_t *info, void *raw) {
+    ucontext_t *uc = raw;
+    char here;
+    number = sig;
+    code = info->si_signo;
+    seen_rsp = uc->uc_mcontext->__ss.__rsp;
+    on_alt = alt && &here > alt && &here < alt + SIGSTKSZ;
+    handled++;
+}
+static void edit(int sig, siginfo_t *info, void *raw) {
+    ((ucontext_t *)raw)->uc_mcontext->__ss.__rbx = 42;
+    sigaddset(&((ucontext_t *)raw)->uc_sigmask, SIGUSR2);
+}
+static void install(int sig, void (*h)(int, siginfo_t *, void *), int flags) {
+    struct sigaction sa = { 0 };
+    sa.sa_sigaction = h;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | flags;
+    sigaction(sig, &sa, 0);
+}
+
+static int fds[2];
+static void *reader(void *arg) {
+    stack_t ss = { .ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ };
+    char c = 0;
+    sigaltstack(&ss, 0);
+    alt = ss.ss_sp;
+    *(void **)arg = &c;
+    long n = read(fds[0], &c, 1);
+    printf("read %ld %c\n", n, c);
+    return 0;
+}
+static void *spinner(void *arg) {
+    while (!stop) { spinning = 1; sched_yield(); }
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    install(SIGUSR1, note, SA_ONSTACK);
+    struct sigaction old;
+    sigaction(SIGUSR1, 0, &old);
+    printf("oldact %d flags %x\n", old.sa_sigaction == note, old.sa_flags);
+
+    pipe(fds);
+    pthread_t t;
+    void *volatile frame = 0;
+    pthread_create(&t, 0, reader, (void *)&frame);
+    while (!frame || !alt) usleep(1000);
+    usleep(50000);
+    pthread_kill(t, SIGUSR1);
+    for (int i = 0; i < 2000 && !handled; i++) usleep(1000);
+    long apart = (long)((char *)frame - (char *)seen_rsp);
+    printf("blocked: handled %d signal %d %d on_alt %d near %d\n", handled, number, code, on_alt,
+           apart > -4096 && apart < 4096);
+    write(fds[1], "x", 1);
+    pthread_join(t, 0);
+
+    handled = 0;
+    pthread_create(&t, 0, spinner, 0);
+    while (!spinning) usleep(1000);
+    for (int round = 1; round <= 100; round++) {
+        pthread_kill(t, SIGUSR1);
+        for (int i = 0; i < 2000 && handled < round; i++) usleep(1000);
+        if (handled != round) { printf("lost one at %d: %d\n", round, handled); break; }
+    }
+    stop = 1;
+    pthread_join(t, 0);
+    printf("running: handled %d\n", handled);
+
+    install(SIGUSR2, edit, 0);
+    unsigned long long rbx;
+    long pid = getpid(), sig = SIGUSR2;
+    /* `kill`, unlike `raise`, leaves rbx alone between the caller and the system call. */
+    __asm__ volatile("movq $1, %%rbx\n call _kill\n movq %%rbx, %0"
+                     : "=r"(rbx), "+D"(pid), "+S"(sig) :
+                     : "rbx", "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+    sigset_t now;
+    sigprocmask(0, 0, &now);
+    printf("edited rbx %llu, left blocked %d\n", rbx, sigismember(&now, SIGUSR2));
+
+    void (*saved)(int) = signal(SIGUSR1, SIG_IGN);
+    printf("signal returned guest handler %d\n", saved == (void (*)(int))note);
+    return 0;
+}
+"#;
+
+/// Build [`ASYNC_SIGINFO_C`], or `None` if this host cannot.
+pub fn async_siginfo_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("async_siginfo", ASYNC_SIGINFO_C, &["-O1"]))
         .clone()
 }
 
@@ -1569,6 +2257,104 @@ pub fn syscall_fixture() -> Option<String> {
         .clone()
 }
 
+pub const TRANSLATED_SYSCALL_C: &str = r#"
+#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(void) {
+    long pid, err;
+    unsigned char pid_cf, err_cf;
+    errno = 77;
+    // CF set going in, so a success has to clear it.
+    __asm__ volatile("stc\n\tsyscall\n\tsetc %1"
+                     : "=a"(pid), "=r"(pid_cf) : "a"(0x2000014L)
+                     : "rcx", "rdx", "r11", "memory", "cc");
+    // close(-1)
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "=a"(err), "=r"(err_cf) : "a"(0x2000006L), "D"(-1L)
+                     : "rcx", "rdx", "r11", "memory", "cc");
+    int seen = errno;
+    printf("getpid %d cf %d close %ld cf %d errno %d\n", pid == getpid(), pid_cf, err, err_cf, seen);
+    return 0;
+}
+"#;
+
+/// Build [`TRANSLATED_SYSCALL_C`], or `None` if this host cannot.
+pub fn translated_syscall_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_translated_syscall", TRANSLATED_SYSCALL_C, &[]))
+        .clone()
+}
+
+pub const SET_LDT_C: &str = r#"
+#include <architecture/i386/table.h>
+#include <errno.h>
+#include <i386/user_ldt.h>
+#include <stdio.h>
+
+int main(void) {
+    union ldt_entry entry = {0};
+    errno = 0;
+    int ret = i386_set_ldt(LDT_AUTO_ALLOC, &entry, 1);
+    int seen = errno;
+    long raw;
+    unsigned char raw_cf;
+    // i386_set_ldt64, the machdep trap libsystem_kernel's wrapper issues.
+    __asm__ volatile("syscall\n\tsetc %1"
+                     : "=a"(raw), "=r"(raw_cf)
+                     : "a"(0x3000005L), "D"((long)LDT_AUTO_ALLOC), "S"(&entry), "d"(1L)
+                     : "rcx", "r11", "memory", "cc");
+    printf("call %d errno %d raw %ld cf %d\n", ret, seen, raw, raw_cf);
+    return 0;
+}
+"#;
+
+/// Build [`SET_LDT_C`], or `None` if this host cannot.
+pub fn set_ldt_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_set_ldt", SET_LDT_C, &[]))
+        .clone()
+}
+
+pub const RDTSC_C: &str = r#"
+#include <mach/mach_time.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <unistd.h>
+
+static uint64_t rdtsc(int *zero_extended) {
+    uint64_t lo, hi;
+    // All ones going in, so the upper halves have to be written.
+    __asm__ volatile("movq $-1, %%rax\n\tmovq $-1, %%rdx\n\trdtsc" : "=a"(lo), "=d"(hi));
+    *zero_extended = (lo >> 32) == 0 && (hi >> 32) == 0;
+    return hi << 32 | lo;
+}
+
+int main(void) {
+    int z0, z1;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t t0 = rdtsc(&z0), m0 = mach_absolute_time();
+    usleep(50000);
+    uint64_t t1 = rdtsc(&z1), m1 = mach_absolute_time();
+    double nanos = (double)(m1 - m0) * tb.numer / tb.denom;
+    double ratio = (double)(t1 - t0) / nanos;
+    printf("zero-extended %d advances %d nanoseconds %d\n", z0 && z1, t1 > t0, ratio > 0.9 && ratio < 1.1);
+    return 0;
+}
+"#;
+
+/// Build [`RDTSC_C`], or `None` if this host cannot.
+pub fn rdtsc_fixture() -> Option<String> {
+    static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| build_x86_64("guest_rdtsc", RDTSC_C, &[]))
+        .clone()
+}
+
 /// Build [`FAULT_C`], or `None` if this host cannot.
 pub fn fault_fixture() -> Option<String> {
     static BUILT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -1665,11 +2451,22 @@ pub fn tls_fixture() -> Option<String> {
         .clone()
 }
 
+/// Whether this host runs a slice of its own architecture without translating it.
+/// Windows' calling convention is not the one an x86-64 slice is compiled for.
+pub const HAS_NATIVE_BACKEND: bool = cfg!(not(windows));
+
 pub fn build_native(name: &str, source: &str) -> Option<String> {
     build_native_with(name, source, &[])
 }
 
 pub fn build_native_with(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    build_once(name, source, extra, || compile_native(name, source, extra))
+}
+
+fn compile_native(name: &str, source: &str, extra: &[&str]) -> Option<String> {
+    if !HAS_NATIVE_BACKEND {
+        return None;
+    }
     let dir = fixture_dir();
     let src = dir.join(format!("{name}.c"));
     let out = dir.join(name);
@@ -1700,6 +2497,10 @@ pub fn run_native(path: &str) -> Option<(Option<i32>, String)> {
 
 /// [`run_native`], with arguments - for a fixture that selects a case by one.
 pub fn run_native_with(path: &str, args: &[&str]) -> Option<(Option<i32>, String)> {
+    // Wine on a Mac starts one and then waits for it forever.
+    if cfg!(windows) {
+        return None;
+    }
     let out = Command::new(path).args(args).output().ok()?;
     out.status.code().is_some().then(|| {
         (
@@ -2010,6 +2811,16 @@ pub fn run_guest_env(
     )
 }
 
+/// `path` as a guest without a prefix spells it.
+pub fn guest_spelling(path: &std::path::Path) -> String {
+    let path = libc::os::fs::absolute(path).expect("an absolute path");
+    prefix::ns::mount::Table::unrooted()
+        .to_guest(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub fn driver() -> &'static str {
     env!("CARGO_BIN_EXE_rosemary")
 }
@@ -2023,6 +2834,17 @@ pub fn test_prefix() -> String {
         .join(format!("rosemary-test-prefix-{name}"))
         .to_string_lossy()
         .into_owned()
+}
+
+/// A prefix whose Darwin base is `arch`'s, for a guest that needs an image out
+/// of it, or `None` where that base is not cached: a test does not download one.
+pub fn prefix_with_base(arch: &str) -> Option<String> {
+    let directory = format!("{}-{arch}", test_prefix());
+    let created = driver_command()
+        .args(["prefix", "create", &directory, "--arch", arch])
+        .output()
+        .expect("running the driver");
+    created.status.success().then_some(directory)
 }
 
 /// [`Command`] for the driver, isolated from this user's prefix.
@@ -2052,7 +2874,12 @@ pub fn run_guest_with(flags: &[&str], path: &str, args: &[&str]) -> (Option<i32>
     )
 }
 
+/// Whether `path` is one of a Mac's own programs, which this host can run.
 pub fn host_macho(path: &str) -> bool {
+    // Wine shows a Mac's files and starts its programs, and never sees them end.
+    if cfg!(windows) {
+        return false;
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };

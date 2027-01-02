@@ -18,16 +18,6 @@ pub const BACKGROUND_ENV: &str = "ROSEMARY_AOT_BACKGROUND";
 /// How long a background build may run before it writes what it has.
 const BACKGROUND_DEADLINE_SECONDS: &str = "600";
 
-/// The lowest scheduling priority, which `nice` spells 19.
-const BACKGROUND_NICE: libc::c_int = 19;
-
-/// `setpriority`'s target for Darwin's process-wide background policy.
-#[cfg(target_os = "macos")]
-const PRIO_DARWIN_PROCESS: libc::c_int = 4;
-/// The background band: efficiency cores only, with throttled I/O.
-#[cfg(target_os = "macos")]
-const PRIO_DARWIN_BG: libc::c_int = 0x1000;
-
 /// Whether this run may start a background build.
 fn enabled() -> bool {
     !matches!(
@@ -77,15 +67,17 @@ pub fn if_stale<M: Regions>(program: &Program<M>, executable: &str) {
     let Ok(rosemary) = std::env::current_exe() else {
         return;
     };
-    let started = Command::new(rosemary)
+    let emulation = darwin::spawn::Emulation::new(crate::guest::arch(), true);
+    let mut command = Command::new(rosemary);
+    command
         .args(["aot", "--detach", "--refresh", "--deadline"])
         .arg(BACKGROUND_DEADLINE_SECONDS)
+        .arg(format!("--emulated={}", emulation.name()))
         .arg(executable)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if let Err(e) = started {
+        .stderr(Stdio::null());
+    if let Err(e) = starnix::process::start_detached(&mut command) {
         eprintln!("rosemary: could not start a background code cache build: {e}");
     }
 }
@@ -95,21 +87,7 @@ pub fn if_stale<M: Regions>(program: &Program<M>, executable: &str) {
 ///
 /// Returns in the grandchild only.
 pub fn detach() -> std::io::Result<()> {
-    // SAFETY: called before this process starts a thread.
-    match unsafe { libc::fork() } {
-        -1 => return Err(std::io::Error::last_os_error()),
-        // SAFETY: the parent has nothing to flush or unwind.
-        0 => {}
-        _ => unsafe { libc::_exit(0) },
-    }
-    // SAFETY: plain system calls on this process.
-    unsafe {
-        libc::setsid();
-        libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE);
-        // Where the system has a background band, the build runs in it, as a
-        // translation daemon would, rather than competing with the run it serves.
-        #[cfg(target_os = "macos")]
-        libc::setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG);
-    }
+    starnix::process::detach()?;
+    let _ = starnix::process::set_background(true);
     Ok(())
 }

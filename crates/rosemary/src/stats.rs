@@ -55,6 +55,7 @@ counters! {
     ENTRIES, WINDOW_MISSES, TAIL_IMPORTS, LINKED,
     DISPATCHES, DISPATCH_HITS, DISPATCH_EVICTIONS,
     PUBLISHES, PUBLISHED_ROWS, RELINKS,
+    MATCHED_RETURNS, MISSED_RETURNS,
     FRAMES,
 }
 
@@ -71,6 +72,42 @@ pub fn record_frame() {
 /// Frames presented since the process started. Never rewinds.
 pub fn frames() -> u64 {
     FRAMES.load(Relaxed)
+}
+
+/// `ROSEMARY_FPS=<seconds>`: print the frame rate that often. Unlike
+/// `ROSEMARY_PROFILE`, it never suspends a thread, so it also works where
+/// suspending one can stall the process (under `rosemary-hv`).
+pub fn start_fps_reporter() {
+    let Some(secs) = std::env::var("ROSEMARY_FPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let (mut last, mut at) = (frames(), Instant::now());
+        loop {
+            std::thread::sleep(Duration::from_secs(secs));
+            let (now, now_at) = (frames(), Instant::now());
+            let elapsed = now_at.duration_since(at).as_secs_f64();
+            eprintln!(
+                "rosemary: fps {:.1} ({} frame(s) in {elapsed:.1}s)",
+                (now - last) as f64 / elapsed,
+                now - last
+            );
+            (last, at) = (now, now_at);
+        }
+    });
+}
+
+/// Add what a finished entry's regions counted; see `SideStackConfig::count_returns`.
+pub fn record_returns(ctx: &dyn crate::guest::GuestContext) {
+    if enabled() {
+        let (matched, missed) = ctx.predicted_returns();
+        MATCHED_RETURNS.fetch_add(matched, Relaxed);
+        MISSED_RETURNS.fetch_add(missed, Relaxed);
+    }
 }
 
 pub fn record_relink() {
@@ -133,6 +170,8 @@ pub enum Exit {
     /// The translation declined to serve the PC - a region cut mid-instruction, or an
     /// entry point its dispatch was never offered. See [`record_tail_exit`].
     RegionTail,
+    /// The region was replaced by an upgrade; see [`crate::jit::tiered`].
+    Superseded,
     /// A tail `jmp` through a register or a memory operand.
     IndirectJump,
     /// Any other transfer out of the region.
@@ -149,7 +188,7 @@ pub enum Exit {
 
 impl Exit {
     /// Every arm, in report order.
-    const ALL: [Exit; 13] = [
+    const ALL: [Exit; 14] = [
         Exit::Return,
         Exit::ReturnOut,
         Exit::DirectJump,
@@ -157,6 +196,7 @@ impl Exit {
         Exit::Fallthrough,
         Exit::DirectCall,
         Exit::RegionTail,
+        Exit::Superseded,
         Exit::IndirectJump,
         Exit::OtherJump,
         Exit::Import,
@@ -196,6 +236,7 @@ impl Exit {
             Exit::Fallthrough => "fallthrough",
             Exit::DirectCall => "direct call",
             Exit::RegionTail => "region tail",
+            Exit::Superseded => "superseded",
             Exit::IndirectJump => "indirect jmp",
             Exit::OtherJump => "other jump",
             Exit::Import => "import call",
@@ -399,6 +440,16 @@ pub fn report() {
         BYTES.load(Relaxed),
         instructions as f64 / regions as f64,
     );
+    eprintln!(
+        "rosemary: stats  memory model {}",
+        if crate::jit::hardware_total_store_order() {
+            "total store order in hardware, no fences"
+        } else if crate::jit::total_store_order() {
+            "total store order by fences"
+        } else {
+            "host order, no fences"
+        }
+    );
     let mib = |c: &AtomicU64| c.load(Relaxed) as f64 / (1024.0 * 1024.0);
     eprintln!(
         "rosemary: stats  code {:.1} MiB compiled, {} region(s) and {:.1} MiB from the code cache",
@@ -453,6 +504,15 @@ pub fn report() {
             100.0 * hits as f64 / dispatches as f64,
             DISPATCH_EVICTIONS.load(Relaxed),
             100.0 * DISPATCH_EVICTIONS.load(Relaxed) as f64 / (dispatches - hits).max(1) as f64,
+        );
+    }
+    let matched = MATCHED_RETURNS.load(Relaxed);
+    let returns = matched + MISSED_RETURNS.load(Relaxed);
+    if returns > 0 {
+        eprintln!(
+            "rosemary: stats  {returns} return(s) popped the side stack, {:.2}% matching, \
+             in the entries that finished",
+            100.0 * matched as f64 / returns as f64,
         );
     }
     let relinks = RELINKS.load(Relaxed);

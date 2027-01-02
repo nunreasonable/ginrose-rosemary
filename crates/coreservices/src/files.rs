@@ -168,6 +168,8 @@ fn folder(kind: u32) -> Option<&'static str> {
         b"pubb" => "Public",
         b"temp" => "",
         b"cusr" => "",
+        // kRootFolderType: the root of the volume the domain is on.
+        b"root" => "",
         _ => return None,
     })
 }
@@ -195,6 +197,7 @@ pub unsafe extern "C" fn FSFindFolder(
     // Apple's is per-user and per-boot, and the guest's is `/tmp`.
     let guest = match &kind.to_be_bytes() {
         b"temp" => "/tmp".to_string(),
+        _ if relative.is_empty() && root.is_empty() => "/".to_string(),
         _ if relative.is_empty() => root,
         _ => format!("{root}/{relative}"),
     };
@@ -218,6 +221,47 @@ pub unsafe extern "C" fn FSFindFolder(
     NO_ERR as i16
 }
 
+/// `OSErr FindFolder(FSVolumeRefNum vRefNum, OSType folderType, Boolean
+/// createFolder, FSVolumeRefNum *foundVRefNum, SInt32 *foundDirID)`
+///
+/// [`FSFindFolder`]'s folder, named the way `FSGetCatalogInfo` names it: by
+/// its volume and its node ID.
+///
+/// # Safety
+///
+/// `found_volume` and `found_directory` are null or writable.
+pub unsafe extern "C" fn FindFolder(
+    volume: i16,
+    kind: u32,
+    create: u8,
+    found_volume: *mut i16,
+    found_directory: *mut i32,
+) -> i16 {
+    use libc::os::fs::MetadataExt;
+    let mut reference = [0_u8; FS_REF_BYTES];
+    // SAFETY: storage for a whole `FSRef`.
+    let status = unsafe { FSFindFolder(volume, kind, create, reference.as_mut_ptr().cast()) };
+    if status != NO_ERR as i16 {
+        return status;
+    }
+    // SAFETY: the reference just stored.
+    let Some(path) = (unsafe { load(reference.as_ptr().cast()) }) else {
+        return FNF_ERR as i16;
+    };
+    let Ok(metadata) = libc::os::fs::metadata(&path) else {
+        return DIR_NF_ERR as i16;
+    };
+    if !found_volume.is_null() {
+        // SAFETY: the caller states it is writable.
+        unsafe { *found_volume = volume_of(metadata.dev(), &path) };
+    }
+    if !found_directory.is_null() {
+        // SAFETY: the caller states it is writable.
+        unsafe { *found_directory = metadata.ino() as i32 };
+    }
+    NO_ERR as i16
+}
+
 /// `OSStatus FSPathMakeRef(const UInt8 *path, FSRef *ref, Boolean *isDirectory)`
 ///
 /// # Safety
@@ -238,7 +282,7 @@ pub unsafe extern "C" fn FSPathMakeRef(
         return PARAM_ERR;
     };
     let path = prefix::ns::host_path(text);
-    let directory = match std::fs::metadata(&path) {
+    let directory = match libc::os::fs::metadata(&path) {
         Ok(metadata) => metadata.is_dir(),
         Err(_) if darwin::images::virtual_directory(text) => true,
         Err(_) => return FNF_ERR,
@@ -422,10 +466,62 @@ pub unsafe extern "C" fn FSCreateFileUnicode(
     NO_ERR
 }
 
+/// The kind Finder shows for the item at `path`.
+///
+/// FIXME (ACCURACY): a type without a description here, or only an application
+/// declares, is a "Document".
+fn kind_of(path: &std::path::Path, metadata: &libc::os::fs::Metadata) -> String {
+    use libc::os::fs::MetadataExt;
+    let extension = path.extension().and_then(|e| e.to_str());
+    if metadata.is_dir() {
+        return match extension {
+            Some("app") => "Application",
+            _ => "Folder",
+        }
+        .to_string();
+    }
+    let described = extension
+        .and_then(|e| crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, e))
+        .and_then(|id| crate::uti::description_of(&id));
+    match described {
+        Some(text) => text.to_string(),
+        None if extension.is_none() && metadata.mode() & 0o111 != 0 => {
+            "Unix Executable File".to_string()
+        }
+        None => "Document".to_string(),
+    }
+}
+
+/// `OSStatus LSCopyKindStringForRef(const FSRef *, CFStringRef *kind)`
+///
+/// # Safety
+///
+/// `reference` is null or a whole `FSRef`, and `kind` null or writable.
+pub unsafe extern "C" fn LSCopyKindStringForRef(
+    reference: *const c_void,
+    kind: *mut *const c_void,
+) -> OSStatus {
+    if kind.is_null() {
+        return PARAM_ERR;
+    }
+    // SAFETY: as the caller states.
+    let Some(path) = (unsafe { load(reference) }) else {
+        return FNF_ERR;
+    };
+    let Ok(metadata) = libc::os::fs::metadata(&path) else {
+        return FNF_ERR;
+    };
+    let text = kind_of(&path, &metadata);
+    // SAFETY: the caller states it is writable.
+    unsafe { *kind = corefoundation::string::from_bytes(text.as_bytes(), false) };
+    NO_ERR
+}
+
 exports::exports! {
     functions {
         "FSCreateFileUnicode" => FSCreateFileUnicode,
         "FSFindFolder" => FSFindFolder,
+        "FindFolder" => FindFolder,
         "FSPathMakeRef" => FSPathMakeRef,
         "FSRefMakePath" => FSRefMakePath,
         "FSCompareFSRefs" => FSCompareFSRefs,
@@ -433,6 +529,7 @@ exports::exports! {
         "FSResolveAliasFile" => FSResolveAliasFile,
         "FSGetCatalogInfo" => FSGetCatalogInfo,
         "FSGetVolumeInfo" => FSGetVolumeInfo,
+        "LSCopyKindStringForRef" => LSCopyKindStringForRef,
     }
 }
 
@@ -445,7 +542,7 @@ mod tests {
     /// see nothing else about the eighty bytes.
     #[test]
     fn a_reference_round_trips_and_compares_equal() {
-        let dir = std::env::temp_dir();
+        let dir = prefix::ns::to_guest(&libc::os::fs::temp_dir()).unwrap();
         let path = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
         let mut first = [0_u8; FS_REF_BYTES];
         let mut second = [0_u8; FS_REF_BYTES];
@@ -594,6 +691,42 @@ mod tests {
             )
         };
         assert_eq!(status, FNF_ERR as i16);
+    }
+
+    #[test]
+    fn the_system_disks_root_folder_is_on_a_volume_with_a_name() {
+        const ON_SYSTEM_DISK: i16 = -32765;
+        let (mut volume, mut directory) = (0_i16, 0_i32);
+        // SAFETY: both outputs are writable.
+        let status = unsafe {
+            FindFolder(
+                ON_SYSTEM_DISK,
+                u32::from_be_bytes(*b"root"),
+                0,
+                &mut volume,
+                &mut directory,
+            )
+        };
+        assert_eq!(status, NO_ERR as i16);
+        assert_ne!(directory, 0);
+        let mut name = UniStr255 {
+            length: u16::MAX,
+            unicode: [0; 255],
+        };
+        // SAFETY: the name is writable; the other outputs are not asked for.
+        let status = unsafe {
+            FSGetVolumeInfo(
+                volume,
+                0,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut name,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, NO_ERR as i16);
+        assert!(name.length > 0 && name.length <= 255);
     }
 }
 
@@ -758,7 +891,14 @@ fn volume_of(device: u64, seen_at: &std::path::Path) -> i16 {
             table.len() - 1
         }
     };
-    -100_i16.saturating_sub(i16::try_from(index).unwrap_or(0))
+    volume_number(index)
+}
+
+/// The first volume's `FSVolumeRefNum`; later ones count down from it.
+const FIRST_VOLUME: i16 = -100;
+
+fn volume_number(index: usize) -> i16 {
+    FIRST_VOLUME.saturating_sub(i16::try_from(index).unwrap_or(i16::MAX))
 }
 
 /// One filesystem, as the volume calls see it.
@@ -777,10 +917,10 @@ static VOLUMES: Mutex<Option<Vec<Volume>>> = Mutex::new(None);
 /// whichever question is asked first and so that a caller walking the volumes
 /// by index finds one at index 1 - which is where the walk starts.
 fn volumes(held: &mut Option<Vec<Volume>>) -> &mut Vec<Volume> {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     let table = held.get_or_insert_with(Vec::new);
     if table.is_empty()
-        && let Ok(metadata) = std::fs::metadata("/")
+        && let Ok(metadata) = libc::os::fs::metadata("/")
     {
         table.push(Volume {
             device: metadata.dev(),
@@ -796,10 +936,10 @@ fn volumes(held: &mut Option<Vec<Volume>>) -> &mut Vec<Volume> {
 /// definition - a mount point is exactly where the device number changes - and
 /// it needs no second view of the filesystem to be kept in step with the first.
 fn mount_point(path: &std::path::Path, device: u64) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
+    use libc::os::fs::MetadataExt;
     let mut at = path.to_path_buf();
     while let Some(parent) = at.parent().map(PathBuf::from) {
-        match std::fs::metadata(&parent) {
+        match libc::os::fs::metadata(&parent) {
             Ok(metadata) if metadata.dev() == device => at = parent,
             _ => break,
         }
@@ -811,7 +951,7 @@ fn mount_point(path: &std::path::Path, device: u64) -> PathBuf {
 fn volume_by_number(number: i16) -> Option<(i16, PathBuf)> {
     let mut held = VOLUMES.lock().unwrap_or_else(|e| e.into_inner());
     let table = volumes(&mut held);
-    let index = usize::try_from(-100_i16.saturating_sub(number)).ok()?;
+    let index = usize::try_from(i32::from(FIRST_VOLUME) - i32::from(number)).ok()?;
     table.get(index).map(|volume| (number, volume.root.clone()))
 }
 
@@ -821,10 +961,7 @@ fn volume_by_index(index: u64) -> Option<(i16, PathBuf)> {
     let table = volumes(&mut held);
     let at = usize::try_from(index.checked_sub(1)?).ok()?;
     let volume = table.get(at)?;
-    Some((
-        -100_i16.saturating_sub(i16::try_from(at).unwrap_or(0)),
-        volume.root.clone(),
-    ))
+    Some((volume_number(at), volume.root.clone()))
 }
 
 /// `OSErr FSGetVolumeInfo(FSVolumeRefNum volume, ItemCount volumeIndex,
@@ -934,7 +1071,7 @@ pub unsafe extern "C" fn FSGetCatalogInfo(
         );
         return PARAM_ERR as i16;
     }
-    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+    let Ok(metadata) = libc::os::fs::symlink_metadata(&path) else {
         return FNF_ERR as i16;
     };
     if !catalog_info.is_null() && which != 0 {
@@ -970,8 +1107,13 @@ pub unsafe extern "C" fn FSGetCatalogInfo(
 /// metadata; the ones the Mac keeps and this host does not - the Finder's own
 /// sixteen bytes, a backup date - are zero, which is what an unset one is
 /// there too.
-fn fill(out: &mut CatalogInfo, which: u32, path: &std::path::Path, metadata: &std::fs::Metadata) {
-    use std::os::unix::fs::MetadataExt;
+fn fill(
+    out: &mut CatalogInfo,
+    which: u32,
+    path: &std::path::Path,
+    metadata: &libc::os::fs::Metadata,
+) {
+    use libc::os::fs::MetadataExt;
 
     if which & info::NODE_FLAGS != 0 {
         out.node_flags = match metadata.is_dir() {
@@ -991,7 +1133,7 @@ fn fill(out: &mut CatalogInfo, which: u32, path: &std::path::Path, metadata: &st
     if which & info::PARENT_DIR_ID != 0 {
         out.parent_dir_id = path
             .parent()
-            .and_then(|parent| std::fs::metadata(parent).ok())
+            .and_then(|parent| libc::os::fs::metadata(parent).ok())
             .map_or(0, |parent| parent.ino() as u32);
     }
     // The Mac keeps a creation date and this host does not always; `birthtime`

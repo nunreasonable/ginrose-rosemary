@@ -2,11 +2,15 @@ use std::ffi::c_void;
 
 pub mod bootstrap;
 pub mod clock;
+pub mod control;
 pub mod entry;
+pub(crate) mod fileport;
+pub(crate) mod handoff;
 pub mod info;
 pub mod kern;
 pub mod local;
 pub mod msg;
+mod ool;
 pub mod remote;
 pub mod senders;
 pub mod service;
@@ -40,8 +44,13 @@ fn nanoseconds(clock: libc::clockid_t) -> u64 {
         .wrapping_add(ts.tv_nsec as u64)
 }
 
+/// The guest's `mach_absolute_time`: nanoseconds, given the 1/1 timebase [`timebase_info`] reports.
+pub fn absolute_time_nanos() -> u64 {
+    nanoseconds(crate::clock::ABSOLUTE_TIME)
+}
+
 unsafe extern "C" fn absolute_time() -> u64 {
-    nanoseconds(libc::CLOCK_MONOTONIC)
+    absolute_time_nanos()
 }
 
 /// `kern_return_t mach_wait_until(uint64_t deadline)`: sleep until
@@ -54,24 +63,16 @@ pub unsafe extern "C" fn wait_until(deadline: u64) -> i32 {
         tv_sec: (deadline / NANOS_PER_SEC).min(libc::time_t::MAX as u64) as libc::time_t,
         tv_nsec: (deadline % NANOS_PER_SEC) as _,
     };
-    match clock::sleep_until(libc::CLOCK_MONOTONIC, &deadline) {
+    match clock::sleep_until(crate::clock::ABSOLUTE_TIME, &deadline) {
         Ok(()) => kern::KERN_SUCCESS,
         Err(clock::Woken::Interrupted) => kern::KERN_ABORTED,
         Err(clock::Woken::Failed) => kern::KERN_FAILURE,
     }
 }
 
-/// The host clock `mach_continuous_time` reads: `CLOCK_BOOTTIME` where there
-/// is one; `CLOCK_MONOTONIC` otherwise, which differs only across a suspend
-/// and is the closer of the two answers available.
-#[cfg(target_os = "linux")]
-pub(crate) const CONTINUOUS_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-#[cfg(not(target_os = "linux"))]
-pub(crate) const CONTINUOUS_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-
 /// Ticks including time the machine spent asleep.
 unsafe extern "C" fn continuous_time() -> u64 {
-    nanoseconds(CONTINUOUS_CLOCK)
+    nanoseconds(crate::clock::CONTINUOUS_TIME)
 }
 
 /// `kern_return_t mach_timebase_info(mach_timebase_info_t)`.
@@ -90,7 +91,7 @@ unsafe extern "C" fn timebase_info(info: *mut c_void) -> i32 {
 
 /// Host time in seconds on the same timeline as guest `mach_absolute_time`.
 pub fn media_time() -> f64 {
-    nanoseconds(libc::CLOCK_MONOTONIC) as f64 / 1e9
+    absolute_time_nanos() as f64 / 1e9
 }
 
 /// `CACurrentMediaTime`, which is `mach_absolute_time` in seconds.
@@ -102,24 +103,23 @@ unsafe extern "C" fn current_media_time() -> f64 {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "mach_absolute_time" => absolute_time,
         "mach_continuous_time" => continuous_time,
         "mach_timebase_info" => timebase_info,
         "mach_wait_until" => wait_until,
-        "CACurrentMediaTime" => current_media_time,
 
         "mach_error" => kern::mach_error,
         "mach_error_string" => kern::mach_error_string,
-        "bootstrap_strerror" => kern::bootstrap_strerror,
 
-        "mach_task_self" => task::mach_task_self,
+        "task_self_trap" | "mach_task_self" => task::mach_task_self,
         "mach_host_self" => task::mach_host_self,
         "mach_thread_self" => task::mach_thread_self,
         "task_info" => info::task_info,
         "host_page_size" => info::host_page_size,
         "host_statistics" => info::host_statistics,
         "host_statistics64" => info::host_statistics64,
+        "host_processor_info" => info::host_processor_info,
         "host_info" => info::host_info,
         "host_get_clock_service" => clock::host_get_clock_service,
         "clock_get_time" => clock::clock_get_time,
@@ -143,12 +143,16 @@ exports::exports! {
         "thread_suspend" => thread::thread_suspend,
         "thread_resume" => thread::thread_resume,
         "thread_get_state" => thread::thread_get_state,
+        "thread_get_register_pointer_values" => thread::thread_get_register_pointer_values,
         "thread_set_state" => thread::thread_set_state,
         "thread_abort" | "thread_abort_safely" => thread::thread_abort,
+        "thread_switch" => thread::thread_switch,
         "thread_policy_set" => thread::thread_policy_set,
         "thread_policy_get" => thread::thread_policy_get,
         "mach_port_space_basic_info" => tasks::mach_port_space_basic_info,
         "task_policy_get" => tasks::task_policy_get,
+        "task_policy_set" => tasks::task_policy_set,
+        "task_create_identity_token" => tasks::task_create_identity_token,
         "task_suspend" => tasks::task_suspend,
         "task_resume" => tasks::task_resume,
         "task_set_special_port" => task::task_set_special_port,
@@ -167,6 +171,9 @@ exports::exports! {
             | "thread_swap_exception_ports" => task::task_swap_exception_ports,
 
         "mach_port_allocate" => space::mach_port_allocate,
+        "mach_port_construct" => space::mach_port_construct,
+        "mach_port_destruct" => space::mach_port_destruct,
+        "mach_port_peek" => space::mach_port_peek,
         "mach_port_deallocate" => space::mach_port_deallocate,
         "mach_port_destroy" => space::mach_port_destroy,
         "mach_port_mod_refs" => space::mach_port_mod_refs,
@@ -191,20 +198,18 @@ exports::exports! {
         "vm_map" | "vm_map_64" | "mach_vm_map" => vm::mach_vm_map,
         "vm_remap" | "mach_vm_remap" => vm::mach_vm_remap,
         "mach_make_memory_entry" | "mach_make_memory_entry_64" => entry::mach_make_memory_entry_64,
+        "vm_purgable_control" | "mach_vm_purgable_control" => vm::vm_purgable_control,
         "vm_copy" | "mach_vm_copy" => vm::vm_copy,
 
+        "voucher_mach_msg_set" => msg::voucher_mach_msg_set,
         "mach_msg" => msg::mach_msg,
+        "mach_msg_send" => msg::mach_msg_send,
+        "mach_msg_receive" => msg::mach_msg_receive,
         "mach_msg_overwrite" => msg::mach_msg_overwrite,
         "mach_msg_destroy" => msg::mach_msg_destroy,
         "mig_get_reply_port" => msg::mig_get_reply_port,
         "mig_put_reply_port" => msg::mig_put_reply_port,
         "mig_dealloc_reply_port" => msg::mig_dealloc_reply_port,
-
-        "bootstrap_check_in" => bootstrap::bootstrap_check_in,
-        "bootstrap_look_up" => bootstrap::bootstrap_look_up,
-        "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
-        "bootstrap_register" => bootstrap::bootstrap_register,
-        "bootstrap_parent" => bootstrap::bootstrap_parent,
 
         "semaphore_create" => sync::semaphore_create,
         "semaphore_destroy" => sync::semaphore_destroy,
@@ -213,6 +218,19 @@ exports::exports! {
         "semaphore_signal_thread" => sync::semaphore_signal_thread,
         "semaphore_wait" => sync::semaphore_wait,
         "semaphore_timedwait" => sync::semaphore_timedwait,
+    }
+    functions {
+        "CACurrentMediaTime" => current_media_time,
+    }
+    functions in crate::library::XPC {
+        "bootstrap_strerror" => kern::bootstrap_strerror,
+
+        "bootstrap_check_in" => bootstrap::bootstrap_check_in,
+        "bootstrap_look_up" => bootstrap::bootstrap_look_up,
+        "bootstrap_look_up2" => bootstrap::bootstrap_look_up2,
+        "bootstrap_register" => bootstrap::bootstrap_register,
+        "bootstrap_register2" => bootstrap::bootstrap_register2,
+        "bootstrap_parent" => bootstrap::bootstrap_parent,
     }
     // Unlike a function, an unbound data import is not refused at the call - it
     // binds to zero and the guest's next instruction dereferences it, which is a
@@ -283,5 +301,47 @@ mod tests {
             assert_eq!((info.numer, info.denom), (1, 1));
             assert_eq!(timebase_info(std::ptr::null_mut()), 4);
         }
+    }
+
+    /// The host's frameworks, and a guest its libSystem answers, read the
+    /// host's own Mach clocks, so these must be the same timelines.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mach_times_are_the_host_s_on_a_darwin_host() {
+        unsafe extern "C" {
+            fn mach_absolute_time() -> u64;
+            fn mach_continuous_time() -> u64;
+            fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+        }
+        type Clock = unsafe extern "C" fn() -> u64;
+        let mut host = TimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: a real `mach_timebase_info_data_t`.
+        assert_eq!(unsafe { mach_timebase_info(&mut host) }, 0);
+        let nanos = |ticks: u64| {
+            (u128::from(ticks) * u128::from(host.numer) / u128::from(host.denom)) as u64
+        };
+        for (name, host_clock, ours) in [
+            (
+                "absolute",
+                mach_absolute_time as Clock,
+                absolute_time as Clock,
+            ),
+            ("continuous", mach_continuous_time, continuous_time),
+        ] {
+            // SAFETY: none of these takes an argument.
+            let (before, read, after) =
+                unsafe { (nanos(host_clock()), ours(), nanos(host_clock())) };
+            assert!(
+                before <= read && read <= after,
+                "{name}: {before} <= {read} <= {after}"
+            );
+        }
+        let before = nanos(unsafe { mach_absolute_time() }) as f64 / 1e9;
+        let media = media_time();
+        let after = nanos(unsafe { mach_absolute_time() }) as f64 / 1e9;
+        assert!(
+            before <= media && media <= after,
+            "{before} <= {media} <= {after}"
+        );
     }
 }

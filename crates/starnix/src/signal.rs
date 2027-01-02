@@ -166,6 +166,30 @@ pub(crate) fn by_signal(signo: c_int, code: c_int, ill: &[Code; 8], fpe: &[Code;
     }
 }
 
+/// What a `SIGSEGV` or `SIGBUS` says about the access that raised it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryFault {
+    /// Nothing is mapped at the address.
+    Unmapped,
+    /// Something is, and it refused the access.
+    Refused,
+    /// The address is not aligned for the access.
+    Misaligned,
+}
+
+/// Classify a memory fault the host raised as `signo` with `code`.
+pub fn memory_fault(signo: c_int, code: Code) -> Option<MemoryFault> {
+    Some(match (signo, code) {
+        (libc::SIGSEGV, _) if sys::signal::FAULT_SIGNAL_IS_THE_REASON => MemoryFault::Unmapped,
+        (libc::SIGSEGV, Code::Unmapped) => MemoryFault::Unmapped,
+        (libc::SIGSEGV, _) => MemoryFault::Refused,
+        (libc::SIGBUS, _) if sys::signal::FAULT_SIGNAL_IS_THE_REASON => MemoryFault::Refused,
+        (libc::SIGBUS, Code::Misaligned) => MemoryFault::Misaligned,
+        (libc::SIGBUS, _) => MemoryFault::Refused,
+        _ => return None,
+    })
+}
+
 /// The interrupted thread's registers, in an order of this crate's choosing.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +307,12 @@ pub fn private_signal(index: u8) -> Option<c_int> {
 /// Send `signo` to thread `tid` of this process, and only to it.
 pub fn send_to_thread(tid: i32, signo: c_int) -> std::io::Result<()> {
     sys::signal::send_to_thread(tid, signo)
+}
+
+/// Send `signo` to thread `tid` of process `pid`, which may be another
+/// process: what a Mach thread port names.
+pub fn send_to_thread_of(pid: i32, tid: i32, signo: c_int) -> std::io::Result<()> {
+    sys::signal::send_to_thread_of(pid, tid, signo)
 }
 
 /// Queue `signo` for process `pid` with `value` attached, which its handler

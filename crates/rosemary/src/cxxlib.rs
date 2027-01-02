@@ -5,11 +5,14 @@ use machish::error::{Error, Result};
 use machish::exports::ExportTable;
 use machish::image::MachObject;
 use machish::namespace::{DylibRequest, DylibSource, FetchedDylib};
+use machish::report::BindingRecord;
 use machish::spec::arch::{Arm64, X86_64};
+
+use crate::guest::Arch;
 
 /// Which architecture's C++ runtime a link wants.
 ///
-/// The emulated backend is always [`Flavor::Intel`]; the native backend takes the
+/// The emulated backend takes the guest's processor's; the native backend takes the
 /// host's, because the image it is linking is the host's.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Flavor {
@@ -23,6 +26,15 @@ pub const HOST: Flavor = match cfg!(target_arch = "aarch64") {
     true => Flavor::Arm,
     false => Flavor::Intel,
 };
+
+impl From<Arch> for Flavor {
+    fn from(arch: Arch) -> Self {
+        match arch {
+            Arch::X86_64 => Flavor::Intel,
+            Arch::Arm64 => Flavor::Arm,
+        }
+    }
+}
 
 /// Where the runtime's three images live in a MiniDarwin base, as the guest
 /// spells them. There is no other source: a runtime comes from the prefix, or from
@@ -62,7 +74,7 @@ impl Source {
 }
 
 /// MiniDarwin's spelling of `flavor`'s architecture.
-fn arch(flavor: Flavor) -> &'static str {
+pub fn arch(flavor: Flavor) -> &'static str {
     match flavor {
         Flavor::Intel => "x86_64",
         Flavor::Arm => "aarch64",
@@ -111,30 +123,30 @@ pub fn locate(flavor: Flavor) -> std::result::Result<Source, String> {
 }
 
 impl Flavor {
-    fn read(self, guest: &str) -> Result<Vec<u8>> {
+    fn read(self, guest: &str) -> Result<machish::Bytes> {
         let source = locate(self).map_err(|why| {
             eprintln!("rosemary: {why}");
             Error::Custom("no MiniDarwin base provides the C++ runtime")
         })?;
-        std::fs::read(source.file(guest))
+        machish::Bytes::map(source.file(guest))
             .map_err(|_| Error::Custom("the C++ runtime is unreadable"))
     }
 
-    pub fn libcxx(self) -> Result<Vec<u8>> {
+    pub fn libcxx(self) -> Result<machish::Bytes> {
         self.read(LIBCXX_FILE)
     }
 
-    pub fn libcxxabi(self) -> Result<Vec<u8>> {
+    pub fn libcxxabi(self) -> Result<machish::Bytes> {
         self.read(LIBCXXABI_FILE)
     }
 
-    pub fn libunwind(self) -> Result<Vec<u8>> {
+    pub fn libunwind(self) -> Result<machish::Bytes> {
         self.read(LIBUNWIND_FILE)
     }
 
     /// The base's GNU `libstdc++`, if it has one this flavor can map.
-    fn libstdcxx(self) -> Option<Vec<u8>> {
-        let bytes = std::fs::read(locate(self).ok()?.file(LIBSTDCXX_FILE)).ok()?;
+    fn libstdcxx(self) -> Option<machish::Bytes> {
+        let bytes = machish::Bytes::map(locate(self).ok()?.file(LIBSTDCXX_FILE)).ok()?;
         self.can_load(&bytes).then_some(bytes)
     }
 
@@ -280,7 +292,11 @@ impl<S: DylibSource> DylibSource for BaseCxx<S> {
     }
 }
 
-/// Point every `_Unwind_*` binding at the runtime's `libunwind`.
+/// Point every `_Unwind_*` and `unw_*` binding at the runtime's `libunwind`.
+///
+/// `unw_*` is the same unwinder's frame-walking API, and like `_Unwind_*` it has
+/// to be the guest's: the host's finds unwind info only in images its own dyld
+/// mapped, which no guest image is.
 ///
 /// Slots are rewritten in guest memory *and* in the report, so everything built from
 /// the report afterwards - [`crate::Program`]'s import maps, the audit - describes what
@@ -298,7 +314,7 @@ pub fn bind_unwinder_to_the_runtime<M: machish::memory::Regions>(
         flavor,
         || flavor.libunwind(),
         &is_libunwind,
-        |symbol| symbol.starts_with("__Unwind_"),
+        |symbol| symbol.starts_with("__Unwind_") || symbol.starts_with("_unw_"),
     )
 }
 
@@ -339,7 +355,10 @@ fn is_cxx_abi_symbol(symbol: &str) -> bool {
         "__ZSt19uncaught_exceptionsv",
     ];
 
+    // `__dynamic_cast` walks the hierarchy through `type_info` virtuals, so it
+    // must be the same library's as the `type_info` vtables bound below.
     symbol.starts_with("___cxa_")
+        || symbol == "___dynamic_cast"
         || symbol.starts_with("___gxx_personality_")
         || symbol.starts_with("__ZN10__cxxabiv1")
         || symbol.starts_with("__ZTVN10__cxxabiv1")
@@ -353,17 +372,20 @@ fn rebind_to_runtime<M: machish::memory::Regions>(
     report: &mut machish::report::LinkReport,
     memory: &mut M,
     flavor: Flavor,
-    bytes: impl FnOnce() -> Result<Vec<u8>>,
+    bytes: impl FnOnce() -> Result<machish::Bytes>,
     is_image: &dyn Fn(&str) -> bool,
     wanted: impl Fn(&str) -> bool,
 ) -> Result<usize> {
     // Where the runtime image landed, if this link wanted one at all. A C
-    // program does not, and neither does a C++ program that never throws.
+    // program does not, and neither does a C++ program that never throws. A
+    // `dlopen`ed image binds to the program's copy, which is in no report but
+    // the program's.
     let Some((base, slide)) = report
         .images
         .iter()
         .find(|i| is_image(&i.name))
-        .map(|i| (i.base, i.slide))
+        .map(|i| (Some(i.base), i.slide))
+        .or_else(|| crate::dyld::program_image_slide(is_image).map(|slide| (None, slide)))
     else {
         return Ok(0);
     };
@@ -383,7 +405,7 @@ fn rebind_to_runtime<M: machish::memory::Regions>(
     for image in &mut report.images {
         // The runtime image's own bindings are not rewritten: it is the thing
         // being bound *to*, and its internal references are already its own.
-        if image.base == base {
+        if Some(image.base) == base {
             continue;
         }
         for binding in &mut image.bindings {
@@ -399,11 +421,39 @@ fn rebind_to_runtime<M: machish::memory::Regions>(
             let Some(addr) = export.address(slide) else {
                 continue;
             };
+            let addr = addr.wrapping_add(binding.addend as u64);
             memory.write(binding.slot_va, &addr.to_le_bytes())?;
             binding.resolved = addr;
             // The tag is the *provider's*, and the provider that answered was
             // the host's.
             binding.tag = 0;
+            rebound += 1;
+        }
+        // A host with no such symbol leaves the import missing, and the runtime image
+        // answers it all the same.
+        let missing = std::mem::take(&mut image.missing);
+        for import in missing {
+            let addr = exports
+                .get(&import.symbol)
+                .filter(|_| wanted(&import.symbol))
+                .and_then(|export| export.address(slide));
+            let Some(addr) = addr else {
+                image.missing.push(import);
+                continue;
+            };
+            let addr = addr.wrapping_add(import.addend as u64);
+            memory.write(import.slot_va, &addr.to_le_bytes())?;
+            image.bindings.push(BindingRecord {
+                slot_va: import.slot_va,
+                stub_va: import.stub_va,
+                library: import.library,
+                symbol: import.symbol,
+                resolved: addr,
+                addend: import.addend,
+                kind: import.kind,
+                weak_import: import.weak_import,
+                tag: 0,
+            });
             rebound += 1;
         }
     }
@@ -473,7 +523,7 @@ mod tests {
     /// A flavor's three images, or `None` on a machine with no such base cached.
     ///
     /// A test that returns here has not run; CI has to provide the bases.
-    fn runtime(flavor: Flavor) -> Option<[Vec<u8>; 3]> {
+    fn runtime(flavor: Flavor) -> Option<[machish::Bytes; 3]> {
         match (flavor.libcxx(), flavor.libcxxabi(), flavor.libunwind()) {
             (Ok(a), Ok(b), Ok(c)) => Some([a, b, c]),
             _ => {
@@ -635,6 +685,9 @@ mod tests {
                 "__Unwind_DeleteException",
                 "__Unwind_GetLanguageSpecificData",
                 "__Unwind_SetIP",
+                "_unw_getcontext",
+                "_unw_init_local",
+                "_unw_step",
             ] {
                 assert!(
                     unwind.contains(symbol),
@@ -647,6 +700,7 @@ mod tests {
                 "___cxa_end_catch",
                 "___cxa_guard_acquire",
                 "___cxa_throw",
+                "___dynamic_cast",
                 "___gxx_personality_v0",
                 "__ZSt9terminatev",
                 "__ZTVN10__cxxabiv117__class_type_infoE",

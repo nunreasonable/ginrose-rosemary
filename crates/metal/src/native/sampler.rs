@@ -5,6 +5,7 @@
 use super::*;
 
 pub(super) struct NativeSampler {
+    pub(super) supports_arguments: bool,
     pub(super) host: HostId,
     pub(super) device: Id,
 }
@@ -53,19 +54,24 @@ pub(super) unsafe extern "C" fn new_sampler(receiver: Id, _sel: Sel, descriptor:
         return std::ptr::null_mut();
     }
     for (selector, value) in [
-        (c"setMinFilter:".as_ref(), values.min_filter),
-        (c"setMagFilter:".as_ref(), values.mag_filter),
-        (c"setMipFilter:".as_ref(), values.mip_filter),
-        (c"setSAddressMode:".as_ref(), values.address[0]),
-        (c"setTAddressMode:".as_ref(), values.address[1]),
-        (c"setRAddressMode:".as_ref(), values.address[2]),
-        (c"setMaxAnisotropy:".as_ref(), values.max_anisotropy),
-        (c"setCompareFunction:".as_ref(), values.compare_function),
-        (c"setBorderColor:".as_ref(), values.border_color),
+        (c"setMinFilter:", values.min_filter),
+        (c"setMagFilter:", values.mag_filter),
+        (c"setMipFilter:", values.mip_filter),
+        (c"setSAddressMode:", values.address[0]),
+        (c"setTAddressMode:", values.address[1]),
+        (c"setRAddressMode:", values.address[2]),
+        (c"setMaxAnisotropy:", values.max_anisotropy),
+        (c"setCompareFunction:", values.compare_function),
+        (c"setBorderColor:", values.border_color),
     ] {
         unsafe { host_send_void_u64(host_desc, sel(selector), value) };
     }
     unsafe {
+        host_send_void_bool(
+            host_desc,
+            sel(c"setSupportArgumentBuffers:"),
+            values.support_argument_buffers,
+        );
         host_send_void_f32(host_desc, sel(c"setLodMinClamp:"), values.lod_min_clamp);
         host_send_void_f32(host_desc, sel(c"setLodMaxClamp:"), values.lod_max_clamp);
         host_send_void_bool(
@@ -87,18 +93,14 @@ pub(super) unsafe extern "C" fn new_sampler(receiver: Id, _sel: Sel, descriptor:
         return std::ptr::null_mut();
     }
     objc::arc::retain(receiver);
-    let guest = object::make(
+    object::make(
         c"RosemaryNativeMTLSamplerState",
         NativeSampler {
             host,
+            supports_arguments: values.support_argument_buffers,
             device: receiver,
         },
-    );
-    if guest.is_null() {
-        unsafe { host_release(host) };
-        objc::arc::release(receiver);
-    }
-    guest
+    )
 }
 
 unsafe extern "C" fn device(receiver: Id, _sel: Sel) -> Id {

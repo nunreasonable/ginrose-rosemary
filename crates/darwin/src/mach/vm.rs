@@ -514,7 +514,7 @@ pub unsafe extern "C" fn mach_vm_map(
     if inheritance > VM_INHERIT_NONE || size == 0 {
         return KERN_INVALID_ARGUMENT;
     }
-    let page = super::info::page_size();
+    let page = starnix::system::page_size();
     let anywhere = flags & VM_FLAGS_ANYWHERE != 0;
     // SAFETY: the caller states `address` is readable.
     let hint = unsafe { *address };
@@ -524,6 +524,15 @@ pub unsafe extern "C" fn mach_vm_map(
     };
     let Some((start, length)) = placement else {
         return KERN_INVALID_ARGUMENT;
+    };
+    // Superpages are anonymous memory only.
+    if object != MACH_PORT_NULL && flags & local::VM_FLAGS_SUPERPAGE_MASK != 0 {
+        unsupported_flags("mach_vm_map", flags);
+        return KERN_INVALID_ARGUMENT;
+    }
+    let length = match local::superpage_length(flags, length) {
+        Ok(length) => length,
+        Err(code) => return code,
     };
     let mut protection = cur_protection & VM_PROT_ALL;
     let source = match object {
@@ -754,7 +763,7 @@ pub unsafe extern "C" fn mach_vm_remap(
     if inheritance > VM_INHERIT_NONE || (flags & VM_FLAGS_RESILIENT_MEDIA != 0 && !copy) {
         return KERN_INVALID_ARGUMENT;
     }
-    let page = super::info::page_size();
+    let page = starnix::system::page_size();
     let data_address = flags & VM_FLAGS_RETURN_DATA_ADDR != 0;
     // Without `RETURN_DATA_ADDR` Mach keeps its original rounding: `size` from
     // the start of the source's page, which can leave out the page its last
@@ -782,6 +791,16 @@ pub unsafe extern "C" fn mach_vm_remap(
     let placement = flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_RANDOM_ADDR | VM_FLAGS_OVERWRITE);
     let placed = match (copy, source_target) {
         (true, _) => remap_copy(source_task, start, length, at, mask, placement, inheritance),
+        // Memory neither side can write cannot tell a share from a copy, and
+        // a copy needs nothing from the host: libffi remaps its own trampoline
+        // code this way.
+        // FIXME (ACCURACY): a source later made writable and written is not
+        // seen through the copy, as it would be through a share.
+        (false, Target::Local)
+            if protection & VM_PROT_WRITE == 0 && entry::shared_range(start, length).is_none() =>
+        {
+            remap_copy(source_task, start, length, at, mask, placement, inheritance)
+        }
         (false, Target::Local) => remap_shared(start, length, at, mask, placement),
         (false, Target::Remote { .. }) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -903,6 +922,23 @@ pub unsafe extern "C" fn vm_deallocate(task: Name, address: u64, size: u64) -> i
         Ok(Target::Remote { pid, image }) => {
             remote::done(task, pid, image, TaskOp::Deallocate { address, size })
         }
+    }
+}
+
+/// `kern_return_t vm_purgable_control(vm_map_t, vm_address_t, vm_purgable_t,
+/// int *state)`, and `mach_vm_purgable_control`, the same on a 64-bit task.
+///
+/// `vm_allocate` makes no purgeable memory, and this is what Darwin answers
+/// about any other.
+pub extern "C" fn vm_purgable_control(
+    task: Name,
+    _address: u64,
+    _control: i32,
+    _state: *mut i32,
+) -> i32 {
+    match space::target(task) {
+        Ok(_) => KERN_INVALID_ARGUMENT,
+        Err(code) => code,
     }
 }
 
@@ -1112,8 +1148,8 @@ pub extern "C" fn vm_copy(task: Name, source: u64, size: u64, dest: u64) -> i32 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mach::info::page_size;
     use crate::mach::space::{HOST_SELF, TASK_SELF};
+    use starnix::system::page_size;
 
     /// Two host pages, which on a 16 KiB-page host is more than two 4 KiB ones.
     fn mapped_len() -> u64 {
@@ -1341,7 +1377,7 @@ mod tests {
         let status = unsafe { vm_allocate(TASK_SELF, &mut address, 100, 0x1400_0001) };
         assert_eq!(status, KERN_SUCCESS);
         assert_ne!(address, 0);
-        assert_eq!(address % super::super::info::page_size(), 0);
+        assert_eq!(address % starnix::system::page_size(), 0);
         // SAFETY: the 100 bytes just allocated.
         let bytes = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, 100) };
         assert!(bytes.iter().all(|byte| *byte == 0));
