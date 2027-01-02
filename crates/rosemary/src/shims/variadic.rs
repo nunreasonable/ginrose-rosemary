@@ -152,14 +152,12 @@ unsafe extern "C" fn init_with_format_arguments(
     let Some(original) = original(init) else {
         objc::fail!("-initWithFormat:arguments: was sent before -initWithFormat: was recorded");
     };
-    let rendered =
-        super::nslog::native::render_escaped("initWithFormat:arguments:", format, arguments)
-            .unwrap_or(format);
     // SAFETY: the `IMP` `-initWithFormat:` had, which is `id (id, SEL, NSString *)`.
-    unsafe {
+    let call = |fmt: u64| unsafe {
         let f: unsafe extern "C" fn(u64, Sel, u64) -> u64 = core::mem::transmute(original);
-        f(receiver, init, rendered)
-    }
+        f(receiver, init, fmt)
+    };
+    super::nslog::native::with_rendered("initWithFormat:arguments:", format, arguments, call)
 }
 
 // FIXME (ACCURACY): the locale is not consulted, as `CFStringCreateWithFormat`
@@ -236,12 +234,7 @@ unsafe extern "C" fn service(receiver: u64, sel: Sel, format: u64, tail: u64) ->
         let f: unsafe extern "C" fn(u64, Sel, u64) -> u64 = core::mem::transmute(original);
         f(receiver, sel, fmt)
     };
-    match super::nslog::native::render_escaped("stringWithFormat:", format, tail) {
-        Some(rendered) => call(rendered),
-        // An unreadable format is the caller's error to have, and passing it
-        // through is what the emulated path does with one too.
-        None => call(format),
-    }
+    super::nslog::native::with_rendered("stringWithFormat:", format, tail, call)
 }
 
 /// Three fixed arguments - receiver, selector, format - and the tail after them.

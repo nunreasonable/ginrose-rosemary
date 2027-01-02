@@ -312,6 +312,10 @@ pub fn finalize(object: Id) {
 thread_local! {
     /// The autorelease stack for this thread: one `Vec` of objects per pool.
     static POOLS: std::cell::RefCell<Vec<Pool>> = const { std::cell::RefCell::new(Vec::new()) };
+
+    /// The object last autoreleased on this thread with no pool to hold it, or
+    /// null. The reference it carries is owed to whoever claims it.
+    static UNPOOLED: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
 struct Pool {
@@ -389,29 +393,66 @@ pub fn pool_pop(token: *mut c_void) {
     }
 }
 
-/// Hand `object` to the innermost pool. Returns `object`.
+/// Hand `object` to the innermost pool, for a framework here that returns it.
+/// Returns `object`.
 ///
-/// With no pool at all the object is leaked rather than released, and said so
-/// once: releasing it here would be a use-after-free in the caller, which is
-/// strictly worse than a leak.
+/// With no pool at all the object is kept for [`claim_unpooled`], and leaked
+/// when nobody claims it before the next one: releasing it here would be a
+/// use-after-free in the caller, which is strictly worse than a leak.
+///
+/// FIXME (ACCURACY): Apple's gives the thread a pool of its own, drained when
+/// it exits.
 pub fn autorelease(object: Id) -> Id {
-    if object.is_null() {
-        return object;
-    }
-    crate::debug::validate(object, "autorelease");
-    // The pool can outlive a stack block's frame, and has nothing to release.
-    // SAFETY: a live object; see [`retain`].
-    if unsafe { crate::block::is_stack_block(object) } {
-        return object;
-    }
-    let pushed = POOLS.try_with(|pools| match pools.borrow_mut().last_mut() {
-        Some(pool) => pool.objects.push(object),
-        None => no_pool(),
-    });
-    if pushed.is_err() {
+    if !object.is_null() && !add_to_pool(object) && !UNPOOLED.replace(object).is_null() {
         no_pool();
     }
     object
+}
+
+/// [`autorelease`], for a program that sends it itself.
+///
+/// With no pool the object is always leaked. The program may go on using it
+/// after another call returns it again, and a claim of that one would take the
+/// reference the program relies on.
+pub fn autorelease_by_program(object: Id) -> Id {
+    if !object.is_null() && !add_to_pool(object) {
+        UNPOOLED.set(std::ptr::null_mut());
+        no_pool();
+    }
+    object
+}
+
+/// Whether there was a pool to add `object` to, or nothing to add: a pool can
+/// outlive a stack block's frame, and a stack block has nothing to release.
+fn add_to_pool(object: Id) -> bool {
+    crate::debug::validate(object, "autorelease");
+    // SAFETY: a live object; see [`retain`].
+    if unsafe { crate::block::is_stack_block(object) } {
+        return true;
+    }
+    POOLS
+        .try_with(|pools| match pools.borrow_mut().last_mut() {
+            Some(pool) => {
+                pool.objects.push(object);
+                true
+            }
+            None => false,
+        })
+        .unwrap_or(false)
+}
+
+/// Take over the reference `object` was autoreleased with, if it was the last
+/// one autoreleased on this thread and there was no pool. Whether it was.
+///
+/// A program on a thread without a pool counts on this for every object it is
+/// returned. The frameworks here autorelease what they return, and cannot see
+/// that their caller claims it.
+pub fn claim_unpooled(object: Id) -> bool {
+    if object.is_null() || UNPOOLED.get() != object {
+        return false;
+    }
+    UNPOOLED.set(std::ptr::null_mut());
+    true
 }
 
 fn no_pool() {

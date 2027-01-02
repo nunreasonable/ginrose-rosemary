@@ -1265,13 +1265,13 @@ pub unsafe extern "C" fn objc_release(object: Id) {
 }
 
 pub unsafe extern "C" fn objc_autorelease(object: Id) -> Id {
-    crate::arc::autorelease(object)
+    crate::arc::autorelease_by_program(object)
 }
 
 /// `id _objc_rootAutorelease(id)`: what `-[NSObject autorelease]` does, for a
 /// root class of another runtime's that implements its own. Never sends.
 pub unsafe extern "C" fn _objc_rootAutorelease(object: Id) -> Id {
-    crate::arc::autorelease(object)
+    crate::arc::autorelease_by_program(object)
 }
 
 pub unsafe extern "C" fn objc_autoreleasePoolPush() -> *mut c_void {
@@ -1358,11 +1358,11 @@ mod handoff {
             let stale = PENDING.replace(object as usize);
             if stale != 0 {
                 // A handoff nobody claimed; its reference was owed to a pool.
-                crate::arc::autorelease(stale as Id);
+                crate::arc::autorelease_by_program(stale as Id);
             }
             return object;
         }
-        crate::arc::autorelease(object)
+        crate::arc::autorelease_by_program(object)
     }
 
     /// Whether `object` was handed off on this thread, taking it if so.
@@ -1406,7 +1406,7 @@ with_return_address!(objc_autoreleaseReturnValue, handoff::give);
 with_return_address!(objc_retainAutoreleaseReturnValue, handoff::retain_and_give);
 
 pub unsafe extern "C" fn objc_retainAutoreleasedReturnValue(object: Id) -> Id {
-    if handoff::claim(object) {
+    if handoff::claim(object) || crate::arc::claim_unpooled(object) {
         return object;
     }
     crate::arc::retain(object)
@@ -1426,12 +1426,16 @@ pub unsafe extern "C" fn objc_unsafeClaimAutoreleasedReturnValue(object: Id) -> 
     if handoff::claim(object) {
         // The handoff carried a reference this caller does not keep.
         crate::arc::release(object);
+    } else {
+        // Leaked, not released: this caller uses the object without owning it,
+        // and nothing says that its callee meant to hand it over.
+        crate::arc::claim_unpooled(object);
     }
     object
 }
 
 pub unsafe extern "C" fn objc_retainAutorelease(object: Id) -> Id {
-    crate::arc::autorelease(crate::arc::retain(object))
+    crate::arc::autorelease_by_program(crate::arc::retain(object))
 }
 
 pub unsafe extern "C" fn objc_storeStrong(slot: *mut Id, value: Id) {
@@ -1473,7 +1477,7 @@ pub unsafe extern "C" fn objc_loadWeak(slot: *mut Id) -> Id {
     // SAFETY: the caller owns `slot`.
     match slot.is_null() {
         true => std::ptr::null_mut(),
-        false => crate::arc::autorelease(unsafe { objc_loadWeakRetained(slot) }),
+        false => crate::arc::autorelease_by_program(unsafe { objc_loadWeakRetained(slot) }),
     }
 }
 
@@ -1582,6 +1586,83 @@ mod tests {
             assert_eq!(count, 1, "through_stub={through_stub}");
             crate::arc::release(object);
         }
+    }
+
+    /// The frameworks autorelease what they return without looking at their
+    /// caller, so on a thread with no pool the claim has to take that reference.
+    #[test]
+    fn a_claim_takes_what_was_autoreleased_without_a_pool() {
+        std::thread::spawn(|| unsafe {
+            let object = object();
+            crate::arc::autorelease(object);
+            assert_eq!(objc_retainAutoreleasedReturnValue(object), object);
+            assert_eq!(crate::arc::retain_count(object), 1);
+            // Taken once: the next claim is an ordinary retain.
+            objc_retainAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 2);
+        })
+        .join()
+        .expect("the thread without a pool");
+    }
+
+    /// The caller of an unsafe claim uses the object without owning it.
+    #[test]
+    fn an_unsafe_claim_without_a_pool_leaves_the_object_alive() {
+        std::thread::spawn(|| unsafe {
+            let object = object();
+            crate::arc::autorelease(object);
+            objc_unsafeClaimAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 1);
+            // Nor does a later claim take that reference.
+            objc_retainAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 2);
+        })
+        .join()
+        .expect("the thread without a pool");
+    }
+
+    /// The program may still use what it autoreleased when a method hands the
+    /// same object back, as `-self` does, and its caller claims and drops it.
+    #[test]
+    fn a_claim_leaves_the_programs_own_autorelease_alone() {
+        std::thread::spawn(|| unsafe {
+            let object = object();
+            objc_autorelease(object);
+            objc_retainAutoreleasedReturnValue(object);
+            crate::arc::release(object);
+            assert_eq!(crate::arc::retain_count(object), 1);
+        })
+        .join()
+        .expect("the thread without a pool");
+    }
+
+    /// Only the last one can be what the caller was just returned.
+    #[test]
+    fn a_claim_leaves_an_earlier_unpooled_object_alone() {
+        std::thread::spawn(|| unsafe {
+            let (earlier, last) = (object(), object());
+            crate::arc::autorelease(earlier);
+            crate::arc::autorelease(last);
+            objc_retainAutoreleasedReturnValue(earlier);
+            assert_eq!(crate::arc::retain_count(earlier), 2);
+            objc_retainAutoreleasedReturnValue(last);
+            assert_eq!(crate::arc::retain_count(last), 1);
+        })
+        .join()
+        .expect("the thread without a pool");
+    }
+
+    /// With a pool, the pool still releases its reference when it drains.
+    #[test]
+    fn a_claim_leaves_the_pools_reference_to_the_pool() {
+        let object = object();
+        let count = after_pool(object, || unsafe {
+            crate::arc::autorelease(object);
+            objc_retainAutoreleasedReturnValue(object);
+            assert_eq!(crate::arc::retain_count(object), 2);
+        });
+        assert_eq!(count, 1);
+        crate::arc::release(object);
     }
 
     #[test]
