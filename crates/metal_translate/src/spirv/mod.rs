@@ -1,3 +1,4 @@
+mod address;
 mod cfg;
 mod emit;
 mod structurize;
@@ -58,7 +59,10 @@ pub struct TargetProfile {
     pub sample_rate_shading: bool,
     pub geometry_shader: bool,
     pub multi_viewport: bool,
+    pub shader_output_viewport_index: bool,
     pub demote_to_helper_invocation: bool,
+    /// `VK_EXT_shader_stencil_export`.
+    pub shader_stencil_export: bool,
     /// Vulkan 1.1 subgroup operations support `GroupNonUniform` when the
     /// physical device reports the basic operation for the shader stage.
     pub group_non_uniform: bool,
@@ -71,6 +75,9 @@ pub struct TargetProfile {
     /// `variablePointers`, which widens the above to `Workgroup` memory - a
     /// pointer into a Metal `threadgroup` array.
     pub variable_pointers: bool,
+    /// The driver compiles SPIR-V to Metal Shading Language (MoltenVK), so
+    /// GLSL's `FMix` becomes Metal's own `mix`.
+    pub fmix_is_metal_mix: bool,
 }
 
 impl TargetProfile {
@@ -101,12 +108,15 @@ impl TargetProfile {
             sample_rate_shading: false,
             geometry_shader: false,
             multi_viewport: false,
+            shader_output_viewport_index: false,
             demote_to_helper_invocation: false,
+            shader_stencil_export: false,
             group_non_uniform: false,
             image_1d: true,
             image_query: true,
             variable_pointers_storage_buffer: false,
             variable_pointers: false,
+            fmix_is_metal_mix: false,
         }
     }
 
@@ -134,7 +144,12 @@ impl TargetProfile {
             "SampleRateShading" => self.sample_rate_shading,
             "Geometry" => self.geometry_shader,
             "MultiViewport" => self.multi_viewport,
+            "ShaderViewportIndex" => self.shader_output_viewport_index,
+            "ShaderViewportIndexLayerEXT" => {
+                self.shader_output_viewport_index && self.vulkan_version < (1, 2)
+            }
             "DemoteToHelperInvocation" => self.demote_to_helper_invocation,
+            "StencilExportEXT" => self.shader_stencil_export,
             "GroupNonUniform" => self.group_non_uniform,
             "Image1D" => self.image_1d,
             // Every Vulkan implementation supports texel buffers.
@@ -154,6 +169,10 @@ impl TargetProfile {
                 self.variable_pointers_storage_buffer || self.variable_pointers
             }
             "SPV_EXT_demote_to_helper_invocation" => self.demote_to_helper_invocation,
+            "SPV_EXT_shader_stencil_export" => self.shader_stencil_export,
+            "SPV_EXT_shader_viewport_index_layer" => {
+                self.shader_output_viewport_index && self.vulkan_version < (1, 2)
+            }
             "SPV_KHR_8bit_storage" => {
                 self.storage_buffer8_bit_access
                     || self.uniform_and_storage_buffer8_bit_access
@@ -191,6 +210,10 @@ impl Default for TargetProfile {
 /// dispatch, because Metal names the threadgroup size at dispatch time.
 pub const WORKGROUP_SIZE_SPEC_IDS: [u32; 3] = [0, 1, 2];
 
+/// The specialization constant of a fragment entry point that asks for the
+/// render pass's sample count, which the runtime sets to the pipeline's.
+pub const SAMPLE_COUNT_SPEC_ID: u32 = 3;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequiredFeatures {
     pub capabilities: Vec<String>,
@@ -213,8 +236,13 @@ pub struct ResourceBinding {
     /// For a texture, whether it is a `texture_buffer`: a Vulkan texel
     /// buffer, uniform where `sampled` and storage otherwise.
     pub texel_buffer: bool,
+    /// For a sampled cube texture whose texels are read: the binding takes a
+    /// two-dimensional array view of its faces, which Vulkan can fetch from.
+    pub cube_faces: bool,
     /// Set for a sampler the shader describes itself, which the runtime binds.
     pub inline_sampler: Option<crate::ir::InlineSampler>,
+    /// Byte offset of an indirect resource in the Metal buffer at this index.
+    pub argument_offset: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -223,6 +251,10 @@ pub struct EntryArtifact {
     pub stage: Stage,
     pub words: Vec<u32>,
     pub resources: Vec<ResourceBinding>,
+    /// The argument buffers the function takes.
+    pub argument_buffers: Vec<crate::ir::ArgumentBuffer>,
+    /// See [`EntryPoint::max_total_threads`].
+    pub max_total_threads: Option<u32>,
     pub required: RequiredFeatures,
     /// A vertex function's attributes, for `-[MTLFunction vertexAttributes]`.
     pub vertex_inputs: Vec<StageVariable>,
@@ -249,6 +281,8 @@ pub struct TranslatedLibrary {
     /// any has to be translated again for each set of values a function is
     /// made with.
     pub function_constants: Vec<FunctionConstantInfo>,
+    /// Entry names and their constant uses before specialization and folding.
+    pub function_reflection: Vec<FunctionReflection>,
     /// Entry points the source declares which could not be translated, and
     /// why: the rest of the library is usable, and asking for one of these
     /// reports its reason.
@@ -270,6 +304,15 @@ pub struct FunctionConstantInfo {
     pub encoding: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FunctionReflection {
+    pub name: String,
+    pub stage: Stage,
+    pub constants: Vec<FunctionConstantInfo>,
+    /// The emitted entry index, or `None` for a source template without code.
+    pub entry: Option<usize>,
+}
+
 pub fn emit_spirv(
     module: &Module,
     target: &TargetProfile,
@@ -281,6 +324,15 @@ pub fn emit_spirv(
             "the module's static initializers have not been run; specialize it first",
         ));
     }
+    let narrowed;
+    let module = match address::narrow(module, target)? {
+        Some(module) => {
+            module.verify()?;
+            narrowed = module;
+            &narrowed
+        }
+        None => module,
+    };
     let widened;
     let module = match widen::widen(module, target) {
         Some(module) => {
@@ -324,6 +376,7 @@ pub fn emit_spirv(
     Ok(TranslatedLibrary {
         entries,
         function_constants,
+        function_reflection: Vec::new(),
         rejected,
     })
 }
@@ -398,6 +451,7 @@ fn emit_entry(
     }
     hoist_phis(&mut function);
     reverse_post_order(&mut function);
+    function.verify()?;
     let function = &function;
     let mut emitter = Emitter::new(target);
     emitter.declare_globals(module, function)?;
@@ -428,6 +482,11 @@ fn emit_entry(
                 .execution_mode(function_id, ExecutionMode::LocalSize, [1, 1, 1])
         }
         Stage::Fragment => {
+            if entry.early_fragment_tests {
+                emitter
+                    .builder
+                    .execution_mode(function_id, ExecutionMode::EarlyFragmentTests, []);
+            }
             emitter
                 .builder
                 .execution_mode(function_id, ExecutionMode::OriginUpperLeft, [])
@@ -439,6 +498,11 @@ fn emit_entry(
         emitter
             .builder
             .execution_mode(function_id, ExecutionMode::DepthReplacing, []);
+    }
+    if emitter.writes_stencil {
+        emitter
+            .builder
+            .execution_mode(function_id, ExecutionMode::StencilRefReplacingEXT, []);
     }
     // Reflection is read from the completed module, so every declaration made
     // by any emitter path is reported without a second feature list to update.
@@ -464,6 +528,8 @@ fn emit_entry(
         .map_err(|error| emission(format!("emitted SPIR-V could not be parsed: {error}")))?;
     let (vertex_inputs, varyings) = interface_reflection(entry, function);
     Ok(EntryArtifact {
+        argument_buffers: entry.argument_buffers.clone(),
+        max_total_threads: entry.max_total_threads,
         name: function.name.clone(),
         stage: entry.stage,
         words,

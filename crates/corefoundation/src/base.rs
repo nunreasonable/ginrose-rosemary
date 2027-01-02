@@ -131,6 +131,31 @@ pub fn register(
     instance_size: usize,
     is_type: bool,
 ) -> &'static Class {
+    register_as(name, superclass, instance_size, is_type, false)
+}
+
+/// [`register`], with a word reserved after the body for each instance's
+/// reference count: for classes whose objects are retained and released
+/// constantly, which the runtime's shared table locks for. See
+/// [`Class::count_inline`].
+pub fn register_counted_inline(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    body_size: usize,
+    is_type: bool,
+) -> &'static Class {
+    let word = size_of::<usize>();
+    let instance_size = body_size.next_multiple_of(word) + word;
+    register_as(name, superclass, instance_size, is_type, true)
+}
+
+fn register_as(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    instance_size: usize,
+    is_type: bool,
+    counted_inline: bool,
+) -> &'static Class {
     objc::bootstrap();
     if let Some(existing) = objc::class::lookup(name) {
         return existing;
@@ -149,6 +174,17 @@ pub fn register(
         // classes of one name is the outcome that must not happen.
         None => return objc::class::lookup(name).expect("taken by another thread"),
     };
+    if counted_inline {
+        class.count_inline();
+    } else if let Some(offset) = class.inline_count_offset() {
+        // The body is laid from the `isa`, so it must end before the word the
+        // superclass counts in, which this class inherited.
+        assert!(
+            instance_size <= offset,
+            "{} lays its body over its superclass's reference count",
+            class.name_str()
+        );
+    }
     objc::class::register_pair(class);
     if is_type {
         note_type(class);
@@ -206,6 +242,8 @@ pub unsafe fn allocate<T>(class: &'static Class) -> *mut T {
 /// handles live for as long as the subsystem.
 static OPAQUE: std::sync::Mutex<std::collections::BTreeMap<usize, CFTypeID>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// CFRetain, CFRelease, CFEqual and CFHash ask of every object.
+static OPAQUE_FILTER: objc::address::AddressFilter = objc::address::AddressFilter::new();
 
 /// Record a handle before it is handed to a guest.
 pub fn note_opaque(handle: *const c_void) {
@@ -222,6 +260,7 @@ pub fn note_typed_opaque(handle: *const c_void, type_id: CFTypeID) {
     if handle.is_null() {
         return;
     }
+    OPAQUE_FILTER.insert(handle as usize);
     OPAQUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -239,6 +278,7 @@ pub fn forget_opaque(handle: *const c_void) {
 /// Whether `handle` is one of them.
 pub fn is_opaque(handle: CFTypeRef) -> bool {
     !handle.is_null()
+        && OPAQUE_FILTER.may_contain(handle as usize)
         && OPAQUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -248,7 +288,7 @@ pub fn is_opaque(handle: CFTypeRef) -> bool {
 /// The registered type of an opaque handle, including `Some(0)` for an
 /// untyped one.
 pub fn opaque_type_id(handle: CFTypeRef) -> Option<CFTypeID> {
-    (!handle.is_null())
+    (!handle.is_null() && OPAQUE_FILTER.may_contain(handle as usize))
         .then(|| {
             OPAQUE
                 .lock()
@@ -298,17 +338,18 @@ pub fn named_string_globals(names: &[&str]) -> Vec<(String, u64)> {
 /// a different class, and `preferences` wants it deliberately; this is the
 /// ordinary string every other caller was building.
 pub fn interned_name(text: &str) -> u64 {
-    static STRINGS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+    static STRINGS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
     crate::bootstrap();
     let mut strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, object)) = strings.iter().find(|(t, _)| t == text) {
+    if let Some(object) = strings.get(text) {
         return *object;
     }
     let object = crate::string::from_bytes(text.as_bytes(), false);
     // Retained forever: a global a guest may release is one it can make dangle.
     objc::arc::make_immortal(object as objc::object::Id);
     let address = object as usize as u64;
-    strings.push((text.to_string(), address));
+    strings.insert(text.to_string(), address);
     address
 }
 

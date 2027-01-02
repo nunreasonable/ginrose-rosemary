@@ -83,9 +83,28 @@ unsafe fn once_with(predicate: *mut c_void, body: impl FnOnce()) {
     state.store(DONE, Ordering::Release);
 }
 
+/// Set in a `fork` child whose parent had threads other than the forking one.
+static FORK_OF_MULTITHREADED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Record, in a `fork` child, how many threads its parent had.
+pub fn forked(parent_threads: usize) {
+    FORK_OF_MULTITHREADED.store(parent_threads > 1, Ordering::Relaxed);
+}
+
+/// `bool _dispatch_is_fork_of_multithreaded_parent(void)`: whether this
+/// process is a `fork` child whose parent's other threads may have held locks
+/// and queues it now has copies of, which only `exec` makes safe again.
+extern "C" fn is_fork_of_multithreaded_parent() -> bool {
+    FORK_OF_MULTITHREADED.load(Ordering::Relaxed)
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::DISPATCH {
+        // Its own underscore, in addition to Mach-O's.
+        "_dispatch_is_fork_of_multithreaded_parent" => is_fork_of_multithreaded_parent,
         "dispatch_queue_create" => queue::queue_create,
+        "dispatch_queue_attr_make_with_qos_class" => queue::attr_make_with_qos_class,
         "dispatch_queue_create_with_target" => queue::queue_create_with_target,
         "dispatch_queue_get_label" => queue::queue_get_label,
         "dispatch_get_global_queue" => queue::get_global_queue,
@@ -119,6 +138,7 @@ exports::exports! {
         "dispatch_set_finalizer_f" => object::set_finalizer_f,
         "dispatch_suspend" => queue::suspend,
         "dispatch_resume" => queue::resume,
+        "dispatch_activate" => queue::activate,
         "dispatch_source_create" => source::create,
         "dispatch_source_set_event_handler" => source::set_event_handler,
         "dispatch_source_set_event_handler_f" => source::set_event_handler_f,
@@ -144,6 +164,9 @@ exports::exports! {
         "__dispatch_source_type_signal" => source::type_signal(),
         "__dispatch_source_type_vnode" => source::type_vnode(),
         "__dispatch_source_type_timer" => source::type_timer(),
+        "__dispatch_source_type_mach_recv" => source::type_mach_recv(),
+        "__dispatch_source_type_proc" => source::type_proc(),
+        "__dispatch_source_type_memorypressure" => source::type_memorypressure(),
     }
 }
 
@@ -175,5 +198,14 @@ mod tests {
         // SAFETY: the null case returns before any load.
         unsafe { once_f(std::ptr::null_mut(), std::ptr::null_mut(), Some(count)) };
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    /// A type a guest cannot import reads as null, which no source has.
+    #[test]
+    fn the_process_source_type_is_published() {
+        let mut published = exports::Recording::default();
+        provide(&mut published);
+        let name = "__dispatch_source_type_proc".to_owned();
+        assert!(published.data.contains(&(name, source::type_proc())));
     }
 }

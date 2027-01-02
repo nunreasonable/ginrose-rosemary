@@ -7,19 +7,66 @@ use machish::image::lsda::Lsda;
 use machish::image::{MachObject, UnwindInfo};
 use machish::memory::AddressSpace;
 use machish::report::ImageReport;
-use machish::spec::arch::X86_64;
+use machish::spec::MachSpec;
+
+use crate::guest::{Guest, with_guest};
 
 /// The selector a class's `+load` is sent as.
 const LOAD_SELECTOR: &str = "load";
+
+/// Why an address is an entry, in the order [`of`] adds them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// An earlier run had to JIT it.
+    Profiled,
+    /// A `+load` method.
+    Load,
+    /// Any other Objective-C method.
+    Method,
+    Initializer,
+    EntryPoint,
+    /// A function with an exception table.
+    Unwind,
+    FunctionStart,
+}
+
+impl Source {
+    pub const ALL: [Source; 7] = [
+        Source::Profiled,
+        Source::Load,
+        Source::Method,
+        Source::Initializer,
+        Source::EntryPoint,
+        Source::Unwind,
+        Source::FunctionStart,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+}
 
 /// One image's entry points.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Entries {
     /// Slid addresses in priority order, each once.
     pub order: Vec<u64>,
+    /// Why each of `order` is an entry.
+    pub sources: Vec<Source>,
+    /// How many of `order` start-up needs: what earlier runs executed and what runs
+    /// before `main`. The rest is every other function the image has.
+    pub hot: usize,
     /// Every `LC_FUNCTION_STARTS` entry and landing pad, slid and ascending: the
     /// addresses a region declares as resume points when it holds them.
     pub declared: Vec<u64>,
+}
+
+impl Entries {
+    /// How many entries came from each [`Source`].
+    pub fn by_source(&self) -> [usize; Source::COUNT] {
+        let mut counts = [0; Source::COUNT];
+        for &source in &self.sources {
+            counts[source as usize] += 1;
+        }
+        counts
+    }
 }
 
 /// What the file says about an image's code, independent of where it was placed.
@@ -32,7 +79,11 @@ pub struct Layout {
 impl Layout {
     /// Reads `bytes`, the image's file, as placed at `slide`.
     pub fn parse(bytes: &[u8], slide: u64) -> machish::Result<Self> {
-        let obj = MachObject::parse_any(bytes, X86_64)?;
+        with_guest!(C => Self::parse_as(bytes, C::SPEC, slide))
+    }
+
+    fn parse_as<S: MachSpec>(bytes: &[u8], spec: S, slide: u64) -> machish::Result<Self> {
+        let obj = MachObject::parse_any(bytes, spec)?;
         let function_starts = match obj.section("__TEXT", "__text") {
             Some(text) => machish::image::function_ranges(&obj, text.addr, text.addr + text.size)?
                 .into_iter()
@@ -50,10 +101,15 @@ impl Layout {
 /// `report`'s entries, read from `memory` (its exception tables) and `layout`, with
 /// `profiled` the unslid addresses earlier runs had to JIT.
 ///
-/// The order is the roadmap's: Objective-C `IMP`s with every `+load` first, which
-/// realization reaches before `main`; initializers; functions with an exception
-/// table, then their landing pads; the entry point; what earlier runs executed; and
-/// every other function start.
+/// What earlier runs executed comes first, since it is what the next run will
+/// execute; then what start-up reaches before `main`: every `+load`, the other
+/// Objective-C `IMP`s, initializers and the entry point. Those are hot. Then, cold, functions
+/// with an exception table and every other function start.
+///
+/// Landing pads are not entries of their own: they run only when an exception is
+/// thrown, and their regions mostly repeat cleanup code other pads share (in Roblox,
+/// half of every instruction compiled). One a run reaches is profiled like any other
+/// miss, and a region that holds one declares it.
 pub fn of<M: AddressSpace + ?Sized>(
     report: &ImageReport,
     memory: &M,
@@ -62,6 +118,10 @@ pub fn of<M: AddressSpace + ?Sized>(
 ) -> Entries {
     let slide = report.slide;
     let mut order = Ordered::new(report);
+
+    for &address in profiled {
+        order.push(address.wrapping_add(slide), Source::Profiled);
+    }
 
     if let Some(objc) = &report.objc {
         let class_loads = objc
@@ -72,41 +132,35 @@ pub fn of<M: AddressSpace + ?Sized>(
         let category_loads = objc.categories.iter().flat_map(|c| c.class_methods.iter());
         for method in class_loads.chain(category_loads) {
             if method.name == LOAD_SELECTOR {
-                order.push(method.imp);
+                order.push(method.imp, Source::Load);
             }
         }
         for imp in objc.implementations() {
-            order.push(imp);
+            order.push(imp, Source::Method);
         }
     }
 
     for &initializer in &report.initializers {
-        order.push(initializer);
+        order.push(initializer, Source::Initializer);
     }
+
+    if let Some(entry) = report.entry {
+        order.push(entry, Source::EntryPoint);
+    }
+    let hot = order.addresses.len();
 
     let mut pads = Vec::new();
     for entry in layout.unwind.entries() {
         let Some(lsda) = entry.lsda else {
             continue;
         };
-        order.push(entry.function);
+        order.push(entry.function, Source::Unwind);
         // A table that will not parse leaves only its function to compile; the
         // unwinder refuses the same table at run time.
         let Ok(table) = Lsda::parse(lsda, entry.function, memory) else {
             continue;
         };
-        for pad in table.landing_pads(memory).unwrap_or_default() {
-            order.push(pad);
-            pads.push(pad);
-        }
-    }
-
-    if let Some(entry) = report.entry {
-        order.push(entry);
-    }
-
-    for &address in profiled {
-        order.push(address.wrapping_add(slide));
+        pads.extend(table.landing_pads(memory).unwrap_or_default());
     }
 
     let starts: Vec<u64> = layout
@@ -115,7 +169,7 @@ pub fn of<M: AddressSpace + ?Sized>(
         .map(|start| start.wrapping_add(slide))
         .collect();
     for &start in &starts {
-        order.push(start);
+        order.push(start, Source::FunctionStart);
     }
 
     let mut declared = starts;
@@ -124,6 +178,8 @@ pub fn of<M: AddressSpace + ?Sized>(
     declared.dedup();
     Entries {
         order: order.addresses,
+        sources: order.sources,
+        hot,
         declared,
     }
 }
@@ -133,6 +189,7 @@ struct Ordered<'a> {
     report: &'a ImageReport,
     seen: HashSet<u64>,
     addresses: Vec<u64>,
+    sources: Vec<Source>,
 }
 
 impl<'a> Ordered<'a> {
@@ -141,13 +198,15 @@ impl<'a> Ordered<'a> {
             report,
             seen: HashSet::new(),
             addresses: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
-    fn push(&mut self, address: u64) {
+    fn push(&mut self, address: u64, source: Source) {
         let in_image = crate::program::code_image_in(self.report, address).is_some();
         if in_image && self.seen.insert(address) {
             self.addresses.push(address);
+            self.sources.push(source);
         }
     }
 }
@@ -180,6 +239,7 @@ mod tests {
             ivars: Vec::new(),
             properties: Vec::new(),
             protocols: Vec::new(),
+            swift_initializer: 0,
         }
     }
 
@@ -238,13 +298,29 @@ mod tests {
         assert_eq!(
             entries.order,
             [
+                TEXT + 0x70, // profiled
                 TEXT + 0x10, // +load
                 TEXT + 0x30, // instance method
                 TEXT + 0x20, // class method
                 TEXT + 0x40, // initializer
                 TEXT + 0x50, // entry point
-                TEXT + 0x70, // profiled
                 TEXT + 0x60, // remaining function start
+            ]
+        );
+        assert_eq!(
+            entries.hot, 6,
+            "everything before the remaining start is hot"
+        );
+        assert_eq!(
+            entries.sources,
+            [
+                Source::Profiled,
+                Source::Load,
+                Source::Method,
+                Source::Method,
+                Source::Initializer,
+                Source::EntryPoint,
+                Source::FunctionStart,
             ]
         );
     }

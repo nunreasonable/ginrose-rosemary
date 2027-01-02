@@ -20,24 +20,50 @@ const STATIC_CODE_NOT_FOUND: OSStatus = -67068;
 const UNSIGNED: OSStatus = -67062;
 /// `errSecCSReqFailed`: the code does not satisfy the requirement.
 const REQ_FAILED: OSStatus = -67050;
+/// `errSecCSReqInvalid`: a requirement that cannot be read.
+const REQ_INVALID: OSStatus = -67052;
+/// `errSecCSUnimplemented`.
+const UNIMPLEMENTED: OSStatus = -67072;
 
 /// `CSMAGIC_EMBEDDED_SIGNATURE`: the superblob `LC_CODE_SIGNATURE` points at.
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 /// `CSMAGIC_EMBEDDED_ENTITLEMENTS`: the XML entitlements blob.
 const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
+/// `CSMAGIC_CODEDIRECTORY`.
+const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+/// `CSSLOT_CODEDIRECTORY`.
+const CSSLOT_CODEDIRECTORY: u32 = 0;
+/// `CSSLOT_REQUIREMENTS`.
+const CSSLOT_REQUIREMENTS: u32 = 2;
 /// `CSSLOT_ENTITLEMENTS`.
 const CSSLOT_ENTITLEMENTS: u32 = 5;
+/// Where `CS_CodeDirectory.identOffset` sits: after `magic`, `length`,
+/// `version`, `flags` and `hashOffset`.
+const CODEDIRECTORY_IDENT_OFFSET: usize = 20;
+/// Where `CS_CodeDirectory.version` sits.
+const CODEDIRECTORY_VERSION: usize = 8;
+/// Where `CS_CodeDirectory.teamOffset` sits.
+const CODEDIRECTORY_TEAM_OFFSET: usize = 48;
+/// `CS_SUPPORTSTEAMID`: the first version with a team offset.
+const CODEDIRECTORY_SUPPORTS_TEAM_ID: u32 = 0x20200;
 
 /// A `SecCodeRef` or a `SecRequirementRef`.
 ///
-/// One class for both: nothing here tells them apart, and a guest holds each
-/// only to pass it back. The payload is what the handle was made from - the
-/// requirement's text, or the running program's path - so that a report can say
-/// which requirement was not met rather than only that one was not.
+/// One class for both, told apart by `kind`. The payload is what the handle was
+/// made from - the requirement's text, or the code's path - so that a report can
+/// say which requirement was not met rather than only that one was not.
 #[repr(C)]
 struct Body {
     isa: *const Class,
+    kind: Kind,
     description: CFTypeRef,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Kind {
+    Code,
+    Requirement,
 }
 
 fn class() -> &'static Class {
@@ -66,14 +92,17 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: objc::sel::Sel) {
 }
 
 /// A handle carrying `description`, owned by the caller.
-fn new(description: CFTypeRef) -> CFTypeRef {
+fn new(kind: Kind, description: CFTypeRef) -> CFTypeRef {
     // SAFETY: `Body` is the registered layout.
     let body = unsafe { corefoundation::base::allocate::<Body>(class()) };
     if body.is_null() {
         return std::ptr::null();
     }
     // SAFETY: a freshly allocated body.
-    unsafe { (*body).description = description };
+    unsafe {
+        (*body).kind = kind;
+        (*body).description = description;
+    }
     body as CFTypeRef
 }
 
@@ -82,6 +111,16 @@ fn new(description: CFTypeRef) -> CFTypeRef {
 /// `object` is null or an object this runtime allocated.
 unsafe fn is_ours(object: CFTypeRef) -> bool {
     unsafe { corefoundation::base::is_kind_of(object, class()) }
+}
+
+/// Whether `object` is one of this module's handles of `kind`.
+///
+/// # Safety
+///
+/// `object` is null or an object this runtime allocated.
+unsafe fn is(object: CFTypeRef, kind: Kind) -> bool {
+    // SAFETY: as the caller states; the layout is this class's once it is ours.
+    unsafe { is_ours(object) && (*(object as *const Body)).kind == kind }
 }
 
 /// `OSStatus SecRequirementCreateWithString(CFStringRef text, SecCSFlags flags,
@@ -108,29 +147,116 @@ pub unsafe extern "C" fn SecRequirementCreateWithString(
     }
     let held = objc::arc::retain(text as Id) as CFTypeRef;
     // SAFETY: the caller states it is writable.
-    unsafe { *requirement = new(held) };
+    unsafe { *requirement = new(Kind::Requirement, held) };
     SUCCESS
 }
 
 /// `OSStatus SecRequirementCreateWithData(CFDataRef data, SecCSFlags flags,
 /// SecRequirementRef *requirement)`
 ///
-/// The compiled form of the same thing. Kept with no description, because the
-/// bytes are a requirement blob this tree does not decode.
+/// The compiled form of the same thing, kept as its text. A blob this tree
+/// cannot decode is kept with no description, so it still checks the way any
+/// other requirement does - see [`SecCodeCheckValidity`].
 ///
 /// # Safety
 ///
-/// As [`SecRequirementCreateWithString`].
+/// As [`SecRequirementCreateWithString`]; `data` is null or a CF object.
 pub unsafe extern "C" fn SecRequirementCreateWithData(
-    _data: CFTypeRef,
+    data: CFTypeRef,
     _flags: u32,
     requirement: *mut CFTypeRef,
 ) -> OSStatus {
     if requirement.is_null() {
         return PARAM;
     }
+    // SAFETY: as the caller states.
+    let text = unsafe { corefoundation::collections::data(data) }
+        .and_then(|bytes| crate::requirement::decompile(bytes))
+        .map_or(std::ptr::null(), |text| {
+            corefoundation::string::from_bytes(text.as_bytes(), false)
+        });
     // SAFETY: the caller states it is writable.
-    unsafe { *requirement = new(std::ptr::null()) };
+    unsafe { *requirement = new(Kind::Requirement, text) };
+    SUCCESS
+}
+
+/// `OSStatus SecRequirementCopyString(SecRequirementRef requirement,
+/// SecCSFlags flags, CFStringRef *text)`
+///
+/// FIXME (ACCURACY): a requirement made from text answers that text as given,
+/// where macOS answers its canonical spelling (compiled, then written out).
+///
+/// # Safety
+///
+/// `requirement` is null or an object this runtime allocated; `text` is null
+/// or writable.
+pub unsafe extern "C" fn SecRequirementCopyString(
+    requirement: CFTypeRef,
+    _flags: u32,
+    text: *mut CFTypeRef,
+) -> OSStatus {
+    if text.is_null() {
+        return PARAM;
+    }
+    // SAFETY: as the caller states.
+    if !unsafe { is(requirement, Kind::Requirement) } {
+        return INVALID_OBJECT_REF;
+    }
+    // SAFETY: one of this module's handles.
+    let description = unsafe { (*(requirement as *const Body)).description };
+    if description.is_null() {
+        return REQ_INVALID;
+    }
+    // SAFETY: the caller states it is writable; the copy is the caller's.
+    unsafe { *text = objc::arc::retain(description as Id) as CFTypeRef };
+    SUCCESS
+}
+
+/// `OSStatus SecCodeCopyDesignatedRequirement(SecStaticCodeRef code,
+/// SecCSFlags flags, SecRequirementRef *requirement)`
+///
+/// The explicit designated requirement the code's signature carries, read from
+/// its requirement set.
+///
+/// # Safety
+///
+/// `code` is null or an object this runtime allocated; `requirement` is null or
+/// writable.
+pub unsafe extern "C" fn SecCodeCopyDesignatedRequirement(
+    code: CFTypeRef,
+    _flags: u32,
+    requirement: *mut CFTypeRef,
+) -> OSStatus {
+    if requirement.is_null() {
+        return OBJECT_REQUIRED;
+    }
+    // SAFETY: as the caller states.
+    if !unsafe { is(code, Kind::Code) } {
+        return INVALID_OBJECT_REF;
+    }
+    // SAFETY: a code handle, whose description is its path.
+    let Some(path) = (unsafe { description(code) }) else {
+        return INVALID_OBJECT_REF;
+    };
+    let Ok(bytes) = read_code(&path) else {
+        return STATIC_CODE_NOT_FOUND;
+    };
+    let Some(signature) = superblob(&bytes) else {
+        return UNSIGNED;
+    };
+    let explicit = blob_in_slot(signature, CSSLOT_REQUIREMENTS)
+        .and_then(|set| crate::requirement::in_set(set, crate::requirement::DESIGNATED));
+    // Without an explicit one macOS synthesizes it from the certificate chain,
+    // which this does not read.
+    let Some(explicit) = explicit else {
+        return UNIMPLEMENTED;
+    };
+    let Some(text) = crate::requirement::decompile(explicit) else {
+        return REQ_INVALID;
+    };
+    let text = corefoundation::string::from_bytes(text.as_bytes(), false);
+    // SAFETY: the caller states it is writable.
+    unsafe { *requirement = new(Kind::Requirement, text) };
     SUCCESS
 }
 
@@ -143,12 +269,107 @@ pub unsafe extern "C" fn SecCodeCopySelf(_flags: u32, out: *mut CFTypeRef) -> OS
     if out.is_null() {
         return PARAM;
     }
-    let path = std::env::current_exe()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let path = darwin::process::me().map(|me| me.path).unwrap_or_default();
     let description = corefoundation::string::from_bytes(path.as_bytes(), false);
     // SAFETY: the caller states it is writable.
-    unsafe { *out = new(description) };
+    unsafe { *out = new(Kind::Code, description) };
+    SUCCESS
+}
+
+/// `errSecCSNoSuchCode`: no running code has the attributes asked for.
+const NO_SUCH_CODE: OSStatus = -67065;
+/// Where the process id sits in an `audit_token_t`.
+const AUDIT_TOKEN_PID: usize = 5;
+
+/// The process a `SecCodeCopyGuestWithAttributes` dictionary names, by its id
+/// or by its audit token.
+///
+/// # Safety
+///
+/// `attributes` is null or a live `CFDictionary`.
+unsafe fn guest_pid(attributes: CFTypeRef) -> Option<i32> {
+    // SAFETY: the caller's guarantee.
+    let value = unsafe { corefoundation::propertylist::value_of(attributes) }?;
+    if let Some(corefoundation::plist::Value::Integer(pid)) = value.get("pid") {
+        return i32::try_from(*pid).ok();
+    }
+    let Some(corefoundation::plist::Value::Data(token)) = value.get("audit") else {
+        return None;
+    };
+    let (words, _) = token.as_chunks::<4>();
+    Some(i32::from_ne_bytes(*words.get(AUDIT_TOKEN_PID)?))
+}
+
+/// `OSStatus SecCodeCopyGuestWithAttributes(SecCodeRef host, CFDictionaryRef
+/// attributes, SecCSFlags flags, SecCodeRef *guest)`
+///
+/// # Safety
+///
+/// `attributes` is null or a live `CFDictionary`, and `out` null or writable.
+pub unsafe extern "C" fn SecCodeCopyGuestWithAttributes(
+    _host: CFTypeRef,
+    attributes: CFTypeRef,
+    _flags: u32,
+    out: *mut CFTypeRef,
+) -> OSStatus {
+    if out.is_null() {
+        return OBJECT_REQUIRED;
+    }
+    // SAFETY: the caller's guarantee.
+    let process = unsafe { guest_pid(attributes) }.and_then(darwin::process::describe);
+    let Some(process) = process else {
+        return NO_SUCH_CODE;
+    };
+    let description = corefoundation::string::from_bytes(process.path.as_bytes(), false);
+    // SAFETY: writable, checked above.
+    unsafe { *out = new(Kind::Code, description) };
+    SUCCESS
+}
+
+/// `OSStatus SecCodeCopySigningInformation(SecStaticCodeRef, SecCSFlags,
+/// CFDictionaryRef *)`
+///
+/// What the signature itself states. The certificates are left out, which the
+/// caller sees as an ad hoc signature's missing key.
+///
+/// # Safety
+///
+/// `code` is null or an object this runtime allocated; `out` is null or writable.
+pub unsafe extern "C" fn SecCodeCopySigningInformation(
+    code: CFTypeRef,
+    _flags: u32,
+    out: *mut CFTypeRef,
+) -> OSStatus {
+    use corefoundation::plist::Value;
+    if out.is_null() {
+        return OBJECT_REQUIRED;
+    }
+    // SAFETY: the caller's guarantee; the description is read once it is ours.
+    let path = unsafe {
+        if !is(code, Kind::Code) {
+            return INVALID_OBJECT_REF;
+        }
+        description(code)
+    };
+    let Some(path) = path else {
+        return INVALID_OBJECT_REF;
+    };
+    let Ok(bytes) = read_code(&path) else {
+        return STATIC_CODE_NOT_FOUND;
+    };
+    let mut entries = std::collections::BTreeMap::new();
+    if let Some(identifier) = signing_identifier(&bytes) {
+        entries.insert("identifier".to_string(), Value::String(identifier));
+    }
+    if let Some(team) = team_identifier(&bytes) {
+        entries.insert("teamid".to_string(), Value::String(team));
+    }
+    if let Some(held) = entitlements(&bytes) {
+        entries.insert("entitlements-dict".to_string(), held);
+    }
+    let information = corefoundation::propertylist::object_from_value(&Value::Dictionary(entries));
+    // SAFETY: writable, checked above.
+    unsafe { *out = information.unwrap_or(std::ptr::null()) };
     SUCCESS
 }
 
@@ -205,12 +426,12 @@ pub unsafe extern "C" fn SecStaticCodeCreateWithPath(
     else {
         return PARAM;
     };
-    if !std::path::Path::new(&path).exists() {
+    if !prefix::ns::existing_host_path(&path).exists() {
         return STATIC_CODE_NOT_FOUND;
     }
     let description = corefoundation::string::from_bytes(path.as_bytes(), false);
     // SAFETY: the caller states it is writable.
-    unsafe { *out = new(description) };
+    unsafe { *out = new(Kind::Code, description) };
     SUCCESS
 }
 
@@ -267,7 +488,7 @@ pub unsafe extern "C" fn SecStaticCodeCheckValidityWithErrors(
     let Some(path) = path else {
         return INVALID_OBJECT_REF;
     };
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = read_code(&path) else {
         return STATIC_CODE_NOT_FOUND;
     };
     match entitlements(&bytes) {
@@ -275,6 +496,11 @@ pub unsafe extern "C" fn SecStaticCodeCheckValidityWithErrors(
         Some(held) if held.get(&entitlement).is_some() => SUCCESS,
         Some(_) => REQ_FAILED,
     }
+}
+
+/// The bytes of the code at `path`, as the guest spells it.
+pub(crate) fn read_code(path: &str) -> std::io::Result<Vec<u8>> {
+    std::fs::read(prefix::ns::existing_host_path(path))
 }
 
 /// The text a handle was made from.
@@ -314,20 +540,54 @@ unsafe fn required_entitlement(requirement: CFTypeRef) -> Option<String> {
 /// The entitlements the guest's slice of `bytes` is signed with, or `None` for
 /// an image with no signature. A signature without an entitlements blob holds
 /// none, which is an empty dictionary rather than an unsigned image.
-fn entitlements(bytes: &[u8]) -> Option<corefoundation::plist::Value> {
+pub(crate) fn entitlements(bytes: &[u8]) -> Option<corefoundation::plist::Value> {
+    let blob = blob_in_slot(superblob(bytes)?, CSSLOT_ENTITLEMENTS);
+    let Some(blob) = blob else {
+        return Some(corefoundation::plist::Value::Dictionary(Default::default()));
+    };
+    (be32(blob, 0)? == CSMAGIC_EMBEDDED_ENTITLEMENTS).then_some(())?;
+    corefoundation::plist::parse(blob.get(8..)?).ok()
+}
+
+/// The identifier the guest's slice of `bytes` is signed as, or `None` for an
+/// image with no signature.
+pub(crate) fn signing_identifier(bytes: &[u8]) -> Option<String> {
+    identifier_in(superblob(bytes)?)
+}
+
+/// The team the guest's slice of `bytes` is signed by.
+fn team_identifier(bytes: &[u8]) -> Option<String> {
+    let directory = blob_in_slot(superblob(bytes)?, CSSLOT_CODEDIRECTORY)?;
+    if be32(directory, CODEDIRECTORY_VERSION)? < CODEDIRECTORY_SUPPORTS_TEAM_ID {
+        return None;
+    }
+    let start = be32(directory, CODEDIRECTORY_TEAM_OFFSET)? as usize;
+    if start == 0 {
+        return None;
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(directory.get(start..)?).ok()?;
+    Some(text.to_str().ok()?.to_string())
+}
+
+fn identifier_in(superblob: &[u8]) -> Option<String> {
+    let directory = blob_in_slot(superblob, CSSLOT_CODEDIRECTORY)?;
+    if be32(directory, 0)? != CSMAGIC_CODEDIRECTORY {
+        return None;
+    }
+    let start = be32(directory, CODEDIRECTORY_IDENT_OFFSET)? as usize;
+    let name = std::ffi::CStr::from_bytes_until_nul(directory.get(start..)?).ok()?;
+    name.to_str().ok().map(str::to_owned)
+}
+
+/// The `CS_SuperBlob` of the guest's slice of `bytes`, if it is signed.
+fn superblob(bytes: &[u8]) -> Option<&[u8]> {
     let signature = match darwin::sysctl::guest_arch() {
         darwin::sysctl::GuestArch::X86_64 => signature_of(bytes, machish::spec::arch::X86_64),
         darwin::sysctl::GuestArch::Arm64 => signature_of(bytes, machish::spec::arch::Arm64),
     };
     let (image, data) = signature?;
     let start = data.dataoff as usize;
-    let superblob = image.get(start..start.checked_add(data.datasize as usize)?)?;
-    let blob = blob_in_slot(superblob, CSSLOT_ENTITLEMENTS);
-    let Some(blob) = blob else {
-        return Some(corefoundation::plist::Value::Dictionary(Default::default()));
-    };
-    (be32(blob, 0)? == CSMAGIC_EMBEDDED_ENTITLEMENTS).then_some(())?;
-    corefoundation::plist::parse(blob.get(8..)?).ok()
+    image.get(start..start.checked_add(data.datasize as usize)?)
 }
 
 /// The thin image for `spec` and its `LC_CODE_SIGNATURE`, if it has one.
@@ -373,7 +633,11 @@ exports::exports! {
         "SecStaticCodeCheckValidityWithErrors" => SecStaticCodeCheckValidityWithErrors,
         "SecRequirementCreateWithString" => SecRequirementCreateWithString,
         "SecRequirementCreateWithData" => SecRequirementCreateWithData,
+        "SecRequirementCopyString" => SecRequirementCopyString,
+        "SecCodeCopyDesignatedRequirement" => SecCodeCopyDesignatedRequirement,
         "SecCodeCopySelf" => SecCodeCopySelf,
+        "SecCodeCopyGuestWithAttributes" => SecCodeCopyGuestWithAttributes,
+        "SecCodeCopySigningInformation" => SecCodeCopySigningInformation,
         "SecCodeCheckValidity" => SecCodeCheckValidity,
     }
 }
@@ -423,14 +687,33 @@ mod tests {
         let mut blob = CSMAGIC_EMBEDDED_ENTITLEMENTS.to_be_bytes().to_vec();
         blob.extend_from_slice(&(8 + entitlements.len() as u32).to_be_bytes());
         blob.extend_from_slice(entitlements);
+        single_slot_superblob(CSSLOT_ENTITLEMENTS, &blob)
+    }
+
+    fn single_slot_superblob(slot: u32, blob: &[u8]) -> Vec<u8> {
         let offset = 12 + 8;
         let mut superblob = CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes().to_vec();
         superblob.extend_from_slice(&((offset + blob.len()) as u32).to_be_bytes());
         superblob.extend_from_slice(&1u32.to_be_bytes());
-        superblob.extend_from_slice(&CSSLOT_ENTITLEMENTS.to_be_bytes());
+        superblob.extend_from_slice(&slot.to_be_bytes());
         superblob.extend_from_slice(&(offset as u32).to_be_bytes());
-        superblob.extend_from_slice(&blob);
+        superblob.extend_from_slice(blob);
         superblob
+    }
+
+    #[test]
+    fn reads_the_signing_identifier_from_the_code_directory() {
+        let name = b"io.example.app\0";
+        let header = CODEDIRECTORY_IDENT_OFFSET + 4;
+        let mut directory = CSMAGIC_CODEDIRECTORY.to_be_bytes().to_vec();
+        directory.extend_from_slice(&((header + name.len()) as u32).to_be_bytes());
+        directory.resize(CODEDIRECTORY_IDENT_OFFSET, 0);
+        directory.extend_from_slice(&(header as u32).to_be_bytes());
+        directory.extend_from_slice(name);
+        let superblob = single_slot_superblob(CSSLOT_CODEDIRECTORY, &directory);
+        assert_eq!(identifier_in(&superblob).as_deref(), Some("io.example.app"));
+        let unsigned = single_slot_superblob(CSSLOT_ENTITLEMENTS, &directory);
+        assert_eq!(identifier_in(&unsigned), None);
     }
 
     #[test]

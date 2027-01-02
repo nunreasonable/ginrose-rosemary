@@ -20,8 +20,148 @@ unsafe extern "C" fn lookup(receiver: Id, sel: Sel, slot: *mut Id) -> *const c_v
         true => unrecognised_logged as *const c_void,
         false => unrecognised as *const c_void,
     };
+    let generation = crate::class::generation();
     // SAFETY: the caller's obligations.
-    unsafe { resolve(receiver, sel, slot) }.unwrap_or(refused)
+    let resolved = unsafe { resolve(receiver, sel, slot) };
+    if let Some(imp) = resolved {
+        // SAFETY: as above.
+        unsafe { sends::remember(receiver, sel, slot, imp, generation) };
+    }
+    resolved.unwrap_or(refused)
+}
+
+/// Every send [`msg_send`] resolved, cached by the receiver's class and the
+/// selector, which its x86-64 prologue probes before it saves a register.
+///
+/// A message from a game is a Metal or Foundation call, tens of thousands a
+/// frame; spilling every argument register to ask Rust was most of their cost.
+/// An entry is a sequence lock: odd while it is written, so a probe which reads
+/// the same even sequence before and after its loads saw a whole entry. Writers
+/// take [`WRITER`]; the probe takes nothing.
+mod sends {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    /// log2 of the entry count. A game sends to thousands of distinct
+    /// (class, selector) pairs a frame, and one entry per index means two hot
+    /// pairs on the same index evict each other on every send: at 4096 entries
+    /// the refills were a measurable share of a game's main thread. 32768
+    /// entries is one MiB of table.
+    pub(super) const BITS: u32 = 15;
+    /// Fibonacci hashing keeps the product's top bits, so the multiplier has
+    /// to span all 64: a 32-bit one maps keys less than ~2^21 apart, as
+    /// interned selectors and neighbouring classes are, to the same entry.
+    pub(super) const MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    #[repr(C, align(32))]
+    pub(super) struct Entry {
+        sequence: AtomicU64,
+        class: AtomicUsize,
+        sel: AtomicUsize,
+        imp: AtomicUsize,
+    }
+
+    #[allow(clippy::declare_interior_mutable_const)]
+    const EMPTY: Entry = Entry {
+        sequence: AtomicU64::new(0),
+        class: AtomicUsize::new(0),
+        sel: AtomicUsize::new(0),
+        imp: AtomicUsize::new(0),
+    };
+
+    pub(super) static TABLE: [Entry; 1 << BITS] = [EMPTY; 1 << BITS];
+    /// Held by a writer, and `true` while any entry may be filled.
+    static WRITER: Mutex<bool> = Mutex::new(false);
+
+    /// The entry the probe reads for `(class, sel)`: the same arithmetic as
+    /// its assembly.
+    pub(super) fn index(class: usize, sel: usize) -> usize {
+        let key = ((class as u64) << 7) ^ sel as u64;
+        (key.wrapping_mul(MULTIPLIER) >> (64 - BITS)) as usize
+    }
+
+    /// The `IMP` cached for `(class, sel)`, read as the probe reads it.
+    #[cfg(test)]
+    pub(super) fn cached(class: usize, sel: usize) -> Option<usize> {
+        let entry = &TABLE[index(class, sel)];
+        let before = entry.sequence.load(Ordering::Acquire);
+        let found = (entry.class.load(Ordering::Acquire) == class
+            && entry.sel.load(Ordering::Acquire) == sel)
+            .then(|| entry.imp.load(Ordering::Acquire));
+        (before.is_multiple_of(2) && entry.sequence.load(Ordering::Acquire) == before)
+            .then_some(found)
+            .flatten()
+    }
+
+    /// Cache what [`resolve`] found for a direct send, unless the receiver was
+    /// forwarded, its class is still being initialized, a method table changed
+    /// since `generation`, or hardening is on (the probe checks nothing).
+    ///
+    /// # Safety
+    ///
+    /// As [`lookup`].
+    pub(super) unsafe fn remember(
+        receiver: Id,
+        sel: Sel,
+        slot: *mut Id,
+        imp: *const c_void,
+        generation: usize,
+    ) {
+        if !cfg!(target_arch = "x86_64") || crate::debug::enabled() {
+            return;
+        }
+        // SAFETY: the trampoline's spill slot, by the caller.
+        if !slot.is_null() && unsafe { *slot } != receiver {
+            return;
+        }
+        // SAFETY: a live object, whose first word is what the probe reads.
+        let isa = unsafe { *(receiver as *const usize) };
+        // SAFETY: `resolve` just found a method on this class.
+        let Some(class) = (unsafe { crate::class::from_ptr(isa as *const crate::class::Class) })
+        else {
+            return;
+        };
+        if !crate::class::is_initialized(class) {
+            return;
+        }
+        // A send which finds the lock taken skips the cache rather than
+        // queue behind it: two hot sends sharing an entry would otherwise
+        // serialize every thread sending either.
+        let Ok(mut filled) = WRITER.try_lock() else {
+            return;
+        };
+        if crate::class::generation() != generation {
+            return;
+        }
+        *filled = true;
+        let entry = &TABLE[index(isa, sel as usize)];
+        let sequence = entry.sequence.load(Ordering::Relaxed);
+        entry.sequence.store(sequence + 1, Ordering::Release);
+        entry.class.store(isa, Ordering::Release);
+        entry.sel.store(sel as usize, Ordering::Release);
+        entry.imp.store(imp as usize, Ordering::Release);
+        entry.sequence.store(sequence + 2, Ordering::Release);
+    }
+
+    pub(super) fn forget() {
+        let mut filled = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        // Classes register methods by the thousand before anything is sent.
+        if !std::mem::take(&mut *filled) {
+            return;
+        }
+        for entry in &TABLE {
+            let sequence = entry.sequence.load(Ordering::Relaxed);
+            entry.sequence.store(sequence + 1, Ordering::Release);
+            entry.class.store(0, Ordering::Release);
+            entry.sequence.store(sequence + 2, Ordering::Release);
+        }
+    }
+}
+
+/// Drop every cached send, for a method table which changed.
+pub(crate) fn forget_cached_sends() {
+    sends::forget();
 }
 
 /// The method `sel` resolves to for `receiver`, after the class has had its
@@ -255,6 +395,15 @@ pub fn entry_stret() -> *const c_void {
     }
 }
 
+/// The entry point for a message whose method returns the C type `R`: which of
+/// [`entry`] and [`entry_stret`] that is differs by host for the same type.
+pub fn entry_returning<R>() -> *const c_void {
+    match crate::send::returns_through_memory::<R>() {
+        true => entry_stret(),
+        false => entry(),
+    }
+}
+
 /// The trampoline itself.
 ///
 /// Naked rather than assembled separately so that the symbol is Rust's to name:
@@ -309,7 +458,7 @@ unsafe extern "C" fn msg_send() {
 }
 
 /// [`msg_send`] for x86-64, where this runtime is cross-built.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn msg_send() {
     // rdi = receiver, rsi = selector, rdx/rcx/r8/r9 and xmm0-7 the rest, and rax
@@ -317,6 +466,37 @@ unsafe extern "C" fn msg_send() {
     core::arch::naked_asm!(
         "test    rdi, rdi",
         "je      9f",
+        // The cached send, probed with r10, r11 and rax, which carries a
+        // variadic call's vector count and so is saved around the probe.
+        "push    rax",
+        "mov     rax, [rdi]",
+        // A forgotten or empty entry's class is zero.
+        "test    rax, rax",
+        "jz      8f",
+        "mov     r11, rax",
+        "shl     r11, 7",
+        "xor     r11, rsi",
+        "movabs  r10, {multiplier}",
+        "imul    r11, r10",
+        "shr     r11, {shift}",
+        "shl     r11, 5",
+        "lea     r10, [rip + {table}]",
+        "add     r10, r11",
+        "mov     r11, [r10]",
+        "test    r11, 1",
+        "jnz     8f",
+        "cmp     rax, [r10 + 8]",
+        "jne     8f",
+        "cmp     rsi, [r10 + 16]",
+        "jne     8f",
+        "mov     rax, [r10 + 24]",
+        "cmp     r11, [r10]",
+        "jne     8f",
+        "mov     r11, rax",
+        "pop     rax",
+        "jmp     r11",
+        "8:",
+        "pop     rax",
         "push    rbp",
         "mov     rbp, rsp",
         "sub     rsp, 192",
@@ -363,6 +543,9 @@ unsafe extern "C" fn msg_send() {
         "xorps   xmm1, xmm1",
         "ret",
         lookup = sym lookup,
+        table = sym sends::TABLE,
+        multiplier = const sends::MULTIPLIER as i64,
+        shift = const 64 - sends::BITS,
     )
 }
 
@@ -373,7 +556,7 @@ unsafe extern "C" fn msg_send() {
 /// `rdx` rather than `rdi` and `rsi`. Everything else - the spill, the restore,
 /// the tail jump - is the same, because the implementation is entered with the
 /// registers the call site set, buffer included.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn msg_send_stret() {
     core::arch::naked_asm!(
@@ -517,12 +700,25 @@ pub fn entry_super2_stret() -> *const c_void {
     }
 }
 
+#[cfg(windows)]
+mod win64;
+#[cfg(windows)]
+use win64::{
+    forward_to_first_word, msg_send, msg_send_stret, msg_send_super, msg_send_super_stret,
+    msg_send_super2, msg_send_super2_stret,
+};
+#[cfg(windows)]
+pub(crate) use win64::{
+    msg_send_fixup, msg_send_stret_fixup, msg_send_super2_fixup, msg_send_super2_stret_fixup,
+};
+
 /// The two `Super` trampolines, which differ only in which lookup they call.
 ///
 /// Each is [`msg_send`] with two changes: the receiver is `[x0]`/`[rdi]` rather
 /// than the first argument itself, and it is put back into the argument register
 /// after the lookup - the implementation is entered as if it had been sent
 /// directly.
+#[cfg(not(windows))]
 macro_rules! super_trampoline {
     ($name:ident, $lookup:ident) => {
         #[cfg(target_arch = "aarch64")]
@@ -572,7 +768,7 @@ macro_rules! super_trampoline {
             )
         }
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         #[unsafe(naked)]
         unsafe extern "C" fn $name() {
             core::arch::naked_asm!(
@@ -632,13 +828,15 @@ macro_rules! super_trampoline {
     };
 }
 
+#[cfg(not(windows))]
 super_trampoline!(msg_send_super, lookup_super);
+#[cfg(not(windows))]
 super_trampoline!(msg_send_super2, lookup_super2);
 
 /// The `_stret` spellings of the two above, which exist only on x86-64: the
 /// return buffer takes `rdi`, so the `objc_super` is in `rsi` and the selector
 /// in `rdx`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 macro_rules! super_stret_trampoline {
     ($name:ident, $lookup:ident) => {
         #[unsafe(naked)]
@@ -700,9 +898,9 @@ macro_rules! super_stret_trampoline {
     };
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 super_stret_trampoline!(msg_send_super_stret, lookup_super);
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 super_stret_trampoline!(msg_send_super2_stret, lookup_super2);
 
 /// Guest `objc_class` structures standing for classes of this runtime, keyed by
@@ -740,6 +938,7 @@ pub fn unalias_class(addr: usize) -> usize {
         .unwrap_or(addr)
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" fn unalias_class_c(addr: usize) -> usize {
     unalias_class(addr)
 }
@@ -752,6 +951,7 @@ extern "C" fn unalias_class_c(addr: usize) -> usize {
 ///
 /// `$class` is the operand holding the receiver (or `objc_super.class`), which
 /// is translated through [`ALIASES`] when it falls in their range.
+#[cfg(not(windows))]
 macro_rules! fixup_trampoline {
     ($name:ident, $sel:literal, $class:literal, $target:ident) => {
         #[cfg(target_arch = "x86_64")]
@@ -814,14 +1014,18 @@ macro_rules! fixup_trampoline {
 }
 
 // `objc_super` is `{receiver, class}`; a super send's class is its second word.
+#[cfg(not(windows))]
 fixup_trampoline!(msg_send_fixup, "rsi", "rdi", msg_send);
+#[cfg(not(windows))]
 fixup_trampoline!(msg_send_stret_fixup, "rdx", "rsi", msg_send_stret);
+#[cfg(not(windows))]
 fixup_trampoline!(
     msg_send_super2_fixup,
     "rsi",
     "qword ptr [rdi + 8]",
     msg_send_super2
 );
+#[cfg(not(windows))]
 fixup_trampoline!(
     msg_send_super2_stret_fixup,
     "rdx",
@@ -839,7 +1043,7 @@ pub fn entry_forward_to_first_word() -> *const c_void {
     forward_to_first_word as *const c_void
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn forward_to_first_word() {
     core::arch::naked_asm!(
@@ -862,6 +1066,177 @@ unsafe extern "C" fn forward_to_first_word() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `objc_msgSend` for a message taking no arguments and answering an
+    /// integer, called as a guest calls it.
+    fn send_answer(receiver: Id, sel: Sel) -> u64 {
+        // SAFETY: the trampoline takes any message; this one's signature.
+        let send: unsafe extern "C" fn(Id, Sel) -> u64 = unsafe { std::mem::transmute(entry()) };
+        // SAFETY: a live receiver whose method has this signature.
+        unsafe { send(receiver, sel) }
+    }
+
+    unsafe extern "C" fn answer_one(_receiver: Id, _sel: Sel) -> u64 {
+        1
+    }
+
+    unsafe extern "C" fn answer_two(_receiver: Id, _sel: Sel) -> u64 {
+        2
+    }
+
+    /// A fresh NSObject subclass answering `sel` with `imp`.
+    fn class_answering(
+        name: &std::ffi::CStr,
+        sel: Sel,
+        imp: unsafe extern "C" fn(Id, Sel) -> u64,
+    ) -> &'static crate::class::Class {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let class = crate::class::allocate_pair(Some(nsobject), name, 0).expect("an unused name");
+        assert!(class.add_method(sel, imp as crate::class::Imp, c"Q16@0:8"));
+        crate::class::register_pair(class);
+        class
+    }
+
+    fn isa(object: Id) -> usize {
+        // SAFETY: a live object, whose first word is its class.
+        unsafe { *(object as *const usize) }
+    }
+
+    #[test]
+    fn a_cached_send_follows_a_replaced_implementation() {
+        let sel = crate::sel::get("rosemaryCachedAnswer");
+        let class = class_answering(c"RosemaryCachedSendReplaced", sel, answer_one);
+        let instance = crate::object::create_instance(class, 0);
+        // Another test registering a class meanwhile empties the cache, so it
+        // is asked only of sends no registration came between.
+        loop {
+            let generation = crate::class::generation();
+            assert_eq!(send_answer(instance, sel), 1);
+            assert_eq!(send_answer(instance, sel), 1);
+            let cached = sends::cached(isa(instance), sel as usize);
+            if crate::class::generation() != generation {
+                continue;
+            }
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(cached, Some(answer_one as *const () as usize));
+            }
+            break;
+        }
+        class.replace_method(sel, answer_two as crate::class::Imp, c"Q16@0:8");
+        assert_eq!(send_answer(instance, sel), 2);
+    }
+
+    #[test]
+    fn classes_sharing_a_selector_each_reach_their_own_method() {
+        let sel = crate::sel::get("rosemaryCachedShared");
+        let first = crate::object::create_instance(
+            class_answering(c"RosemaryCachedSharedOne", sel, answer_one),
+            0,
+        );
+        let second = crate::object::create_instance(
+            class_answering(c"RosemaryCachedSharedTwo", sel, answer_two),
+            0,
+        );
+        for _ in 0..100 {
+            assert_eq!(send_answer(first, sel), 1);
+            assert_eq!(send_answer(second, sel), 2);
+        }
+    }
+
+    unsafe extern "C" fn forward_to_target(_receiver: Id, _sel: Sel, _asked: Sel) -> Id {
+        FORWARD_TARGET.load(Ordering::Acquire) as Id
+    }
+
+    static FORWARD_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn a_forwarded_send_is_not_cached_for_the_forwarder() {
+        let sel = crate::sel::get("rosemaryCachedForwarded");
+        let target = crate::object::create_instance(
+            class_answering(c"RosemaryCachedForwardTarget", sel, answer_two),
+            0,
+        );
+        FORWARD_TARGET.store(target as usize, Ordering::Release);
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let forwarder_class =
+            crate::class::allocate_pair(Some(nsobject), c"RosemaryCachedForwarder", 0)
+                .expect("an unused name");
+        assert!(forwarder_class.add_method(
+            crate::sel::get("forwardingTargetForSelector:"),
+            forward_to_target as crate::class::Imp,
+            c"@24@0:8:16",
+        ));
+        crate::class::register_pair(forwarder_class);
+        let forwarder = crate::object::create_instance(forwarder_class, 0);
+        assert_eq!(send_answer(forwarder, sel), 2);
+        assert_eq!(send_answer(forwarder, sel), 2);
+        assert_eq!(sends::cached(isa(forwarder), sel as usize), None);
+    }
+
+    #[test]
+    fn sends_racing_replaced_implementations_reach_one_of_them() {
+        let sel = crate::sel::get("rosemaryCachedRace");
+        let class = class_answering(c"RosemaryCachedRace", sel, answer_one);
+        let instance = crate::object::create_instance(class, 0) as usize;
+        let sel_address = sel as usize;
+        const SENDERS: usize = 4;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::sync::Arc::new(std::sync::Barrier::new(SENDERS + 1));
+        let senders: Vec<_> = (0..SENDERS)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                let started = std::sync::Arc::clone(&started);
+                std::thread::spawn(move || {
+                    let mut sent = 0u64;
+                    started.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        let answer = send_answer(instance as Id, sel_address as Sel);
+                        assert!(answer == 1 || answer == 2, "a send reached {answer}");
+                        sent += 1;
+                    }
+                    sent
+                })
+            })
+            .collect();
+        started.wait();
+        for round in 0..20_000 {
+            let imp = match round % 2 {
+                0 => answer_two as crate::class::Imp,
+                _ => answer_one as crate::class::Imp,
+            };
+            class.replace_method(sel, imp, c"Q16@0:8");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let sent: u64 = senders
+            .into_iter()
+            .map(|sender| sender.join().expect("a sender"))
+            .sum();
+        assert!(sent > 0);
+    }
+
+    /// Dispatch cost of a send whose method is found. Run with `cargo test
+    /// --release -p objc -- --ignored --nocapture send_cost`.
+    #[test]
+    #[ignore = "a benchmark, not a check"]
+    fn send_cost() {
+        const SENDS: u64 = 20_000_000;
+        let sel = crate::sel::get("rosemaryBenchmarkAnswer");
+        let instance = crate::object::create_instance(
+            class_answering(c"RosemaryBenchmarkSend", sel, answer_one),
+            0,
+        );
+        let start = std::time::Instant::now();
+        let mut total = 0;
+        for _ in 0..SENDS {
+            total += send_answer(std::hint::black_box(instance), sel);
+        }
+        assert_eq!(total, SENDS);
+        eprintln!(
+            "send: {:.2} ns each",
+            start.elapsed().as_nanos() as f64 / SENDS as f64
+        );
+    }
 
     /// A missing `+` method names the class as the receiver, not an instance.
     #[test]
@@ -886,5 +1261,22 @@ mod tests {
             to_class,
             "unrecognized selector sent to class NSObject: noSuchMessage"
         );
+    }
+
+    #[test]
+    fn nearby_classes_and_selectors_use_distinct_send_cache_entries() {
+        // Interned selector names sit a few bytes apart, as do classes
+        // allocated together; neither may crowd into a few entries.
+        const KEYS: usize = 64;
+        let class = 0x7f5c_f93a_ac80;
+        let selector = 0x05c3_d50a_9c80;
+        let by_selector: std::collections::HashSet<usize> = (0..KEYS)
+            .map(|i| sends::index(class, selector + i * 0x20))
+            .collect();
+        let by_class: std::collections::HashSet<usize> = (0..KEYS)
+            .map(|i| sends::index(class + i * 0x80, selector))
+            .collect();
+        assert_eq!(by_selector.len(), KEYS);
+        assert_eq!(by_class.len(), KEYS);
     }
 }

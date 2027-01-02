@@ -85,7 +85,9 @@ impl Metadata {
                         named.insert(name, members);
                     }
                     // METADATA_KIND declares an attachment kind, not a value.
-                    6 => {}
+                    // METADATA_GLOBAL_DECL_ATTACHMENT, METADATA_INDEX_OFFSET and
+                    // METADATA_INDEX attach or locate values without creating one.
+                    6 | 36 | 38 | 39 => {}
                     // METADATA_VALUE: a module value wrapped as metadata.
                     2 => {
                         let fields = record_values(record);
@@ -175,6 +177,45 @@ impl Metadata {
         }
     }
 
+    /// The module values of the globals `!air.sampler_states` lists: each
+    /// `constexpr sampler`'s packed state.
+    pub(super) fn inline_sampler_states(&self) -> Vec<usize> {
+        self.named("air.sampler_states")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&node| match self.node(node)? {
+                [_, Some(MetadataOperand::Metadata(value))] => match self.values.get(*value)? {
+                    MetadataValue::Value(id) => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The source name of each function constant `!air.function_constants`
+    /// lists, by the module value of its global.
+    pub(super) fn function_constant_names(&self) -> HashMap<usize, &str> {
+        self.named("air.function_constants")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&node| {
+                let [global, _type, Some(MetadataOperand::Metadata(name)), ..] = self.node(node)?
+                else {
+                    return None;
+                };
+                let global = match global.as_ref()? {
+                    MetadataOperand::Value(id) => *id,
+                    MetadataOperand::Metadata(value) => match self.values.get(*value)? {
+                        MetadataValue::Value(id) => *id,
+                        _ => return None,
+                    },
+                };
+                Some((global, self.string(*name)?))
+            })
+            .collect()
+    }
+
     pub(super) fn string(&self, index: usize) -> Option<&str> {
         match self.values.get(index)? {
             MetadataValue::String(text) => Some(text),
@@ -248,16 +289,16 @@ fn record_ascii(record: &llvm_bitcode::bitcode::Record) -> Option<String> {
     .ok()
 }
 
-/// One operand of an interface descriptor node, resolved to the two shapes AIR
-/// uses: a literal string key or an integer constant.
+/// A literal, integer constant or nested node in an AIR interface descriptor.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Item<'a> {
     Text(&'a str),
     Number(u64),
+    Node(usize),
 }
 
 impl Metadata {
-    /// Flatten a descriptor node into strings and integers, resolving module
+    /// Decode a descriptor node, resolving module
     /// constants through the value table.
     pub(super) fn items<'a>(
         &'a self,
@@ -271,13 +312,13 @@ impl Metadata {
         let mut items = Vec::new();
         for operand in operands {
             match operand {
-                // A nested node, such as `air.struct_type_info`, carries
-                // reflection this translator does not need.
                 Some(MetadataOperand::Metadata(index)) => {
                     if let Some(text) = self.string(*index) {
                         items.push(Item::Text(text));
                     } else if let Some(MetadataValue::Value(id)) = self.values.get(*index) {
                         items.push(Item::Number(values.integer(*id, types)?));
+                    } else if self.node(*index).is_some() {
+                        items.push(Item::Node(*index));
                     }
                 }
                 Some(MetadataOperand::Value(id)) => {
@@ -294,6 +335,8 @@ impl Metadata {
 /// known. The type comes from the entry function's parameter list.
 #[derive(Clone, Debug)]
 pub(super) struct MetadataResource {
+    /// The global the argument exists under.
+    pub gate: Option<u32>,
     pub argument: u32,
     pub kind: ResourceKind,
     pub index: u32,
@@ -302,6 +345,25 @@ pub(super) struct MetadataResource {
     pub name: Option<String>,
     /// The Metal type spelled by `air.arg_type_name`, for arguments whose
     /// LLVM type is opaque. A buffer's type comes from LLVM instead.
+    pub ty: Option<Type>,
+    /// One entry per structure field. Inline data has no descriptor.
+    pub fields: Vec<ArgumentField>,
+}
+
+/// One member of an argument buffer.
+#[derive(Clone, Debug)]
+pub(super) struct ArgumentField {
+    pub id: u32,
+    pub count: u32,
+    /// `None` for data held in the buffer itself.
+    pub resource: Option<IndirectResource>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct IndirectResource {
+    pub kind: ResourceKind,
+    pub access: Access,
+    pub name: Option<String>,
     pub ty: Option<Type>,
 }
 
@@ -313,6 +375,7 @@ pub(super) struct StageInterface {
     pub resources: Vec<MetadataResource>,
     pub inputs: Vec<StageInput>,
     pub outputs: Vec<StageOutput>,
+    pub max_total_threads: Option<u32>,
 }
 
 impl Metadata {
@@ -336,7 +399,7 @@ impl Metadata {
         else {
             return Err(semantic("AIR declares more than one entry point"));
         };
-        let [function, outputs, inputs] = self
+        let [function, outputs, inputs, attributes @ ..] = self
             .node(*entry)
             .ok_or_else(|| semantic("AIR entry metadata is not a node"))?
         else {
@@ -368,40 +431,52 @@ impl Metadata {
             resources: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            max_total_threads: None,
         };
-        // An argument or output Metal declares only while a function constant
-        // holds names that constant here in place of its kind. Which of them
-        // exist is a question for specialization, and until it answers one a
-        // gated binding would be bound whether it exists or not.
-        let gated = |items: &[Item<'_>]| {
-            items
-                .iter()
-                .any(|item| matches!(item, Item::Text("air.function_constant")))
-        };
-        let outputs = outputs
+        for attribute in attributes {
+            let Some(MetadataOperand::Metadata(node)) = attribute else {
+                return Err(semantic("AIR entry metadata has an unknown attribute"));
+            };
+            if let Some(name) = self.string(*node) {
+                return Err(semantic(format!("unsupported AIR entry attribute {name}")));
+            }
+            match self.items(*node, values, types)?.as_slice() {
+                [Item::Text("air.max_work_group_size"), Item::Number(limit)]
+                    if stage == Stage::Kernel =>
+                {
+                    let limit = u32::try_from(*limit).ok().filter(|limit| *limit != 0);
+                    interface.max_total_threads = Some(limit.ok_or_else(|| {
+                        semantic("air.max_work_group_size is not a number of threads")
+                    })?);
+                }
+                [Item::Text(name), ..] => {
+                    return Err(semantic(format!("unsupported AIR entry attribute {name}")));
+                }
+                _ => return Err(semantic("AIR entry metadata has an unknown attribute")),
+            }
+        }
+        let mut outputs = outputs
             .into_iter()
             .map(|node| self.items(node, values, types))
             .collect::<Result<Vec<_>, _>>()?;
-        let inputs = inputs
+        let mut inputs = inputs
             .into_iter()
             .map(|node| self.items(node, values, types))
             .collect::<Result<Vec<_>, _>>()?;
+        let output_gates = self.take_gates(&mut outputs, values)?;
+        let input_gates = self.take_gates(&mut inputs, values)?;
         let mut next_output = first_generated_location(outputs.iter().map(Vec::as_slice));
         let mut next_input = first_generated_location(inputs.iter().map(Vec::as_slice));
-        for (position, items) in outputs.into_iter().enumerate() {
-            if gated(&items) {
-                return Err(semantic(format!(
-                    "AIR output {position} exists only under a function constant, which specialization does not yet gate"
-                )));
-            }
+        for (position, (items, gate)) in outputs.into_iter().zip(output_gates).enumerate() {
             interface.outputs.push(StageOutput {
                 field: Some(position as u32),
                 binding: output_binding(&items, &mut next_output)?,
                 name: varying_link_name(&items).or_else(|| argument_name(&items)),
                 invariant: false,
+                gate,
             });
         }
-        for items in inputs {
+        for (items, gate) in inputs.into_iter().zip(input_gates) {
             let (&Item::Number(argument), rest) = items
                 .split_first()
                 .ok_or_else(|| semantic("AIR interface descriptor is empty"))?
@@ -413,16 +488,17 @@ impl Metadata {
             let Some(Item::Text(tag)) = rest.first() else {
                 return Err(semantic("AIR interface descriptor has no kind"));
             };
-            if gated(&items) {
-                return Err(semantic(format!(
-                    "AIR argument {argument} exists only under a function constant, which specialization does not yet gate"
-                )));
-            }
             match resource_kind(tag) {
                 Some(kind) => {
                     let access = access(rest);
                     interface.resources.push(MetadataResource {
+                        gate,
                         argument,
+                        fields: if kind == ResourceKind::ArgumentBuffer {
+                            self.argument_fields(rest, values, types)?
+                        } else {
+                            Vec::new()
+                        },
                         kind,
                         index: location_index(rest)?,
                         count: location_count(rest)?,
@@ -436,6 +512,7 @@ impl Metadata {
                     });
                 }
                 None => interface.inputs.push(StageInput {
+                    gate,
                     argument,
                     binding: input_binding(tag, rest, &mut next_input)?,
                     name: varying_link_name(&items).or_else(|| argument_name(&items)),
@@ -444,6 +521,93 @@ impl Metadata {
             }
         }
         Ok(interface)
+    }
+
+    /// Strip the function constant each descriptor exists under, which
+    /// precedes its kind, answering the globals holding them.
+    fn take_gates(
+        &self,
+        descriptors: &mut [Vec<Item<'_>>],
+        values: &ValueTable,
+    ) -> Result<Vec<Option<u32>>, TranslateError> {
+        descriptors
+            .iter_mut()
+            .map(|items| {
+                let Some(at) = items
+                    .iter()
+                    .position(|item| matches!(item, Item::Text("air.function_constant")))
+                else {
+                    return Ok(None);
+                };
+                let global = match items.get(at + 1) {
+                    Some(Item::Node(node)) => match self.node(*node).and_then(|n| n.first()) {
+                        Some(Some(MetadataOperand::Value(id))) => values.global_index(*id),
+                        Some(Some(MetadataOperand::Metadata(index))) => {
+                            match self.values.get(*index) {
+                                Some(MetadataValue::Value(id)) => values.global_index(*id),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                .ok_or_else(|| semantic("AIR function constant predicate is not a global"))?;
+                items.drain(at..at + 2);
+                Ok(Some(global))
+            })
+            .collect()
+    }
+
+    fn argument_fields(
+        &self,
+        items: &[Item<'_>],
+        values: &ValueTable,
+        types: &[DecodedType],
+    ) -> Result<Vec<ArgumentField>, TranslateError> {
+        let [Item::Node(node), ..] = keyed(items, "air.struct_type_info") else {
+            return Err(semantic("AIR argument buffer has no structure metadata"));
+        };
+        let members = self.items(*node, values, types)?;
+        let mut result = Vec::new();
+        for pair in members.windows(2) {
+            let [Item::Text("air.indirect_argument"), Item::Node(node)] = pair else {
+                continue;
+            };
+            let items = self.items(*node, values, types)?;
+            let [Item::Number(_), Item::Text(tag), ..] = items.as_slice() else {
+                return Err(semantic("invalid AIR indirect argument"));
+            };
+            let (id, count) = (location_index(&items)?, location_count(&items)?);
+            if *tag == "air.indirect_constant" {
+                result.push(ArgumentField {
+                    id,
+                    count,
+                    resource: None,
+                });
+                continue;
+            }
+            let kind = resource_kind(tag)
+                .ok_or_else(|| semantic(format!("unsupported AIR indirect argument {tag}")))?;
+            let access = access(&items);
+            let ty = match kind {
+                ResourceKind::Texture => Some(texture_type(&items, access)?),
+                ResourceKind::Sampler => Some(Type::Sampler),
+                ResourceKind::Buffer => None,
+                _ => return Err(semantic("nested AIR argument buffer")),
+            };
+            result.push(ArgumentField {
+                id,
+                count,
+                resource: Some(IndirectResource {
+                    kind,
+                    access,
+                    name: argument_name(&items),
+                    ty,
+                }),
+            });
+        }
+        Ok(result)
     }
 
     /// Read a metadata node whose operands are all metadata references.

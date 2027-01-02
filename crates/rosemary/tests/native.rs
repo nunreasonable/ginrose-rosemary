@@ -88,7 +88,7 @@ int main(void) {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_fatal_native_signal_exits_with_an_unresponsive_mach_crash_port() {
-    use std::os::unix::process::ExitStatusExt;
+    use libc::os::process::ExitStatusExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -307,7 +307,7 @@ int main() {
 }
 "#;
 
-const HOST_RUNS_X86_64: bool = cfg!(target_arch = "x86_64");
+const HOST_RUNS_X86_64: bool = cfg!(target_arch = "x86_64") && common::HAS_NATIVE_BACKEND;
 
 #[test]
 fn an_x86_64_binary_takes_the_backend_the_host_makes_available() {
@@ -351,6 +351,10 @@ fn forcing_native_on_an_x86_64_binary_names_the_architecture() {
     }
     assert_eq!(status, Some(1));
     assert!(err.contains("native backend"), "{err}");
+    if cfg!(target_arch = "x86_64") {
+        assert!(err.contains("cannot run here"), "{err}");
+        return;
+    }
     assert!(err.contains("x86-64"), "{err}");
 }
 
@@ -359,7 +363,7 @@ fn forcing_emulated_on_a_native_binary_names_the_architecture() {
     let Some(path) = build_native("native_hello_emulated", common::HELLO_C) else {
         skip!("cannot build native fixtures")
     };
-    let (status, _, err) = run_guest_with(&["--emulated"], &path, &[]);
+    let (status, _, err) = run_guest_with(&["--emulated=x86-64-strict"], &path, &[]);
 
     if HOST_RUNS_X86_64 {
         // The "native" fixture is an x86-64 one here, so it is also a fixture
@@ -369,6 +373,11 @@ fn forcing_emulated_on_a_native_binary_names_the_architecture() {
     }
     assert_eq!(status, Some(1));
     assert!(err.contains("emulated backend"), "{err}");
+
+    // Without `strict`, a binary with no x86-64 slice runs natively, as
+    // Rosetta 2 runs an arm64-only child of a translated process.
+    let (status, _, err) = run_guest_with(&["--emulated"], &path, &[]);
+    assert_eq!(status, Some(0), "{err}");
 }
 
 /// `/bin/ls` is x86-64 plus arm64e. The arm64e slice runs natively: its

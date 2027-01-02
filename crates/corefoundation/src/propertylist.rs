@@ -16,7 +16,7 @@ mod mutability {
 }
 
 /// `CFPropertyListFormat`, as `*format` reports it.
-mod format {
+pub(crate) mod format {
     pub const XML_V1_0: i64 = 100;
     pub const BINARY_V1_0: i64 = 200;
 }
@@ -378,7 +378,7 @@ pub unsafe extern "C" fn CFPropertyListCreateData(
     _allocator: CFAllocatorRef,
     list: CFTypeRef,
     format: CFIndex,
-    _options: u64,
+    _options: usize,
     error: *mut CFTypeRef,
 ) -> CFTypeRef {
     if !error.is_null() {
@@ -404,11 +404,47 @@ pub unsafe extern "C" fn CFPropertyListCreateData(
     collections::new_data(bytes)
 }
 
+/// `CFDataRef CFPropertyListCreateXMLData(CFAllocatorRef, CFPropertyListRef)`
+///
+/// # Safety
+///
+/// As [`CFPropertyListCreateData`].
+pub unsafe extern "C" fn CFPropertyListCreateXMLData(
+    allocator: CFAllocatorRef,
+    list: CFTypeRef,
+) -> CFTypeRef {
+    let format = format::XML_V1_0 as CFIndex;
+    // SAFETY: the caller's list, and no error wanted.
+    unsafe { CFPropertyListCreateData(allocator, list, format, 0, std::ptr::null_mut()) }
+}
+
+/// `CFPropertyListRef CFPropertyListCreateDeepCopy(CFAllocatorRef,
+/// CFPropertyListRef, CFOptionFlags mutabilityOption)`
+///
+/// Every container and leaf is a new object, mutable as `mutability` says, and
+/// anything that is not a property list type makes the whole copy null.
+///
+/// # Safety
+///
+/// `list` is null or an object this runtime allocated or bound.
+pub unsafe extern "C" fn CFPropertyListCreateDeepCopy(
+    _allocator: CFAllocatorRef,
+    list: CFTypeRef,
+    mutability: u64,
+) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    let Some(value) = (unsafe { value_of(list) }) else {
+        return std::ptr::null();
+    };
+    build(&value, mutability, 0).unwrap_or(std::ptr::null())
+}
+
 exports::exports! {
     functions {
-        "CFPropertyListCreateData" => CFPropertyListCreateData,
         "CFPropertyListCreateWithData" => CFPropertyListCreateWithData,
+        "CFPropertyListCreateDeepCopy" => CFPropertyListCreateDeepCopy,
         "CFPropertyListCreateFromXMLData" => CFPropertyListCreateFromXMLData,
+        "CFPropertyListCreateXMLData" => CFPropertyListCreateXMLData,
     }
 }
 

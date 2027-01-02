@@ -35,9 +35,35 @@ pub struct Swap {
     pub free: u64,
 }
 
-pub fn page_size() -> u64 {
+/// The sysctl through which the Rosemary hypervisor companion says what its
+/// kernel maps and protects memory in, an `int`. Any other kernel answers `ENOENT`.
+pub const HV_PAGE_SIZE_SYSCTL: &core::ffi::CStr = c"rosemary.hv.page_size";
+
+#[static_init::dynamic]
+static PROTECTION_GRANULE: u64 = sys::protection_granule().unwrap_or_else(page_size);
+
+/// The smallest range the kernel maps and protects, which may be finer than
+/// the [`page_size`] processes are told to lay themselves out by.
+#[inline(always)]
+pub fn protection_granule() -> u64 {
+    *PROTECTION_GRANULE
+}
+
+#[static_init::dynamic]
+static PAGE_SIZE: u64 = {
     // SAFETY: `sysconf` only reads its argument.
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    // Every supported host fixes this at exec; guessing would misalign every mapping.
+    u64::try_from(size)
+        .ok()
+        .filter(|size| size.is_power_of_two())
+        .expect("sysconf(_SC_PAGESIZE) did not give a page size")
+};
+
+/// The page size processes lay themselves out by.
+#[inline(always)]
+pub fn page_size() -> u64 {
+    *PAGE_SIZE
 }
 
 pub fn memory() -> Memory {
@@ -46,6 +72,11 @@ pub fn memory() -> Memory {
 
 pub fn cpu_ticks() -> CpuTicks {
     sys::cpu_ticks()
+}
+
+/// The same for each processor, where the host keeps them apart.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    sys::cpu_ticks_each()
 }
 
 /// Physical cores, where the host can tell them from SMT threads.
@@ -89,7 +120,7 @@ pub fn host_uuid() -> Option<[u8; 16]> {
 }
 
 /// Sixteen bytes from 32 hex digits, with or without a UUID's dashes.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let mut digits = text.trim().bytes().filter(|&b| b != b'-');
     let mut out = [0u8; 16];

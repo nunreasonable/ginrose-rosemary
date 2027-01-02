@@ -1,4 +1,5 @@
-//! Starting `rosemary aot` in the background when a run finds an image uncached.
+//! Starting `rosemary aot` in the background when a run finds an image uncached, or
+//! its cache built from a profile that runs have since outgrown.
 //!
 //! The job must not stay this process's child: a guest that waits for any child
 //! would reap it. So the child forks the real build and exits at once, and this
@@ -17,9 +18,6 @@ pub const BACKGROUND_ENV: &str = "ROSEMARY_AOT_BACKGROUND";
 /// How long a background build may run before it writes what it has.
 const BACKGROUND_DEADLINE_SECONDS: &str = "600";
 
-/// The lowest scheduling priority, which `nice` spells 19.
-const BACKGROUND_NICE: libc::c_int = 19;
-
 /// Whether this run may start a background build.
 fn enabled() -> bool {
     !matches!(
@@ -28,9 +26,20 @@ fn enabled() -> bool {
     )
 }
 
-/// Starts a background build of `executable` if an image of `program` has no
-/// cache file. Call before any guest code runs; see the module note.
-pub fn if_missing<M: Regions>(program: &Program<M>, executable: &str) {
+/// Whether image `id` has no cache, or one built from a profile runs have outgrown.
+fn stale(layout: &Layout, id: &super::ImageId) -> bool {
+    match super::embedded(layout, id) {
+        None => true,
+        Some(built) => super::profile::grown(
+            built.profiled,
+            super::profile::distinct(&layout.profile(id)),
+        ),
+    }
+}
+
+/// Starts a background build of `executable` if an image of `program` has no cache
+/// file or a stale one. Call before any guest code runs; see the module note.
+pub fn if_stale<M: Regions>(program: &Program<M>, executable: &str) {
     if !enabled() {
         return;
     }
@@ -43,7 +52,7 @@ pub fn if_missing<M: Regions>(program: &Program<M>, executable: &str) {
         .iter()
         .filter(|report| report.segments.iter().any(|segment| segment.executable))
         .filter_map(|report| super::profile::image_id(&report.path))
-        .any(|id| !layout.image(&id).exists());
+        .any(|id| stale(layout, &id));
     // Only the image each record names: what it brings in is known after linking.
     let missing = missing
         || super::profile::image_id(executable)
@@ -58,15 +67,17 @@ pub fn if_missing<M: Regions>(program: &Program<M>, executable: &str) {
     let Ok(rosemary) = std::env::current_exe() else {
         return;
     };
-    let started = Command::new(rosemary)
-        .args(["aot", "--detach", "--only-missing", "--deadline"])
+    let emulation = darwin::spawn::Emulation::new(crate::guest::arch(), true);
+    let mut command = Command::new(rosemary);
+    command
+        .args(["aot", "--detach", "--refresh", "--deadline"])
         .arg(BACKGROUND_DEADLINE_SECONDS)
+        .arg(format!("--emulated={}", emulation.name()))
         .arg(executable)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if let Err(e) = started {
+        .stderr(Stdio::null());
+    if let Err(e) = starnix::process::start_detached(&mut command) {
         eprintln!("rosemary: could not start a background code cache build: {e}");
     }
 }
@@ -76,17 +87,7 @@ pub fn if_missing<M: Regions>(program: &Program<M>, executable: &str) {
 ///
 /// Returns in the grandchild only.
 pub fn detach() -> std::io::Result<()> {
-    // SAFETY: called before this process starts a thread.
-    match unsafe { libc::fork() } {
-        -1 => return Err(std::io::Error::last_os_error()),
-        // SAFETY: the parent has nothing to flush or unwind.
-        0 => {}
-        _ => unsafe { libc::_exit(0) },
-    }
-    // SAFETY: plain system calls on this process.
-    unsafe {
-        libc::setsid();
-        libc::setpriority(libc::PRIO_PROCESS, 0, BACKGROUND_NICE);
-    }
+    starnix::process::detach()?;
+    let _ = starnix::process::set_background(true);
     Ok(())
 }

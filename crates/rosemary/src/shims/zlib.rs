@@ -1,10 +1,9 @@
-use core::ffi::{c_char, c_int, c_void};
-
-use microlift::arch::x86_64::context::RegisterContext;
+use core::ffi::{c_char, c_int};
 
 use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::{bad_pointer, set_int_return};
+use super::bad_pointer;
 use crate::shims::bind;
 
 /// Byte offset of `zalloc` in a `z_stream`.
@@ -28,24 +27,34 @@ const Z_STREAM_ERROR: i32 = -2;
 
 // The host's own zlib - the same copy the native provider would have resolved
 // the guest's import to, reached here by name instead of through a slot.
+#[cfg(not(windows))]
+type HostStream = core::ffi::c_void;
+#[cfg(windows)]
+use darwin::zlib::Stream as HostStream;
+#[cfg(windows)]
+use darwin::zlib::{
+    deflate_init as deflateInit_, deflate_init2 as deflateInit2_, inflate_init as inflateInit_,
+    inflate_init2 as inflateInit2_, zlib_version as zlibVersion,
+};
+#[cfg(not(windows))]
 #[link(name = "z")]
 unsafe extern "C" {
-    fn inflateInit_(strm: *mut c_void, version: *const c_char, stream_size: c_int) -> c_int;
+    fn inflateInit_(strm: *mut HostStream, version: *const c_char, stream_size: c_int) -> c_int;
     fn inflateInit2_(
-        strm: *mut c_void,
+        strm: *mut HostStream,
         window_bits: c_int,
         version: *const c_char,
         stream_size: c_int,
     ) -> c_int;
     fn deflateInit_(
-        strm: *mut c_void,
+        strm: *mut HostStream,
         level: c_int,
         version: *const c_char,
         stream_size: c_int,
     ) -> c_int;
     #[allow(clippy::too_many_arguments)]
     fn deflateInit2_(
-        strm: *mut c_void,
+        strm: *mut HostStream,
         level: c_int,
         method: c_int,
         window_bits: c_int,
@@ -57,8 +66,10 @@ unsafe extern "C" {
     /// zlib's own version string, used in place of the guest's.
     fn zlibVersion() -> *const c_char;
     #[cfg(test)]
-    fn inflateEnd(strm: *mut c_void) -> c_int;
+    fn inflateEnd(strm: *mut HostStream) -> c_int;
 }
+#[cfg(all(test, windows))]
+use darwin::zlib::end as inflateEnd;
 
 /// Replace the guest allocator pointers in the `z_stream` at `strm` with thunks, in
 /// place.
@@ -88,19 +99,19 @@ fn substitute_allocators(
 /// The version string is deliberately **not** the guest's.
 fn init_with(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
     stream_size: c_int,
-    call: impl FnOnce(*mut c_void, *const c_char) -> c_int,
+    call: impl FnOnce(*mut HostStream, *const c_char) -> c_int,
 ) -> Result<()> {
-    let strm = ctx.rdi;
+    let strm = ctx.arg(0);
     if strm == 0 {
-        set_int_return(ctx, Z_STREAM_ERROR);
+        ctx.set_int_ret(Z_STREAM_ERROR);
         return Ok(());
     }
     if stream_size != Z_STREAM_SIZE {
-        set_int_return(ctx, Z_VERSION_ERROR);
+        ctx.set_int_ret(Z_VERSION_ERROR);
         return Ok(());
     }
     substitute_allocators(symbol, strm, mem, callbacks)?;
@@ -109,19 +120,20 @@ fn init_with(
     // it is a valid host pointer to at least `Z_STREAM_SIZE` bytes - which the
     // read and write above have just demonstrated by touching the middle of it.
     // The version string is the host library's own.
-    let rc = unsafe { call(strm as *mut c_void, zlibVersion()) };
-    set_int_return(ctx, rc);
+    #[cfg_attr(windows, allow(unused_unsafe))]
+    let rc = unsafe { call(strm as *mut HostStream, zlibVersion()) };
+    ctx.set_int_ret(rc);
     Ok(())
 }
 
 /// `int inflateInit_(z_streamp strm, const char *version, int stream_size)`
 pub fn inflate_init(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let size = ctx.rdx as c_int;
+    let size = ctx.arg(2) as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         inflateInit_(strm, version, Z_STREAM_SIZE)
     })
@@ -130,12 +142,12 @@ pub fn inflate_init(
 /// `int inflateInit2_(z_streamp strm, int windowBits, const char *version, int stream_size)`
 pub fn inflate_init2(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let bits = ctx.rsi as c_int;
-    let size = ctx.rcx as c_int;
+    let bits = ctx.arg(1) as c_int;
+    let size = ctx.arg(3) as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         inflateInit2_(strm, bits, version, Z_STREAM_SIZE)
     })
@@ -144,12 +156,12 @@ pub fn inflate_init2(
 /// `int deflateInit_(z_streamp strm, int level, const char *version, int stream_size)`
 pub fn deflate_init(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let level = ctx.rsi as c_int;
-    let size = ctx.rcx as c_int;
+    let level = ctx.arg(1) as c_int;
+    let size = ctx.arg(3) as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         deflateInit_(strm, level, version, Z_STREAM_SIZE)
     })
@@ -158,16 +170,20 @@ pub fn deflate_init(
 /// `int deflateInit2_(z_streamp strm, int level, int method, int windowBits, int
 /// memLevel, int strategy, const char *version, int stream_size)`
 ///
-/// Eight arguments: six in the guest's registers, and the last two on its stack.
+/// Eight arguments, of which SysV leaves the last two on the stack.
 pub fn deflate_init2(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (level, method) = (ctx.rsi as c_int, ctx.rdx as c_int);
-    let (bits, mem_level, strategy) = (ctx.rcx as c_int, ctx.r8 as c_int, ctx.r9 as c_int);
-    let size = stack_argument(symbol, ctx, mem, 1)? as c_int;
+    let (level, method) = (ctx.arg(1) as c_int, ctx.arg(2) as c_int);
+    let (bits, mem_level, strategy) = (
+        ctx.arg(3) as c_int,
+        ctx.arg(4) as c_int,
+        ctx.arg(5) as c_int,
+    );
+    let size = ctx.call_arg(7, symbol, mem)? as c_int;
     init_with(symbol, ctx, mem, callbacks, size, |strm, version| unsafe {
         deflateInit2_(
             strm,
@@ -180,20 +196,6 @@ pub fn deflate_init2(
             Z_STREAM_SIZE,
         )
     })
-}
-
-/// The `n`th argument the guest spilled to its stack, zero-based.
-fn stack_argument(
-    symbol: &str,
-    ctx: &RegisterContext,
-    mem: &mut dyn GuestMemory,
-    n: u64,
-) -> Result<u64> {
-    let at = ctx.rsp.wrapping_add(8 * n);
-    let mut buf = [0u8; 8];
-    mem.read(at, &mut buf)
-        .map_err(|_| bad_pointer(symbol, at))?;
-    Ok(u64::from_le_bytes(buf))
 }
 
 /// One of this module's implementations, in the shape [`crate::shims`] wants -
@@ -241,6 +243,9 @@ struct ZStream {
 
 #[cfg(test)]
 mod tests {
+    use core::ffi::c_void;
+    use microlift::arch::x86_64::context::RegisterContext;
+
     use super::*;
 
     /// The offsets this module writes at must be the ones the host's zlib reads at.
@@ -357,7 +362,7 @@ mod tests {
         assert_ne!(strm.state, 0, "zlib allocated no state");
 
         // SAFETY: a stream `inflateInit_` initialised, ended once.
-        let rc = unsafe { inflateEnd(&raw mut strm as *mut c_void) };
+        let rc = unsafe { inflateEnd((&raw mut strm).cast()) };
         assert_eq!(rc, 0);
     }
 
@@ -365,6 +370,7 @@ mod tests {
     /// defaults back into the stream**, which is the fact that makes re-initialising
     /// the same stream safe.
     #[test]
+    #[cfg_attr(windows, ignore = "zlib-rs keeps its default allocator to itself")]
     fn a_default_allocator_reaches_zlibs_own_and_is_not_wrapped() {
         let mut strm = ZStream::default();
         let callbacks = Substituting(std::cell::RefCell::new(Vec::new()));
@@ -383,12 +389,12 @@ mod tests {
 
         // Round two, on the stream zlib has now filled in. Nothing may change.
         // SAFETY: a stream `inflateInit_` initialised, ended once.
-        unsafe { inflateEnd(&raw mut strm as *mut c_void) };
+        unsafe { inflateEnd((&raw mut strm).cast()) };
         let mut ctx = ctx_for(&mut strm);
         inflate_init("_inflateInit_", &mut ctx, &mut Identity, &callbacks).expect("re-init");
         assert_eq!(strm.zalloc, installed_alloc);
         assert_eq!(strm.zfree, installed_free);
-        unsafe { inflateEnd(&raw mut strm as *mut c_void) };
+        unsafe { inflateEnd((&raw mut strm).cast()) };
     }
 
     #[test]

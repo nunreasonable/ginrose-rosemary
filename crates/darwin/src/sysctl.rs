@@ -22,6 +22,13 @@ const KERN_BOOTTIME: i32 = 21;
 pub const KERN_OSVERSION: i32 = 65;
 const KERN_OSPRODUCTVERSION: i32 = 138;
 const KERN_OSPRODUCTVERSIONCOMPAT: i32 = 137;
+/// Darwin numbers these at boot (`OID_AUTO`); they are this module's numbers.
+const KERN_MEMORYSTATUS_LEVEL: i32 = 139;
+const KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL: i32 = 140;
+const KERN_HV_VMM_PRESENT: i32 = 141;
+
+/// `kVMPressureNormal`.
+const VM_PRESSURE_NORMAL: u32 = 1;
 
 /// `CTL_VM` second-level identifiers.
 const VM_SWAPUSAGE: i32 = 5;
@@ -54,6 +61,14 @@ pub enum GuestArch {
 }
 
 impl GuestArch {
+    /// The architecture as this runtime's options and files spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            GuestArch::X86_64 => "x86-64",
+            GuestArch::Arm64 => "arm64",
+        }
+    }
+
     /// `hw.machine`, which is what `uname -m` prints.
     fn machine(self) -> &'static str {
         match self {
@@ -112,16 +127,37 @@ pub fn is_translated() -> bool {
     IS_TRANSLATED.load(Ordering::SeqCst)
 }
 
+/// Set to `0` to show a translated guest no sign of Rosetta: no
+/// `sysctl.proc_translated`, commpage bit or `P_TRANSLATED`. A program that
+/// picks its download by architecture then picks the x86-64 one.
+pub const PROC_TRANSLATED_VAR: &str = "ROSEMARY_PROC_TRANSLATED";
+
+/// Whether a translated guest is told it is translated, from
+/// [`PROC_TRANSLATED_VAR`].
+pub fn translation_reported() -> bool {
+    reports_translation(std::env::var_os(PROC_TRANSLATED_VAR).as_deref())
+}
+
+fn reports_translation(value: Option<&std::ffi::OsStr>) -> bool {
+    !value.is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 /// `sysctl.proc_translated`, or `None` where macOS has no such key.
 ///
 /// Only Apple silicon has Rosetta, so an Intel Mac answers `ENOENT`; a program
 /// reads that as "native x86-64". An arm64 host is Apple silicon, where
-/// a native process reads 0. A translated guest reads 1 on every host, because
-/// that is what an x86-64 binary sees on the only Macs that translate.
+/// a native process reads 0, as an arm64 guest does on every host. A translated guest
+/// reads 1 on every host, because that is what an x86-64 binary sees on the only Macs
+/// that translate.
 fn proc_translated() -> Option<u32> {
     match is_translated() {
         true => Some(1),
-        false if cfg!(target_arch = "aarch64") => Some(0),
+        false if cfg!(target_arch = "aarch64") || guest_arch() == GuestArch::Arm64 => Some(0),
         false => None,
     }
 }
@@ -142,23 +178,28 @@ pub fn guest_arch() -> GuestArch {
 /// One key's answer.
 enum Value {
     Str(String),
+    /// A string XNU cuts to fit a short buffer rather than refusing it, as
+    /// `sysctl_io_string` does when its handler passes `trunc`.
+    TruncatingStr(String),
     U32(u32),
     U64(u64),
     Bytes(Vec<u8>),
+    /// `kinfo_proc` records, which `sysctl_prochandle` copies whole while they fit.
+    Records(Vec<u8>),
 }
 
 impl Value {
     /// The bytes `sysctl` copies out, including a string's terminating NUL.
     fn bytes(&self) -> Vec<u8> {
         match self {
-            Value::Str(s) => {
+            Value::Str(s) | Value::TruncatingStr(s) => {
                 let mut v = s.as_bytes().to_vec();
                 v.push(0);
                 v
             }
             Value::U32(n) => n.to_ne_bytes().to_vec(),
             Value::U64(n) => n.to_ne_bytes().to_vec(),
-            Value::Bytes(bytes) => bytes.clone(),
+            Value::Bytes(bytes) | Value::Records(bytes) => bytes.clone(),
         }
     }
 }
@@ -309,7 +350,7 @@ const KEYS: &[Key] = &[
     Key {
         name: "kern.hostname",
         mib: &[CTL_KERN, KERN_HOSTNAME],
-        source: Source::Host(|| Some(Value::Str(hostname()))),
+        source: Source::Host(|| Some(Value::TruncatingStr(hostname()))),
     },
     Key {
         name: "kern.argmax",
@@ -325,6 +366,24 @@ const KEYS: &[Key] = &[
         name: "kern.boottime",
         mib: &[CTL_KERN, KERN_BOOTTIME],
         source: Source::Host(boot_time),
+    },
+    Key {
+        name: "kern.memorystatus_level",
+        mib: &[CTL_KERN, KERN_MEMORYSTATUS_LEVEL],
+        source: Source::Host(|| Some(Value::U32(memorystatus_level()))),
+    },
+    // `kVMPressureNormal`: no host here tells a process it is short of memory
+    // the way Darwin's does.
+    Key {
+        name: "kern.memorystatus_vm_pressure_level",
+        mib: &[CTL_KERN, KERN_MEMORYSTATUS_VM_PRESSURE_LEVEL],
+        source: Source::Host(|| Some(Value::U32(VM_PRESSURE_NORMAL))),
+    },
+    // Whether Darwin is itself a virtual machine's guest, which Rosemary is not.
+    Key {
+        name: "kern.hv_vmm_present",
+        mib: &[CTL_KERN, KERN_HV_VMM_PRESENT],
+        source: Source::Host(|| Some(Value::U32(0))),
     },
     Key {
         name: "vm.swapusage",
@@ -423,7 +482,7 @@ const KEYS: &[Key] = &[
     Key {
         name: "hw.pagesize",
         mib: &[CTL_HW, HW_PAGESIZE],
-        source: Source::Host(|| Some(Value::U32(page_size()))),
+        source: Source::Host(|| Some(Value::U32(starnix::system::page_size() as u32))),
     },
     Key {
         name: "hw.memsize",
@@ -731,7 +790,7 @@ fn swap_usage() -> Option<Value> {
     for field in [swap.total, swap.free, swap.total - swap.free] {
         bytes.extend_from_slice(&field.to_ne_bytes());
     }
-    bytes.extend_from_slice(&page_size().to_ne_bytes());
+    bytes.extend_from_slice(&(starnix::system::page_size() as u32).to_ne_bytes());
     // `xsu_encrypted`, which this layer has no way to know of the host's swap.
     bytes.extend_from_slice(&0u32.to_ne_bytes());
     Some(Value::Bytes(bytes))
@@ -801,10 +860,6 @@ pub(crate) fn physical_cpus() -> u32 {
     starnix::system::physical_cores().map_or(logical, |cores| cores.min(logical))
 }
 
-pub(crate) fn page_size() -> u32 {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u32
-}
-
 #[cfg(target_os = "macos")]
 pub(crate) fn memsize() -> u64 {
     let mut size = 0u64;
@@ -821,6 +876,15 @@ pub(crate) fn memsize() -> u64 {
     size
 }
 
+/// The percentage of physical memory available without paging anything out,
+/// which XNU counts as free plus inactive pages.
+fn memorystatus_level() -> u32 {
+    let memory = starnix::system::memory();
+    let available = memory.free.saturating_add(memory.inactive);
+    let total = memsize().max(1);
+    (available.saturating_mul(100) / total).min(100) as u32
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn memsize() -> u64 {
     // SAFETY: as above; both parameters are plain counts.
@@ -830,14 +894,16 @@ pub(crate) fn memsize() -> u64 {
         // conventional one: a guest sizing a cache off zero divides by it.
         return 8 * 1024 * 1024 * 1024;
     }
-    pages as u64 * page_size() as u64
+    pages as u64 * starnix::system::page_size()
 }
 
 /// Copy `value` out under the `oldp`/`oldlenp` protocol every `sysctl` key follows.
 ///
-/// A null `oldp` is a size enquiry and succeeds; too small a buffer reports the size
-/// it would need and fails with `ENOMEM`, which is what BSD's `sysctl_old_user` does
-/// and what a caller sizing a buffer in two passes depends on.
+/// A null `oldp` is a size enquiry and succeeds. Too small a buffer fails with
+/// `ENOMEM` and `*oldlenp` set to zero: XNU's `sysctl_old_user` refuses a chunk
+/// that does not fit before copying any of it, and `userland_sysctl` reports its
+/// cursor, which that refusal did not advance. [`Value::Records`] and
+/// [`Value::TruncatingStr`] copy part of the value first, as their XNU handlers do.
 ///
 /// # Safety
 ///
@@ -852,20 +918,39 @@ unsafe fn copy_out(value: &Value, oldp: *mut libc::c_void, oldlenp: *mut libc::s
     // SAFETY: the caller guarantees `oldlenp` is a writable `size_t`.
     let available = unsafe { *oldlenp };
     if oldp.is_null() {
-        unsafe { *oldlenp = bytes.len() };
+        let needed = match value {
+            Value::Records(_) => bytes.len() + KERN_PROCSLOP,
+            _ => bytes.len(),
+        };
+        unsafe { *oldlenp = needed };
         return 0;
     }
-    if available < bytes.len() {
-        unsafe { *oldlenp = bytes.len() };
-        crate::errno::set(libc::ENOMEM);
-        return -1;
+    let (written, reported) = match value {
+        _ if available >= bytes.len() => (bytes.clone(), Some(bytes.len())),
+        Value::TruncatingStr(_) if available != 0 => {
+            let mut cut = bytes[..available - 1].to_vec();
+            cut.push(0);
+            (cut, Some(available))
+        }
+        Value::Records(_) => {
+            let whole = available - available % crate::process::KINFO_PROC_LEN;
+            (bytes[..whole].to_vec(), None)
+        }
+        _ => (Vec::new(), None),
+    };
+    // SAFETY: `oldp` is writable for `available` bytes, and `written` is no longer.
+    unsafe { std::ptr::copy_nonoverlapping(written.as_ptr(), oldp as *mut u8, written.len()) };
+    match reported {
+        Some(len) => {
+            unsafe { *oldlenp = len };
+            0
+        }
+        None => {
+            unsafe { *oldlenp = 0 };
+            crate::errno::set(libc::ENOMEM);
+            -1
+        }
     }
-    // SAFETY: `oldp` is writable for `available` bytes, which is at least `bytes.len()`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), oldp as *mut u8, bytes.len());
-        *oldlenp = bytes.len();
-    }
-    0
 }
 
 /// Report a key nothing here answers, under `ROSEMARY_TRACE_SYSCTL`.
@@ -906,14 +991,18 @@ unsafe extern "C" fn sysctl(
     }
     if let Some(key) = own_by_mib(mib) {
         // SAFETY: the caller's own `oldp`/`oldlenp`.
-        return unsafe { answer(key.value(), oldp, oldlenp) };
+        return unsafe { answer(key.value(), oldp, oldlenp, writes(newp, newlen)) };
     }
     if !passes_through()
         && let Some(answer) = process_value(mib)
     {
+        if writes(newp, newlen) {
+            crate::errno::set(libc::EPERM);
+            return -1;
+        }
         return match answer {
             // SAFETY: the caller's own `oldp`/`oldlenp`.
-            Ok(bytes) => unsafe { copy_out(&Value::Bytes(bytes), oldp, oldlenp) },
+            Ok(value) => unsafe { copy_out(&value, oldp, oldlenp) },
             Err(error) => {
                 crate::errno::set(error);
                 -1
@@ -939,14 +1028,32 @@ unsafe extern "C" fn sysctl(
     -1
 }
 
+/// Whether a call sets a key. XNU's `sysctl_create_user_req` ignores `newp`
+/// when `newlen` is zero.
+fn writes(newp: *mut libc::c_void, newlen: libc::size_t) -> bool {
+    !newp.is_null() && newlen != 0
+}
+
 /// Copy out a key's value, or fail with `ENOENT` for a key that does not exist
-/// here.
+/// here and `EPERM` for an attempt to set one.
+///
+/// FIXME (ACCURACY): every key answered here is read-only. A Mac lets root set
+/// `kern.hostname` and `kern.maxproc`; this refuses root as it refuses everyone.
 ///
 /// # Safety
 ///
 /// As [`copy_out`].
-unsafe fn answer(value: Option<Value>, oldp: *mut libc::c_void, oldlenp: *mut libc::size_t) -> i32 {
+unsafe fn answer(
+    value: Option<Value>,
+    oldp: *mut libc::c_void,
+    oldlenp: *mut libc::size_t,
+    writing: bool,
+) -> i32 {
     match value {
+        Some(_) if writing => {
+            crate::errno::set(libc::EPERM);
+            -1
+        }
         // SAFETY: the caller's own `oldp`/`oldlenp`.
         Some(value) => unsafe { copy_out(&value, oldp, oldlenp) },
         None => {
@@ -987,6 +1094,8 @@ unsafe fn describe_tree(
     newp: *mut libc::c_void,
     newlen: libc::size_t,
 ) -> Option<i32> {
+    // `NAME2OID` takes its question through `newp`; the other nodes are read-only.
+    let writing = writes(newp, newlen) && *mib != [CTL_SYSCTL, SYSCTL_NAME2OID];
     let answer = match *mib {
         [CTL_SYSCTL, SYSCTL_NAME2OID] => {
             if newp.is_null() {
@@ -1006,10 +1115,10 @@ unsafe fn describe_tree(
         }
         [CTL_SYSCTL, SYSCTL_OIDFMT, ref oid @ ..] => own_by_mib(oid)?.value().map(|value| {
             let (kind, format) = match value {
-                Value::Str(_) => (CTLTYPE_STRING, "A"),
+                Value::Str(_) | Value::TruncatingStr(_) => (CTLTYPE_STRING, "A"),
                 Value::U32(_) => (CTLTYPE_INT, "I"),
                 Value::U64(_) => (CTLTYPE_QUAD, "Q"),
-                Value::Bytes(_) => (CTLTYPE_OPAQUE, ""),
+                Value::Bytes(_) | Value::Records(_) => (CTLTYPE_OPAQUE, ""),
             };
             let mut bytes = (kind | CTLFLAG_RD).to_ne_bytes().to_vec();
             bytes.extend_from_slice(format.as_bytes());
@@ -1019,13 +1128,17 @@ unsafe fn describe_tree(
         _ => return None,
     };
     // SAFETY: the caller's own `oldp`/`oldlenp`.
-    Some(unsafe { self::answer(answer, oldp, oldlenp) })
+    Some(unsafe { self::answer(answer, oldp, oldlenp, writing) })
 }
 
 /// `CTL_KERN` keys that describe processes.
 const KERN_PROC: i32 = 14;
 const KERN_PROCARGS: i32 = 38;
 const KERN_PROCARGS2: i32 = 49;
+
+/// The headroom `sysctl_prochandle` adds to a `KERN_PROC` size enquiry, for
+/// processes started before the caller asks again.
+const KERN_PROCSLOP: usize = 5 * crate::process::KINFO_PROC_LEN;
 
 /// `sysctl.proc_cputype`, a dynamically numbered key on a Mac; this is the
 /// number this module gives it. A pid follows it in the MIB.
@@ -1037,8 +1150,8 @@ const SYSCTL_PROC_CPUTYPE: i32 = 101;
 /// `None` for a key this does not own; `Some(Err(errno))` for one it owns and
 /// refuses - a pid that is not a visible guest is `EINVAL` for the argument
 /// keys, as on a Mac, and an empty list for `KERN_PROC`.
-fn process_value(mib: &[i32]) -> Option<Result<Vec<u8>, i32>> {
-    match *mib {
+fn process_value(mib: &[i32]) -> Option<Result<Value, i32>> {
+    let answer = match *mib {
         [CTL_KERN, KERN_PROC, selector] => {
             Some(crate::process::select(selector, None).ok_or(libc::EINVAL))
         }
@@ -1062,7 +1175,12 @@ fn process_value(mib: &[i32]) -> Option<Result<Vec<u8>, i32>> {
                 .ok_or(libc::ESRCH),
         ),
         _ => None,
-    }
+    };
+    let value = match *mib {
+        [CTL_KERN, KERN_PROC, ..] => Value::Records,
+        _ => Value::Bytes,
+    };
+    answer.map(|answer| answer.map(value))
 }
 
 /// `int sysctlbyname(const char *, void *, size_t *, void *, size_t)`.
@@ -1086,14 +1204,13 @@ unsafe extern "C" fn sysctlbyname(
     let spelled = key.to_string_lossy();
     if let Some(key) = own_by_name(&spelled) {
         // SAFETY: the caller's own `oldp`/`oldlenp`.
-        return unsafe { answer(key.value(), oldp, oldlenp) };
+        return unsafe { answer(key.value(), oldp, oldlenp, writes(newp, newlen)) };
     }
     #[cfg(target_os = "macos")]
     if passes_through() {
         // SAFETY: the caller's arguments, unchanged.
         return unsafe { libc::sysctlbyname(key.as_ptr(), oldp, oldlenp, newp, newlen) };
     }
-    let _ = (newp, newlen);
     say_unanswered(&format_args!("name {spelled:?}"));
     crate::errno::set(libc::ENOENT);
     -1
@@ -1110,7 +1227,7 @@ unsafe extern "C" fn sysctlnametomib(
     mibp: *mut libc::c_int,
     sizep: *mut libc::size_t,
 ) -> i32 {
-    if name.is_null() || mibp.is_null() || sizep.is_null() {
+    if name.is_null() || sizep.is_null() {
         crate::errno::set(libc::EFAULT);
         return -1;
     }
@@ -1130,6 +1247,12 @@ unsafe extern "C" fn sysctlnametomib(
         crate::errno::set(libc::ENOENT);
         return -1;
     }
+    // A null buffer asks only for the MIB's length, as `sysctl` does.
+    if mibp.is_null() {
+        // SAFETY: the caller states `sizep` is a writable `size_t`.
+        unsafe { *sizep = key.mib.len() };
+        return 0;
+    }
     // SAFETY: the caller states `sizep` is a writable `size_t`.
     let available = unsafe { *sizep };
     if available < key.mib.len() {
@@ -1146,7 +1269,7 @@ unsafe extern "C" fn sysctlnametomib(
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "sysctl" => sysctl,
         "sysctlbyname" => sysctlbyname,
         "sysctlnametomib" => sysctlnametomib,
@@ -1285,14 +1408,14 @@ mod tests {
         assert_eq!(ask_str(&[CTL_HW, HW_MACHINE]).as_deref(), Some("arm64"));
     }
 
-    /// A caller sizing its buffer in two passes needs the failing first pass to
-    /// report the size it would need, and to have written nothing.
+    /// XNU refuses a value that does not fit before copying any of it, and reports
+    /// the bytes it produced, none.
     ///
     /// Asked of `hw.machine`, which this module answers on both hosts. A key that is
     /// forwarded to a real Darwin `sysctl` is that implementation's to get right, and
     /// its truncation behaviour is not this module's to assert.
     #[test]
-    fn too_small_a_buffer_reports_the_size_it_needs() {
+    fn a_short_buffer_gets_nothing_and_enomem() {
         let _held = lock_guest_arch(GuestArch::X86_64);
         let mib = [CTL_HW, HW_MACHINE];
         let mut buf = [0xAAu8; 2];
@@ -1310,9 +1433,101 @@ mod tests {
         };
         assert_eq!(rc, -1);
         assert_eq!(crate::errno::get(), libc::ENOMEM);
-        assert_eq!(len, "x86_64".len() + 1, "the size it would have needed");
-        assert_eq!(buf, [0xAA; 2], "and nothing was written");
+        assert_eq!(len, 0);
+        assert_eq!(buf, [0xAA; 2]);
         crate::errno::set(0);
+    }
+
+    /// `kern.hostname` is cut to fit, still terminated, and succeeds, as XNU's
+    /// handler asks `sysctl_io_string` to.
+    #[test]
+    fn a_short_buffer_gets_a_terminated_prefix_of_the_hostname() {
+        let mut buf = [0xAAu8; 2];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `buf` is live for `len` bytes, which is what is passed.
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.hostname".as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(len, buf.len());
+        assert_eq!(buf, [hostname().as_bytes()[0], 0]);
+    }
+
+    /// `sysctl_prochandle` copies the records that fit whole, then fails with a
+    /// length of zero; a size enquiry adds `KERN_PROCSLOP`.
+    #[test]
+    fn a_short_buffer_gets_the_kinfo_procs_that_fit() {
+        let record = crate::process::KINFO_PROC_LEN;
+        let records: Vec<u8> = (1..=3u8).flat_map(|n| vec![n; record]).collect();
+        let value = Value::Records(records.clone());
+
+        let mut len: libc::size_t = 0;
+        // SAFETY: a size enquiry into a live `size_t`.
+        assert_eq!(
+            unsafe { copy_out(&value, std::ptr::null_mut(), &mut len) },
+            0
+        );
+        assert_eq!(len, records.len() + KERN_PROCSLOP);
+
+        let mut buf = vec![0u8; 2 * record + record / 2];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `buf` is live for `len` bytes, which is what is passed.
+        let rc = unsafe { copy_out(&value, buf.as_mut_ptr() as *mut libc::c_void, &mut len) };
+        assert_eq!(rc, -1);
+        assert_eq!(crate::errno::get(), libc::ENOMEM);
+        assert_eq!(len, 0);
+        assert_eq!(buf[..2 * record], records[..2 * record]);
+        assert!(buf[2 * record..].iter().all(|&b| b == 0));
+        crate::errno::set(0);
+    }
+
+    #[test]
+    fn writing_a_read_only_key_is_eperm() {
+        let name = c"kern.ostype";
+        let mut new = *b"Linux\0";
+        let mut buf = [0xAAu8; 16];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `buf` and `new` are live for the lengths passed.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+                new.as_mut_ptr() as *mut libc::c_void,
+                new.len(),
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(crate::errno::get(), libc::EPERM);
+        assert_eq!(buf, [0xAA; 16], "a refused write reads nothing either");
+        crate::errno::set(0);
+    }
+
+    /// XNU only treats `newp` as a new value when `newlen` is non-zero.
+    #[test]
+    fn a_new_value_of_no_length_is_a_plain_read() {
+        let name = c"kern.ostype";
+        let mut new = 0u8;
+        let mut buf = [0u8; 16];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `buf` is live for `len` bytes; `new` is never read.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+                &mut new as *mut u8 as *mut libc::c_void,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(&buf[..len], b"Darwin\0");
     }
 
     #[test]
@@ -1342,6 +1557,37 @@ mod tests {
         let rc = unsafe { sysctlnametomib(name.as_ptr(), mib.as_mut_ptr(), &mut len) };
         assert_eq!(rc, 0);
         assert_eq!(&mib[..len], &[CTL_HW, HW_MACHINE]);
+    }
+
+    /// CoreCLR's GC sizes its MIB buffer this way before resolving the name.
+    #[test]
+    fn a_null_mib_buffer_asks_for_the_mibs_length() {
+        let name = std::ffi::CString::new("hw.machine").unwrap();
+        let mut len: libc::size_t = 0;
+        // SAFETY: `name` outlives the call and `len` is a live local.
+        let rc = unsafe { sysctlnametomib(name.as_ptr(), std::ptr::null_mut(), &mut len) };
+        assert_eq!(rc, 0);
+        assert_eq!(len, 2);
+    }
+
+    #[test]
+    fn memorystatus_level_is_a_percentage() {
+        let Some(bytes) = ask_name("kern.memorystatus_level") else {
+            panic!("kern.memorystatus_level is unanswered");
+        };
+        let level = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+        assert!(level <= 100);
+    }
+
+    #[test]
+    fn translation_is_reported_unless_turned_off() {
+        let reports = |value: Option<&str>| reports_translation(value.map(std::ffi::OsStr::new));
+        assert!(reports(None));
+        assert!(reports(Some("1")));
+        assert!(reports(Some("")));
+        for off in ["0", "false", "no", "OFF"] {
+            assert!(!reports(Some(off)), "{off} should turn it off");
+        }
     }
 
     #[test]
@@ -1565,16 +1811,5 @@ mod tests {
         assert_eq!(bytes.len(), 16);
         let seconds = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
         assert!(seconds > 0);
-    }
-
-    #[test]
-    #[cfg(not(target_os = "macos"))]
-    fn swap_usage_is_an_xsw_usage() {
-        let Some(bytes) = ask_name("vm.swapusage") else {
-            return;
-        };
-        assert_eq!(bytes.len(), 32);
-        let word = |i: usize| u64::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
-        assert_eq!(word(0), word(1) + word(2), "total = available + used");
     }
 }

@@ -18,9 +18,9 @@
 #![cfg(not(target_os = "macos"))]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+use libc::os::process::ExitStatusExt;
 use std::ffi::{CStr, c_char, c_uint, c_void};
 use std::io::{Read, Write};
-use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -489,8 +489,7 @@ unsafe fn stats(zone: *mut MallocZone) -> Statistics {
 }
 
 fn page_size() -> usize {
-    // SAFETY: a plain query.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    starnix::system::page_size() as usize
 }
 
 unsafe fn mmap_anonymous(len: usize) -> *mut c_void {

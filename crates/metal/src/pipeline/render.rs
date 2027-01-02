@@ -5,6 +5,7 @@ use crate::constants::*;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RenderVariantKey {
     pub topology: u64,
+    pub viewport_count: u32,
     pub cull_mode: u64,
     pub winding: u64,
     pub fill_mode: u64,
@@ -21,13 +22,191 @@ pub(crate) struct RenderVariantKey {
     pub depth_resolve: Option<DepthResolve>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct DepthStencilKey {
     pub compare: u64,
     pub write: bool,
     pub stencil: bool,
     pub front: [u64; 6],
     pub back: [u64; 6],
+}
+
+/// `MTLPrimitiveType`'s point, line and triangle lists: the first of each
+/// class, which a pipeline whose topology is dynamic is made with.
+const PRIMITIVE_POINT: u64 = 0;
+const PRIMITIVE_LINE: u64 = 1;
+const PRIMITIVE_LINE_STRIP: u64 = 2;
+const PRIMITIVE_TRIANGLE: u64 = 3;
+
+/// `MTLPrimitiveTopologyClass`.
+const TOPOLOGY_CLASS_POINT: u64 = 1;
+const TOPOLOGY_CLASS_LINE: u64 = 2;
+
+/// `MTLCullMode`.
+const CULL_MODE_FRONT: u64 = 1;
+const CULL_MODE_BACK: u64 = 2;
+
+/// `MTLWinding`.
+const WINDING_COUNTER_CLOCKWISE: u64 = 1;
+
+/// `MTLTriangleFillMode`.
+const TRIANGLE_FILL_MODE_LINES: u64 = 1;
+
+/// One face's stencil test as Vulkan takes it: the fail, pass and depth-fail
+/// operations, the comparison, and the compare and write masks.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct StencilFace {
+    fail: vk::StencilOp,
+    pass: vk::StencilOp,
+    depth_fail: vk::StencilOp,
+    compare: vk::CompareOp,
+    compare_mask: u32,
+    write_mask: u32,
+}
+
+impl StencilFace {
+    /// A Metal stencil descriptor as the depth/stencil key packs it.
+    fn of(face: &[u64; 6]) -> Self {
+        Self {
+            compare: compare_op(face[0]),
+            fail: stencil_op(face[1]),
+            depth_fail: stencil_op(face[2]),
+            pass: stencil_op(face[3]),
+            compare_mask: face[4] as u32,
+            write_mask: face[5] as u32,
+        }
+    }
+
+    fn state(&self) -> vk::StencilOpState {
+        vk::StencilOpState::default()
+            .compare_op(self.compare)
+            .fail_op(self.fail)
+            .depth_fail_op(self.depth_fail)
+            .pass_op(self.pass)
+            .compare_mask(self.compare_mask)
+            .write_mask(self.write_mask)
+    }
+}
+
+fn cull_mode(metal: u64) -> vk::CullModeFlags {
+    match metal {
+        CULL_MODE_FRONT => vk::CullModeFlags::FRONT,
+        CULL_MODE_BACK => vk::CullModeFlags::BACK,
+        _ => vk::CullModeFlags::NONE,
+    }
+}
+
+fn polygon_mode(metal: u64) -> vk::PolygonMode {
+    match metal {
+        TRIANGLE_FILL_MODE_LINES => vk::PolygonMode::LINE,
+        _ => vk::PolygonMode::FILL,
+    }
+}
+
+/// Metal's window origin is upper-left and Vulkan's is too once the viewport
+/// is flipped, so a Metal clockwise front face is a Vulkan clockwise one.
+fn front_face(metal: u64) -> vk::FrontFace {
+    match metal {
+        WINDING_COUNTER_CLOCKWISE => vk::FrontFace::COUNTER_CLOCKWISE,
+        _ => vk::FrontFace::CLOCKWISE,
+    }
+}
+
+/// The encoder state a draw sets as Vulkan dynamic state, on a device with
+/// Vulkan 1.3. In a pipeline it would make one pipeline per combination, and
+/// a game draws one Metal pipeline under many: each new one met mid-frame is
+/// a compile, which is a stutter.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct RenderDynamicState {
+    cull_mode: vk::CullModeFlags,
+    front_face: vk::FrontFace,
+    topology: vk::PrimitiveTopology,
+    depth_test: bool,
+    depth_write: bool,
+    depth_compare: vk::CompareOp,
+    stencil_test: bool,
+    front: StencilFace,
+    back: StencilFace,
+    /// Set per draw only where the device has them dynamic as well.
+    polygon_mode: vk::PolygonMode,
+    depth_clamp: bool,
+}
+
+impl RenderDynamicState {
+    /// Record what differs from `previous`, everything where nothing is known
+    /// to have been recorded.
+    pub fn record(&self, gpu: &Gpu, command_buffer: vk::CommandBuffer, previous: Option<&Self>) {
+        let device = &gpu.device;
+        // Whether `field` differs from what was last recorded.
+        let differs = |field: fn(&Self) -> u64| {
+            previous.is_none_or(|previous| field(previous) != field(self))
+        };
+        // SAFETY: recording into a command buffer whose bound pipeline
+        // declares these states dynamic, on a Vulkan 1.3 device.
+        unsafe {
+            if differs(|state| u64::from(state.cull_mode.as_raw())) {
+                device.cmd_set_cull_mode(command_buffer, self.cull_mode);
+            }
+            if differs(|state| state.front_face.as_raw() as u64) {
+                device.cmd_set_front_face(command_buffer, self.front_face);
+            }
+            if differs(|state| state.topology.as_raw() as u64) {
+                device.cmd_set_primitive_topology(command_buffer, self.topology);
+            }
+            if differs(|state| u64::from(state.depth_test)) {
+                device.cmd_set_depth_test_enable(command_buffer, self.depth_test);
+            }
+            if differs(|state| u64::from(state.depth_write)) {
+                device.cmd_set_depth_write_enable(command_buffer, self.depth_write);
+            }
+            if differs(|state| state.depth_compare.as_raw() as u64) {
+                device.cmd_set_depth_compare_op(command_buffer, self.depth_compare);
+            }
+            if differs(|state| u64::from(state.stencil_test)) {
+                device.cmd_set_stencil_test_enable(command_buffer, self.stencil_test);
+            }
+            let faces = [
+                (
+                    vk::StencilFaceFlags::FRONT,
+                    self.front,
+                    previous.map(|p| p.front),
+                ),
+                (
+                    vk::StencilFaceFlags::BACK,
+                    self.back,
+                    previous.map(|p| p.back),
+                ),
+            ];
+            for (flags, face, previous) in faces {
+                let ops =
+                    |face: &StencilFace| (face.fail, face.pass, face.depth_fail, face.compare);
+                if previous.is_none_or(|previous| ops(&previous) != ops(&face)) {
+                    device.cmd_set_stencil_op(
+                        command_buffer,
+                        flags,
+                        face.fail,
+                        face.pass,
+                        face.depth_fail,
+                        face.compare,
+                    );
+                }
+                if previous.is_none_or(|previous| previous.compare_mask != face.compare_mask) {
+                    device.cmd_set_stencil_compare_mask(command_buffer, flags, face.compare_mask);
+                }
+                if previous.is_none_or(|previous| previous.write_mask != face.write_mask) {
+                    device.cmd_set_stencil_write_mask(command_buffer, flags, face.write_mask);
+                }
+            }
+            if let Some(raster) = &gpu.dynamic_raster {
+                if differs(|state| state.polygon_mode.as_raw() as u64) {
+                    raster.cmd_set_polygon_mode(command_buffer, self.polygon_mode);
+                }
+                if differs(|state| u64::from(state.depth_clamp)) {
+                    raster.cmd_set_depth_clamp_enable(command_buffer, self.depth_clamp);
+                }
+            }
+        }
+    }
 }
 
 /// One `MTLRenderPipelineColorAttachmentDescriptor`.
@@ -63,6 +242,8 @@ impl ColorAttachment {
 pub(crate) const COLOR_ATTACHMENTS: usize = 8;
 
 pub(crate) struct RenderPipelineDescriptor {
+    pub vertex_buffers: Id,
+    pub fragment_buffers: Id,
     pub vertex_function: objc::object::Id,
     pub fragment_function: objc::object::Id,
     pub vertex_descriptor: objc::object::Id,
@@ -74,6 +255,8 @@ pub(crate) struct RenderPipelineDescriptor {
     pub alpha_to_one: bool,
     /// `NO` runs only the vertex function: nothing is rasterized.
     pub rasterization: bool,
+    /// The `MTLPrimitiveTopologyClass` the pipeline draws, or unspecified.
+    pub input_topology: u64,
     /// The `-colorAttachments` collection, made on first use.
     pub color_objects: objc::object::Id,
 }
@@ -86,6 +269,9 @@ pub(crate) struct RenderPipeline {
     pub fragment_name: std::ffi::CString,
     pub layouts: Layouts,
     pub resources: Vec<ResourceBinding>,
+    /// Whether a shader writes a buffer or texture it is bound, rather than
+    /// only the pass's attachments.
+    pub writes_resources: bool,
     /// Parallel to `resources`.
     pub inline_samplers: Vec<vk::Sampler>,
     /// Metal buffer indices which feed vertex attributes rather than a
@@ -104,7 +290,10 @@ pub(crate) struct RenderPipeline {
     /// The pass shape this pipeline was declared against, without resolves;
     /// `variant` adds those from the key and asks the cache for the pass.
     pass: RenderPassKey,
-    variants: Mutex<HashMap<RenderVariantKey, vk::Pipeline>>,
+    /// The variant made with the pipeline. Most draws use it, so keep it
+    /// here and only allocate the map for other variants.
+    precompiled: Option<(RenderVariantKey, vk::Pipeline)>,
+    variants: Mutex<crate::hash::FastMap<RenderVariantKey, vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its draws are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -190,29 +379,18 @@ impl RenderPipeline {
             }
         }
 
-        // FIXME (ACCURACY): the colour list stops at the first render-target
-        // index with no format, matching the way a render pass closes a gap
-        // up rather than keeping it. A pipeline which declares targets 0 and 2
-        // therefore loses target 2. See the MRT gap in the known gaps.
-        if descriptor
-            .colors
-            .iter()
-            .skip_while(|color| color.pixel_format != 0)
-            .any(|color| color.pixel_format != 0)
-        {
-            gpu::trace_once(
-                "a render pipeline leaves a gap in its colour attachments, which this runtime \
-                 closes up: the targets after the gap are dropped",
-            );
-        }
         let colors = descriptor
             .colors
             .iter()
-            .take_while(|color| color.pixel_format != 0)
-            .copied()
-            .collect::<Vec<_>>();
+            .rposition(|color| color.pixel_format != 0)
+            .map_or_else(Vec::new, |last| descriptor.colors[..=last].to_vec());
         let mut color_formats = Vec::new();
+        let mut color_slots = Vec::with_capacity(colors.len());
         for color in &colors {
+            if color.pixel_format == 0 {
+                color_slots.push(None);
+                continue;
+            }
             let format = gpu::pixel_format(color.pixel_format);
             if format == vk::Format::UNDEFINED {
                 return Err(format!(
@@ -220,6 +398,7 @@ impl RenderPipeline {
                     color.pixel_format
                 ));
             }
+            color_slots.push(Some(color_formats.len() as u32));
             color_formats.push((
                 format,
                 vk::AttachmentLoadOp::DONT_CARE,
@@ -228,36 +407,46 @@ impl RenderPipeline {
         }
         let depth_format = gpu::pixel_format(descriptor.depth_format);
         let stencil_format = gpu::pixel_format(descriptor.stencil_format);
-        let attachment_depth = if depth_format != vk::Format::UNDEFINED {
-            Some(depth_format)
-        } else if stencil_format != vk::Format::UNDEFINED {
-            Some(stencil_format)
-        } else {
-            None
-        };
-        let key = RenderPassKey {
+        let attachment_format = gpu::combined_depth_stencil_format(depth_format, stencil_format);
+        if depth_format != vk::Format::UNDEFINED
+            && stencil_format != vk::Format::UNDEFINED
+            && attachment_format.is_none()
+        {
+            return Err(format!(
+                "Metal depth format {depth_format:?} and stencil format {stencil_format:?} has no combined Vulkan attachment format"
+            ));
+        }
+        let pass = RenderPassKey {
             color_resolves: vec![None; color_formats.len()],
             depth_resolve: None,
             colors: color_formats,
-            depth: attachment_depth.map(|format| {
+            color_slots,
+            depth: (depth_format != vk::Format::UNDEFINED).then(|| {
                 (
-                    format,
+                    attachment_format.expect("a depth attachment format"),
                     vk::AttachmentLoadOp::DONT_CARE,
                     vk::AttachmentStoreOp::STORE,
                 )
             }),
-            stencil: (stencil_format != vk::Format::UNDEFINED).then_some((
-                vk::AttachmentLoadOp::DONT_CARE,
-                vk::AttachmentStoreOp::STORE,
-            )),
+            stencil: (stencil_format != vk::Format::UNDEFINED).then(|| {
+                (
+                    attachment_format.expect("a stencil attachment format"),
+                    vk::AttachmentLoadOp::DONT_CARE,
+                    vk::AttachmentStoreOp::STORE,
+                )
+            }),
+            depth_stencil_shared: depth_format != vk::Format::UNDEFINED
+                && stencil_format != vk::Format::UNDEFINED,
             samples,
         };
-        gpu.render_pass(&key)?;
+        if !gpu.dynamic_rendering {
+            gpu.render_pass(&pass)?;
+        }
 
         let mut resources = vertex.resources.clone();
         resources.extend(fragment.resources.iter().cloned());
         let inline_samplers = inline_samplers(gpu, &resources);
-        Ok(Self {
+        let mut pipeline = Self {
             gpu,
             vertex_module,
             fragment_module,
@@ -266,6 +455,12 @@ impl RenderPipeline {
             fragment_name: std::ffi::CString::new(fragment.name.as_str())
                 .map_err(|_| "entry point name contains a NUL".to_string())?,
             layouts,
+            writes_resources: resources.iter().any(|binding| {
+                matches!(
+                    binding.access,
+                    metal_translate::ir::Access::Write | metal_translate::ir::Access::ReadWrite
+                )
+            }),
             resources,
             inline_samplers,
             vertex_streams,
@@ -279,13 +474,47 @@ impl RenderPipeline {
             alpha_to_coverage: descriptor.alpha_to_coverage,
             alpha_to_one: descriptor.alpha_to_one,
             rasterization: descriptor.rasterization,
-            pass: key,
-            variants: Mutex::new(HashMap::new()),
+            pass,
+            precompiled: None,
+            variants: Mutex::new(Default::default()),
             profile_label: crate::profile::pipeline_label(&[vertex, fragment]),
-        })
+        };
+        if gpu.dynamic_render_state {
+            // Metal compiles a pipeline state when it is made, so a game makes
+            // them where a compile is affordable. With the draw state dynamic
+            // nearly every draw uses this one variant, so compiling it now
+            // keeps the compile out of the frame which first draws with it.
+            let topology = match descriptor.input_topology {
+                TOPOLOGY_CLASS_POINT => PRIMITIVE_POINT,
+                TOPOLOGY_CLASS_LINE => PRIMITIVE_LINE,
+                _ => PRIMITIVE_TRIANGLE,
+            };
+            let expected = RenderVariantKey {
+                topology,
+                viewport_count: 1,
+                cull_mode: 0,
+                winding: 0,
+                fill_mode: 0,
+                depth_clip: 0,
+                depth: DepthStencilKey::default(),
+                resolve_mask: 0,
+                depth_resolve: None,
+            };
+            let key = pipeline.pipeline_key(&expected);
+            match pipeline.compile(&key) {
+                Ok(handle) => pipeline.precompiled = Some((key, handle)),
+                Err(reason) => gpu::trace(format!("render pipeline creation failed: {reason}")),
+            }
+        }
+        Ok(pipeline)
     }
 
     pub fn variant(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
+        if let Some((expected, pipeline)) = &self.precompiled
+            && key == expected
+        {
+            return Ok(*pipeline);
+        }
         // Compiled without the lock held: a driver can take tens of
         // milliseconds, and other encoders drawing with this state must not
         // wait on a variant they do not need.
@@ -297,19 +526,48 @@ impl RenderPipeline {
         {
             return Ok(*pipeline);
         }
-        let mut shape = self.pass.clone();
-        for (index, resolve) in shape.color_resolves.iter_mut().enumerate() {
-            if key.resolve_mask & (1 << index) != 0 {
-                *resolve = Some(self.pass.colors[index].0);
+        let pipeline = self.compile(key)?;
+        let mut cache = self.variants.lock().expect("render pipeline cache");
+        match cache.entry(*key) {
+            std::collections::hash_map::Entry::Occupied(made) => {
+                // Another thread compiled it first; this one was never recorded.
+                // SAFETY: a pipeline of this device's which nothing refers to.
+                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                Ok(*made.get())
             }
+            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
         }
-        // The resolve destination has the attachment's format, which the
-        // pipeline declared; the modes come from the pass being recorded.
-        shape.depth_resolve = match (key.depth_resolve, shape.depth) {
-            (Some(resolve), Some((format, _, _))) => Some(DepthResolve { format, ..resolve }),
-            _ => None,
+    }
+
+    fn compile(&self, key: &RenderVariantKey) -> Result<vk::Pipeline, String> {
+        let pass = if self.gpu.dynamic_rendering {
+            vk::RenderPass::null()
+        } else {
+            self.render_pass(key)?
         };
-        let pass = self.gpu.render_pass(&shape)?;
+        let color_formats = self
+            .pass
+            .color_slots
+            .iter()
+            .map(|slot| {
+                slot.map_or(vk::Format::UNDEFINED, |index| {
+                    self.pass.colors[index as usize].0
+                })
+            })
+            .collect::<Vec<_>>();
+        let (depth_format, stencil_format) = self.pass.depth_stencil_formats();
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&color_formats)
+            .depth_attachment_format(depth_format)
+            .stencil_attachment_format(stencil_format);
+        // `get_num_samples()`, in a fragment function that calls it.
+        let sample_count = self.samples.as_raw().to_ne_bytes();
+        let entries = [vk::SpecializationMapEntry::default()
+            .constant_id(metal_translate::SAMPLE_COUNT_SPEC_ID)
+            .size(sample_count.len())];
+        let specialization = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&sample_count);
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -318,7 +576,8 @@ impl RenderPipeline {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(self.fragment_module)
-                .name(&self.fragment_name),
+                .name(&self.fragment_name)
+                .specialization_info(&specialization),
         ];
         let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
             .vertex_binding_divisors(&self.divisors);
@@ -331,27 +590,13 @@ impl RenderPipeline {
         let assembly =
             vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology(key.topology));
         let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
+            .viewport_count(key.viewport_count)
+            .scissor_count(key.viewport_count);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            // MTLDepthClipModeClamp is 1.
             .depth_clamp_enable(key.depth_clip == MTL_DEPTH_CLIP_MODE_CLAMP)
-            .polygon_mode(match key.fill_mode {
-                1 => vk::PolygonMode::LINE,
-                _ => vk::PolygonMode::FILL,
-            })
-            .cull_mode(match key.cull_mode {
-                1 => vk::CullModeFlags::FRONT,
-                2 => vk::CullModeFlags::BACK,
-                _ => vk::CullModeFlags::NONE,
-            })
-            // Metal's window origin is upper-left and Vulkan's is too once the
-            // viewport is flipped, so a Metal clockwise front face is a Vulkan
-            // clockwise front face.
-            .front_face(match key.winding {
-                1 => vk::FrontFace::COUNTER_CLOCKWISE,
-                _ => vk::FrontFace::CLOCKWISE,
-            })
+            .polygon_mode(polygon_mode(key.fill_mode))
+            .cull_mode(cull_mode(key.cull_mode))
+            .front_face(front_face(key.winding))
             .depth_bias_enable(true)
             .rasterizer_discard_enable(!self.rasterization)
             .line_width(1.0);
@@ -359,26 +604,14 @@ impl RenderPipeline {
             .rasterization_samples(self.samples)
             .alpha_to_coverage_enable(self.alpha_to_coverage)
             .alpha_to_one_enable(self.alpha_to_one);
-        let stencil_face = |face: &[u64; 6]| {
-            vk::StencilOpState::default()
-                .compare_op(compare_op(face[0]))
-                .fail_op(stencil_op(face[1]))
-                .depth_fail_op(stencil_op(face[2]))
-                .pass_op(stencil_op(face[3]))
-                .compare_mask(face[4] as u32)
-                .write_mask(face[5] as u32)
-        };
-        let has_depth = self.depth_format != vk::Format::UNDEFINED
-            || self.stencil_format != vk::Format::UNDEFINED;
+        let depth = self.dynamic_state(key);
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            // Metal has no depth-test switch: `MTLCompareFunctionAlways` with
-            // writes off is how a game turns depth off.
-            .depth_test_enable(has_depth)
-            .depth_write_enable(has_depth && key.depth.write)
-            .depth_compare_op(compare_op(key.depth.compare))
-            .stencil_test_enable(has_depth && key.depth.stencil)
-            .front(stencil_face(&key.depth.front))
-            .back(stencil_face(&key.depth.back));
+            .depth_test_enable(depth.depth_test)
+            .depth_write_enable(depth.depth_write)
+            .depth_compare_op(depth.depth_compare)
+            .stencil_test_enable(depth.stencil_test)
+            .front(depth.front.state())
+            .back(depth.back.state());
         let blends = self
             .colors
             .iter()
@@ -395,15 +628,35 @@ impl RenderPipeline {
             })
             .collect::<Vec<_>>();
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
-        let dynamic_states = [
+        let mut dynamic_states = vec![
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::STENCIL_REFERENCE,
             vk::DynamicState::DEPTH_BIAS,
             vk::DynamicState::BLEND_CONSTANTS,
         ];
+        if self.gpu.dynamic_render_state {
+            dynamic_states.extend([
+                vk::DynamicState::CULL_MODE,
+                vk::DynamicState::FRONT_FACE,
+                vk::DynamicState::PRIMITIVE_TOPOLOGY,
+                vk::DynamicState::DEPTH_TEST_ENABLE,
+                vk::DynamicState::DEPTH_WRITE_ENABLE,
+                vk::DynamicState::DEPTH_COMPARE_OP,
+                vk::DynamicState::STENCIL_TEST_ENABLE,
+                vk::DynamicState::STENCIL_OP,
+                vk::DynamicState::STENCIL_COMPARE_MASK,
+                vk::DynamicState::STENCIL_WRITE_MASK,
+            ]);
+        }
+        if self.gpu.dynamic_raster.is_some() {
+            dynamic_states.extend([
+                vk::DynamicState::POLYGON_MODE_EXT,
+                vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT,
+            ]);
+        }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let info = vk::GraphicsPipelineCreateInfo::default()
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&assembly)
@@ -416,6 +669,9 @@ impl RenderPipeline {
             .layout(self.layouts.pipeline)
             .render_pass(pass)
             .subpass(0);
+        if self.gpu.dynamic_rendering {
+            info = info.push_next(&mut rendering);
+        }
         // SAFETY: every borrowed structure lives across the call.
         let pipeline = crate::stats::pipeline(|| unsafe {
             self.gpu
@@ -424,16 +680,83 @@ impl RenderPipeline {
         })
         .map_err(|(_, error)| format!("vkCreateGraphicsPipelines failed with {error:?}"))?[0];
         self.gpu.pipeline_created();
-        let mut cache = self.variants.lock().expect("render pipeline cache");
-        match cache.entry(*key) {
-            std::collections::hash_map::Entry::Occupied(made) => {
-                // Another thread compiled it first; this one was never recorded.
-                // SAFETY: a pipeline of this device's which nothing refers to.
-                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
-                Ok(*made.get())
+        Ok(pipeline)
+    }
+
+    /// The render pass a pipeline drawn under `key` is made against, where
+    /// the device has no dynamic rendering.
+    fn render_pass(&self, key: &RenderVariantKey) -> Result<vk::RenderPass, String> {
+        let mut shape = self.pass.clone();
+        for (index, resolve) in shape.color_resolves.iter_mut().enumerate() {
+            if key.resolve_mask & (1 << index) != 0 {
+                *resolve = Some(self.pass.colors[index].0);
             }
-            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
         }
+        // The resolve destination has the attachment's format, which the
+        // pipeline declared; the modes come from the pass being recorded.
+        let depth_stencil_format = shape
+            .depth
+            .map(|(format, _, _)| format)
+            .or_else(|| shape.stencil.map(|(format, _, _)| format));
+        shape.depth_resolve = match (key.depth_resolve, depth_stencil_format) {
+            (Some(resolve), Some(format)) => Some(DepthResolve { format, ..resolve }),
+            _ => None,
+        };
+        self.gpu.render_pass(&shape)
+    }
+
+    /// The key of the Vulkan pipeline a draw under `key` uses. State the
+    /// device sets per draw, or takes from the pass as it begins, is left
+    /// out, so draws differing only in it share one pipeline.
+    pub fn pipeline_key(&self, key: &RenderVariantKey) -> RenderVariantKey {
+        let mut shared = *key;
+        if self.gpu.dynamic_render_state {
+            shared.topology = match key.topology {
+                PRIMITIVE_POINT => PRIMITIVE_POINT,
+                PRIMITIVE_LINE | PRIMITIVE_LINE_STRIP => PRIMITIVE_LINE,
+                _ => PRIMITIVE_TRIANGLE,
+            };
+            shared.cull_mode = 0;
+            shared.winding = 0;
+            shared.depth = DepthStencilKey::default();
+        }
+        if self.gpu.dynamic_raster.is_some() {
+            shared.fill_mode = 0;
+            shared.depth_clip = 0;
+        }
+        if self.gpu.dynamic_rendering {
+            shared.resolve_mask = 0;
+            shared.depth_resolve = None;
+        }
+        shared
+    }
+
+    /// The state a draw under `key` sets per draw on a device which can.
+    pub fn dynamic_state(&self, key: &RenderVariantKey) -> RenderDynamicState {
+        let has_depth = self.depth_format != vk::Format::UNDEFINED;
+        let has_stencil = self.stencil_format != vk::Format::UNDEFINED;
+        RenderDynamicState {
+            cull_mode: cull_mode(key.cull_mode),
+            front_face: front_face(key.winding),
+            topology: topology(key.topology),
+            // Metal has no depth-test switch: `MTLCompareFunctionAlways` with
+            // writes off is how a game turns depth off.
+            depth_test: has_depth,
+            depth_write: has_depth && key.depth.write,
+            depth_compare: compare_op(key.depth.compare),
+            stencil_test: has_stencil && key.depth.stencil,
+            front: StencilFace::of(&key.depth.front),
+            back: StencilFace::of(&key.depth.back),
+            polygon_mode: polygon_mode(key.fill_mode),
+            depth_clamp: key.depth_clip == MTL_DEPTH_CLIP_MODE_CLAMP,
+        }
+    }
+
+    /// How many Vulkan pipelines this one has compiled.
+    #[cfg(test)]
+    pub fn variant_count(&self) -> usize {
+        usize::from(self.precompiled.is_some())
+            + self.variants.lock().expect("render pipeline cache").len()
     }
 
     pub fn supports_base_instance(&self, base_instance: u64) -> bool {
@@ -515,7 +838,8 @@ pub(super) unsafe extern "C" fn render_pipeline_dealloc(receiver: Id, _sel: Sel)
     let state = unsafe { object::body::<RenderPipeline>(receiver) };
     if !crate::resource::leaking() {
         let variants = std::mem::take(&mut *state.variants.lock().expect("render pipeline cache"));
-        destroy_variants(state.gpu, variants.into_values());
+        let precompiled = state.precompiled.take().map(|(_, pipeline)| pipeline);
+        destroy_variants(state.gpu, variants.into_values().chain(precompiled));
         state.layouts.destroy(state.gpu);
         for module in [
             std::mem::replace(&mut state.vertex_module, vk::ShaderModule::null()),

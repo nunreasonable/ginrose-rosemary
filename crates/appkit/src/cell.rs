@@ -48,6 +48,10 @@ const FORWARDED: &[&str] = &[
     "setTag:",
     "stringValue",
     "setStringValue:",
+    "placeholderString",
+    "setPlaceholderString:",
+    "showsBorderOnlyWhileMouseInside",
+    "setShowsBorderOnlyWhileMouseInside:",
     "objectValue",
     "setObjectValue:",
     "intValue",
@@ -131,6 +135,8 @@ const FORWARDED: &[&str] = &[
     "setImagePosition:",
     "imageScaling",
     "setImageScaling:",
+    "userInterfaceLayoutDirection",
+    "setUserInterfaceLayoutDirection:",
     "allowsMixedState",
     "setAllowsMixedState:",
     "nextState",
@@ -205,6 +211,31 @@ fn kind_of(control: Id) -> &'static objc::class::Class {
         })
         .map_or(c"NSActionCell", |(_, cell)| *cell);
     objc::class::lookup(class_name).expect("declared in crate::classes")
+}
+
+/// A nib may provide a subclass with its own drawing and tracking methods.
+pub(crate) fn install_custom_cell(control: Id, name: &str) {
+    if !is_a(control, c"NSControl") {
+        return;
+    }
+    let Some(class) = std::ffi::CString::new(name)
+        .ok()
+        .and_then(|n| objc::class::lookup(&n))
+    else {
+        return;
+    };
+    let base = kind_of(control);
+    if std::ptr::eq(class, base) || !class.chain().any(|c| std::ptr::eq(c, base)) {
+        return;
+    }
+    let cell = objc::object::create_instance(class, 0);
+    // SAFETY: the archived subclass inherits the control's cell layout.
+    unsafe { (*(cell as *mut Cell)).control = control };
+    forget(control);
+    cells()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(control as usize, cell as usize);
 }
 
 /// The control's cell, made on first use and owned by the control.
@@ -336,8 +367,7 @@ unsafe extern "C" fn init_image_cell(receiver: Id, _sel: Sel, image: Id) -> Id {
 unsafe fn send_object(receiver: Id, selector: &str, value: Id) {
     // SAFETY: the caller's obligation.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), value);
+        objc::msg_send!(receiver, objc::sel::get(selector), value => Id; ());
     }
 }
 
@@ -405,6 +435,10 @@ fn copy_configuration(from: Id, to: Id) {
         ("imagePosition", "setImagePosition:"),
         ("bezelStyle", "setBezelStyle:"),
         ("alignment", "setAlignment:"),
+        (
+            "userInterfaceLayoutDirection",
+            "setUserInterfaceLayoutDirection:",
+        ),
         ("lineBreakMode", "setLineBreakMode:"),
         ("maximumNumberOfLines", "setMaximumNumberOfLines:"),
         ("controlSize", "setControlSize:"),
@@ -485,12 +519,40 @@ unsafe extern "C" fn cell_size_for_bounds(
     // SAFETY: `-intrinsicContentSize` is `NSSize (id, SEL)` on every view.
     let size = unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
-            std::mem::transmute(objc::msg::entry());
+            std::mem::transmute(objc::msg::entry_returning::<foundation::geometry::NSSize>());
         f(control, objc::sel::get("intrinsicContentSize"))
     };
     foundation::geometry::NSSize {
         width: size.width.max(0.0),
         height: size.height.max(0.0),
+    }
+}
+
+/// `-expansionFrameWithFrame:inView:`: where the whole of a cell's contents
+/// would show when `frame` cuts them off, or the zero rect when they fit.
+unsafe extern "C" fn expansion_frame_with_frame(
+    receiver: Id,
+    sel: Sel,
+    frame: foundation::geometry::NSRect,
+    _view: Id,
+) -> foundation::geometry::NSRect {
+    // SAFETY: an instance of a class laid out as `Cell`.
+    let control = unsafe { (*(receiver as *const Cell)).control };
+    let wanted = match control.is_null() {
+        true => None,
+        false => crate::label::full_size(control, frame.size.width),
+    }
+    // SAFETY: the same receiver.
+    .unwrap_or_else(|| unsafe { cell_size(receiver, sel) });
+    if wanted.width <= frame.size.width && wanted.height <= frame.size.height {
+        return foundation::geometry::NSRect::default();
+    }
+    foundation::geometry::NSRect {
+        origin: frame.origin,
+        size: foundation::geometry::NSSize {
+            width: wanted.width.max(frame.size.width),
+            height: wanted.height.max(frame.size.height),
+        },
     }
 }
 
@@ -534,6 +596,13 @@ unsafe extern "C" fn cell(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn control_view(receiver: Id, _sel: Sel) -> Id {
     control_of(receiver)
+}
+
+/// Whether a cell was made by a program on its own, backed by a control
+/// only this crate sees.
+pub(crate) fn is_standalone(cell: Id) -> bool {
+    // SAFETY: a cell this module made.
+    unsafe { (*(cell as *const Cell)).owns_control != 0 }
 }
 
 /// The control a cell keeps its state in.
@@ -582,17 +651,24 @@ enum Slot {
     Editable,
     ArrowPosition,
     UsesItemFromMenu,
+    PreferredEdge,
+    /// Stored inverted, so a fresh pop-up cell alters its selected item's state.
+    KeepsSelectedItemState,
     /// Retained.
     MenuItem,
 }
 
 fn get(cell: Id, slot: Slot) -> usize {
+    get_or(cell, slot, 0)
+}
+
+fn get_or(cell: Id, slot: Slot, default: usize) -> usize {
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(cell as usize, slot))
         .copied()
-        .unwrap_or(0)
+        .unwrap_or(default)
 }
 
 fn set(cell: Id, slot: Slot, value: usize) {
@@ -643,6 +719,29 @@ macro_rules! cell_flags {
             set(receiver, $slot, usize::from(value != 0));
         }
     )*};
+}
+
+/// `NSRectEdge`'s `NSMinYEdge`, a fresh pop-up cell's preferred edge.
+const NS_MIN_Y_EDGE: usize = 1;
+
+unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
+    get_or(receiver, Slot::PreferredEdge, NS_MIN_Y_EDGE)
+}
+
+unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
+    set(receiver, Slot::PreferredEdge, edge);
+}
+
+unsafe extern "C" fn alters_state_of_selected_item(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(get(receiver, Slot::KeepsSelectedItemState) == 0)
+}
+
+unsafe extern "C" fn set_alters_state_of_selected_item(receiver: Id, _sel: Sel, value: u8) {
+    set(
+        receiver,
+        Slot::KeepsSelectedItemState,
+        usize::from(value == 0),
+    );
 }
 
 cell_flags! {
@@ -877,7 +976,7 @@ fn paint(
         }
         Drawn::Popup { pulls_down } => aqua::popup_button(&p, frame, size, look, pulls_down),
         Drawn::Combo => aqua::combo_box(&p, frame, size, look),
-        Drawn::Search => aqua::round_field(&p, frame, look.focused),
+        Drawn::Search => aqua::search_field(&p, frame, look.focused),
         Drawn::Field => {
             aqua::text_field_fill(&p, frame);
             aqua::text_field(&p, frame, look.focused)
@@ -931,6 +1030,26 @@ unsafe extern "C" fn init_text_cell_pulls_down(
     cell
 }
 
+/// `-drawFocusRingMaskWithFrame:inView:`: nothing, and
+/// `-focusRingMaskBoundsForFrame:inView:`: an empty rectangle - what AppKit's
+/// cells answer, so a caller's focus ring around the mask draws nothing.
+unsafe extern "C" fn draw_focus_ring_mask(
+    _receiver: Id,
+    _sel: Sel,
+    _frame: foundation::geometry::NSRect,
+    _view: Id,
+) {
+}
+
+unsafe extern "C" fn focus_ring_mask_bounds(
+    _receiver: Id,
+    _sel: Sel,
+    _frame: foundation::geometry::NSRect,
+    _view: Id,
+) -> foundation::geometry::NSRect {
+    foundation::geometry::NSRect::default()
+}
+
 pub(crate) fn install() {
     let control = objc::class::lookup(c"NSControl").expect("declared before its methods");
     methods!(control, {
@@ -950,6 +1069,8 @@ pub(crate) fn install() {
         "cellSizeForBounds:" => cell_size_for_bounds,
             c"{CGSize=dd}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "cellSize" => cell_size, c"{CGSize=dd}16@0:8";
+        "expansionFrameWithFrame:inView:" => expansion_frame_with_frame,
+        c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "controlSize" => control_size, c"Q16@0:8";
         "setControlSize:" => set_control_size, c"v24@0:8Q16";
         "bezelStyle" => bezel_style, c"Q16@0:8";
@@ -974,6 +1095,15 @@ pub(crate) fn install() {
         "setDoubleValue:" => set_double_value, c"v24@0:8d16";
         "drawWithFrame:inView:" => draw_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "drawInteriorWithFrame:inView:" => draw_interior_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "drawFocusRingMaskWithFrame:inView:" => draw_focus_ring_mask,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "focusRingMaskBoundsForFrame:inView:" => focus_ring_mask_bounds,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+    });
+    let slider = objc::class::lookup(c"NSSliderCell").unwrap();
+    methods!(slider, {
+        "defaultValue" => crate::props::get_double, c"d16@0:8";
+        "setDefaultValue:" => crate::props::set_double, c"v24@0:8d16";
     });
     let combo_cell = objc::class::lookup(c"NSComboBoxCell").expect("declared before its methods");
     methods!(combo_cell, {
@@ -987,6 +1117,10 @@ pub(crate) fn install() {
         "setArrowPosition:" => set_arrow_position, c"v24@0:8Q16";
         "usesItemFromMenu" => uses_item_from_menu, c"c16@0:8";
         "setUsesItemFromMenu:" => set_uses_item_from_menu, c"v20@0:8c16";
+        "preferredEdge" => preferred_edge, c"Q16@0:8";
+        "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
+        "altersStateOfSelectedItem" => alters_state_of_selected_item, c"c16@0:8";
+        "setAltersStateOfSelectedItem:" => set_alters_state_of_selected_item, c"v20@0:8c16";
     });
     // On NSStepperCell rather than NSCell: NSButtonCell and NSImageCell
     // override it in AppKit, and must not inherit NSCell's answer.
@@ -1072,7 +1206,9 @@ mod tests {
             send_word(copy, "setStringValue:", long as usize);
             let measure = |cell: Id| {
                 let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
-                    std::mem::transmute(objc::msg::entry());
+                    std::mem::transmute(
+                        objc::msg::entry_returning::<foundation::geometry::NSSize>(),
+                    );
                 f(cell, objc::sel::get("cellSize"))
             };
             assert!(measure(copy).width > measure(cell).width);
@@ -1103,6 +1239,33 @@ mod tests {
             assert_eq!(foundation::string::bytes(title), b"Remember me");
         }
         objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_button_and_its_cell_share_a_layout_direction() {
+        crate::bootstrap();
+        const GETTER: &str = "userInterfaceLayoutDirection";
+        const SETTER: &str = "setUserInterfaceLayoutDirection:";
+        let class = objc::class::lookup(c"NSButton").expect("NSButton");
+        let button = objc::object::create_instance(class, 0);
+        // SAFETY: each selector is one a button and its cell answer, with the
+        // argument and return types used here.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            assert_eq!(send(cell, GETTER), 0);
+            send_word(cell, SETTER, 1);
+            assert_eq!(send(cell, GETTER), 1);
+            assert_eq!(send(button, GETTER), 1);
+            let copy = send(cell, "copy") as Id;
+            assert_eq!(send(copy, GETTER), 1);
+            objc::arc::release(copy);
+            send_word(button, SETTER, 0);
+            assert_eq!(send(cell, GETTER), 0);
+            // Only right to left itself is right to left.
+            send_word(cell, SETTER, 7);
+            assert_eq!(send(cell, GETTER), 0);
+        }
+        objc::arc::release(button);
     }
 
     #[test]
@@ -1157,6 +1320,20 @@ mod tests {
             );
         }
         objc::arc::release(made);
+    }
+
+    #[test]
+    fn a_custom_slider_cell_keeps_its_control_and_class() {
+        crate::bootstrap();
+        let base = objc::class::lookup(c"NSSliderCell").unwrap();
+        let class = objc::class::allocate_pair(Some(base), c"TestNibSliderCell", 0).unwrap();
+        objc::class::register_pair(class);
+        let slider = objc::object::create_instance(objc::class::lookup(c"NSSlider").unwrap(), 0);
+        super::install_custom_cell(slider, "TestNibSliderCell");
+        let cell = super::cell_of(slider);
+        assert!(super::is_a(cell, c"TestNibSliderCell"));
+        assert_eq!(super::control_of(cell), slider);
+        objc::arc::release(slider);
     }
 
     #[test]
@@ -1320,6 +1497,22 @@ mod tests {
                 .iter()
                 .any(|[.., alpha]| *alpha != 0)
         );
+        objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_pop_up_button_cell_prefers_the_min_y_edge_until_told_otherwise() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `NSRectEdge` is word-sized.
+        unsafe {
+            assert_eq!(send(cell, "preferredEdge"), super::NS_MIN_Y_EDGE);
+            // NSMaxXEdge.
+            send_word(cell, "setPreferredEdge:", 2);
+            assert_eq!(send(cell, "preferredEdge"), 2);
+        }
         objc::arc::release(cell);
     }
 

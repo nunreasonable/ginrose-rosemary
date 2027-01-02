@@ -59,6 +59,32 @@ fn cpu_types(path: &Path) -> Option<Vec<i32>> {
     }
 }
 
+/// The type and creator codes of the bundle directory at `root`: `PkgInfo`'s,
+/// then `Info.plist`'s, then what the extension implies.
+fn package_info(root: &Path) -> ([u8; 4], [u8; 4]) {
+    const UNKNOWN: [u8; 4] = *b"????";
+    let packaged = std::fs::read(root.join("Contents/PkgInfo")).ok();
+    if let Some((kind, rest)) = packaged.as_deref().and_then(|p| p.split_first_chunk())
+        && let Some(creator) = rest.first_chunk()
+    {
+        return (*kind, *creator);
+    }
+    let layout = Layout::at(root);
+    let code = |key: &str| {
+        let text = layout.as_ref()?.info_string(key)?;
+        <[u8; 4]>::try_from(text.as_bytes()).ok()
+    };
+    let implied = match root.extension().and_then(|e| e.to_str()) {
+        Some("app") => *b"APPL",
+        Some("framework") => *b"FMWK",
+        _ => *b"BNDL",
+    };
+    (
+        code("CFBundlePackageType").unwrap_or(implied),
+        code("CFBundleSignature").unwrap_or(UNKNOWN),
+    )
+}
+
 /// A `.app` on disk, and what its `Info.plist` says.
 #[derive(Debug)]
 pub struct Layout {
@@ -130,6 +156,10 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
     ("CoreVideo", "com.apple.CoreVideo"),
     ("Foundation", "com.apple.Foundation"),
     ("GameController", "com.apple.GameController"),
+    (
+        "Carbon.framework/Versions/A/Frameworks/HIToolbox",
+        "com.apple.HIToolbox",
+    ),
     ("IOKit", "com.apple.framework.IOKit"),
     ("Metal", "com.apple.Metal"),
     ("OpenGL", "com.apple.opengl"),
@@ -141,7 +171,7 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
 fn apple_identifier(leaf: &str) -> Option<&'static str> {
     APPLE_IDENTIFIERS
         .iter()
-        .find(|(name, _)| *name == leaf)
+        .find(|(name, _)| name.rsplit('/').next() == Some(leaf))
         .map(|(_, identifier)| *identifier)
 }
 
@@ -163,7 +193,7 @@ impl Layout {
         // that does not exist. Symlinks are kept, as `_NSGetExecutablePath`
         // keeps them: a `.app` linked in from elsewhere looks for its data
         // beside the link, not beside its target.
-        let absolute = std::path::absolute(executable).ok();
+        let absolute = libc::os::fs::absolute(executable).ok();
         let executable = absolute.as_deref().unwrap_or(executable);
         let macos = executable.parent()?;
         if macos.file_name()? != "MacOS" {
@@ -197,9 +227,12 @@ impl Layout {
     /// `.bundle` with a resource beside its binary in `MacOS` has no other way
     /// to say which one it is.
     pub fn at(root: &Path) -> Option<Layout> {
-        let absolute = root.canonicalize().ok();
+        let absolute = libc::os::fs::canonicalize(root).ok();
         let root = absolute.as_deref().unwrap_or(root);
         let contents = root.join("Contents");
+        if !contents.is_dir() {
+            return Self::framework(root);
+        }
         let info_path = contents.join("Info.plist");
         // CFBundle takes a bundle with no `Info.plist` at all, as an empty
         // dictionary: plug-in `.bundle`s built outside Xcode are often only
@@ -226,6 +259,30 @@ impl Layout {
             plugins: plugins_of(&contents),
             executable,
             contents,
+            info,
+        })
+    }
+
+    /// A bundle in framework layout: no `Contents`, `Resources/Info.plist` at
+    /// the top level and the executable beside it. A `.framework` is one through
+    /// its `Versions/Current` links, and `Versions/<x>` is one itself.
+    fn framework(root: &Path) -> Option<Layout> {
+        let resources = root.join("Resources");
+        let info = plist::parse(&std::fs::read(resources.join("Info.plist")).ok()?).ok()?;
+        let executable = ["CFBundleExecutable", "NSExecutable"]
+            .iter()
+            .find_map(|key| info.get(key)?.as_str().filter(|name| !name.is_empty()))
+            .map(std::ffi::OsStr::new)
+            .or_else(|| root.file_stem())
+            .map(|name| root.join(name))
+            .unwrap_or_default();
+        Some(Layout {
+            root: root.to_path_buf(),
+            contents: root.to_path_buf(),
+            resources,
+            frameworks: root.join("Frameworks"),
+            plugins: root.join("PlugIns"),
+            executable,
             info,
         })
     }
@@ -399,6 +456,23 @@ impl Layout {
         value.filter(|v| !v.is_empty()).unwrap_or(key).to_string()
     }
 
+    /// `InfoPlist.strings` of the first localization that has one: the keys
+    /// `-localizedInfoDictionary` answers, without the rest of `Info.plist`.
+    pub fn localized_info(&self) -> Option<Value> {
+        self.string_localizations()
+            .into_iter()
+            .find_map(|directory| {
+                let bytes = std::fs::read(directory.join("InfoPlist.strings")).ok()?;
+                let table = crate::strings::parse(&bytes)?;
+                Some(Value::Dictionary(
+                    table
+                        .into_iter()
+                        .map(|(key, value)| (key, Value::String(value)))
+                        .collect(),
+                ))
+            })
+    }
+
     /// Localization identifiers declared by the bundle and present as
     /// `Resources/*.lproj` directories.
     pub fn localization_names(&self) -> Vec<String> {
@@ -446,6 +520,26 @@ impl Layout {
             .chain(self.localizations())
             .map(|root| root.join(directory).join(&leaf))
             .find(|p| p.exists())
+    }
+
+    /// `-pathForResource:ofType:inDirectory:forLocalization:`: outside every
+    /// localization or in the one named, never in another.
+    pub fn resource_localized(
+        &self,
+        name: &str,
+        extension: &str,
+        directory: &str,
+        localization: &str,
+    ) -> Option<PathBuf> {
+        let leaf = match extension.is_empty() {
+            true => name.to_string(),
+            false => format!("{name}.{extension}"),
+        };
+        let localized = self.resources.join(format!("{localization}.lproj"));
+        [&self.resources, &localized]
+            .map(|root| root.join(directory).join(&leaf))
+            .into_iter()
+            .find(|path| path.exists())
     }
 
     /// The main nib, if the `Info.plist` names one and it is there.
@@ -613,35 +707,83 @@ pub mod cf {
         array as Id
     }
 
-    /// `CFArrayRef CFBundleCopyPreferredLocalizationsFromArray(CFArrayRef)`.
-    unsafe extern "C" fn CFBundleCopyPreferredLocalizationsFromArray(localizations: Id) -> Id {
+    /// The CFStrings of a CFArray as text, or `None` for null or a non-array.
+    fn strings_of(array: Id) -> Option<Vec<(CFTypeRef, String)>> {
         // SAFETY: a CFArray or null.
-        let Some(array) =
-            (unsafe { corefoundation::collections::array(localizations as CFTypeRef) })
-        else {
-            return std::ptr::null_mut();
-        };
-        let language = crate::locale::language();
-        let preferred = array.values.iter().copied().find(|value| {
-            // SAFETY: localization arrays contain CFStrings.
-            let bytes = unsafe { crate::string::bytes(*value as Id) };
-            std::str::from_utf8(&bytes).is_ok_and(|name| {
-                name.eq_ignore_ascii_case(&language)
-                    || name
-                        .split(['-', '_'])
-                        .next()
-                        .is_some_and(|base| base.eq_ignore_ascii_case(&language))
-            })
-        });
-        let values = preferred
-            .or_else(|| array.values.first().copied())
-            .into_iter()
-            .collect::<Vec<_>>();
+        let array = unsafe { corefoundation::collections::array(array as CFTypeRef) }?;
+        Some(
+            array
+                .values
+                .iter()
+                .map(|&value| {
+                    // SAFETY: localization arrays contain CFStrings.
+                    let bytes = unsafe { crate::string::bytes(value as Id) };
+                    (value, String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .collect(),
+        )
+    }
+
+    /// The first of `available` that serves `preference`: the same tag, then the
+    /// preference with trailing subtags dropped, then the same language.
+    pub(super) fn match_localization(
+        available: &[(CFTypeRef, String)],
+        preference: &str,
+    ) -> Option<CFTypeRef> {
+        let normal = |s: &str| s.replace('_', "-").to_ascii_lowercase();
+        let preference = normal(preference);
+        let mut candidate = preference.as_str();
+        loop {
+            if let Some((value, _)) = available.iter().find(|(_, name)| normal(name) == candidate) {
+                return Some(*value);
+            }
+            match candidate.rsplit_once('-') {
+                Some((shorter, _)) => candidate = shorter,
+                None => break,
+            }
+        }
+        available
+            .iter()
+            .find(|(_, name)| normal(name).split('-').next() == Some(candidate))
+            .map(|(value, _)| *value)
+    }
+
+    fn new_value_array(values: &[CFTypeRef]) -> Id {
         corefoundation::collections::new_array(
-            &values,
+            values,
             corefoundation::callbacks::Policy::from_type_callbacks(),
             false,
         ) as Id
+    }
+
+    /// `CFArrayRef CFBundleCopyLocalizationsForPreferences(CFArrayRef locArray,
+    /// CFArrayRef prefArray)`.
+    ///
+    /// The best localization for the first preference that any serves; when none
+    /// does, the first localization, which stands in for the development region.
+    /// A null `prefArray` means the user's preferred languages.
+    unsafe extern "C" fn CFBundleCopyLocalizationsForPreferences(
+        localizations: Id,
+        preferences: Id,
+    ) -> Id {
+        let Some(available) = strings_of(localizations) else {
+            return std::ptr::null_mut();
+        };
+        let preferences = match strings_of(preferences) {
+            Some(list) => list.into_iter().map(|(_, name)| name).collect(),
+            None => crate::locale::preferred_tags(),
+        };
+        let best = preferences
+            .iter()
+            .find_map(|preference| match_localization(&available, preference))
+            .or_else(|| available.first().map(|(value, _)| *value));
+        new_value_array(&best.into_iter().collect::<Vec<_>>())
+    }
+
+    /// `CFArrayRef CFBundleCopyPreferredLocalizationsFromArray(CFArrayRef)`.
+    unsafe extern "C" fn CFBundleCopyPreferredLocalizationsFromArray(localizations: Id) -> Id {
+        // SAFETY: forwards a CFArray or null, with the user's preferences.
+        unsafe { CFBundleCopyLocalizationsForPreferences(localizations, std::ptr::null_mut()) }
     }
 
     /// `CFStringRef CFBundleGetIdentifier(CFBundleRef)`
@@ -672,6 +814,78 @@ pub mod cf {
         objc::arc::retain(object);
         made.push((key, object as usize));
         object
+    }
+
+    /// `CFDictionaryRef CFBundleCopyInfoDictionaryInDirectory(CFURLRef bundleURL)`
+    ///
+    /// The `Info.plist` of the bundle at `url`, read without making a bundle of
+    /// it. Null when the directory is not one.
+    unsafe extern "C" fn CFBundleCopyInfoDictionaryInDirectory(url: Id) -> Id {
+        // SAFETY: a `CFURL` or null.
+        let Some(guest) = (unsafe { corefoundation::url::as_url(url as CFTypeRef) })
+            .and_then(|url| url.file_path())
+        else {
+            return std::ptr::null_mut();
+        };
+        let Some(layout) = super::Layout::at(&super::opened(std::path::Path::new(&guest))) else {
+            return std::ptr::null_mut();
+        };
+        let object =
+            crate::objectify::object(&layout.info, "CFBundleCopyInfoDictionaryInDirectory");
+        // A `Copy`: the caller owns a reference.
+        objc::arc::retain(object)
+    }
+
+    /// The directory a file URL names, on this machine.
+    ///
+    /// # Safety
+    ///
+    /// `url` is a live `CFURL` or null.
+    unsafe fn directory_at(url: Id) -> Option<std::path::PathBuf> {
+        // SAFETY: the caller's guarantee.
+        let guest = unsafe { corefoundation::url::as_url(url as CFTypeRef) }?.file_path()?;
+        let host = super::opened(std::path::Path::new(&guest));
+        host.is_dir().then_some(host)
+    }
+
+    /// `CFDictionaryRef CFBundleCopyInfoDictionaryForURL(CFURLRef)`: a
+    /// directory's `Info.plist`, empty where it has none, or null for no
+    /// directory.
+    ///
+    /// FIXME (ACCURACY): the `__info_plist` section Apple reads from a plain
+    /// executable is not looked for.
+    unsafe extern "C" fn CFBundleCopyInfoDictionaryForURL(url: Id) -> Id {
+        // SAFETY: a `CFURL` or null.
+        let Some(host) = (unsafe { directory_at(url) }) else {
+            return std::ptr::null_mut();
+        };
+        let info = super::Layout::at(&host)
+            .map_or(super::Value::Dictionary(Default::default()), |l| l.info);
+        let object = crate::objectify::object(&info, "CFBundleCopyInfoDictionaryForURL");
+        // A `Copy`: the caller owns a reference.
+        objc::arc::retain(object)
+    }
+
+    /// `Boolean CFBundleGetPackageInfoInDirectory(CFURLRef, UInt32 *type,
+    /// UInt32 *creator)`: from `PkgInfo`, then `Info.plist`, then the
+    /// extension. False, with nothing written, for no directory.
+    unsafe extern "C" fn CFBundleGetPackageInfoInDirectory(
+        url: Id,
+        kind: *mut u32,
+        creator: *mut u32,
+    ) -> u8 {
+        // SAFETY: a `CFURL` or null.
+        let Some(host) = (unsafe { directory_at(url) }) else {
+            return 0;
+        };
+        let (found_kind, found_creator) = super::package_info(&host);
+        for (out, code) in [(kind, found_kind), (creator, found_creator)] {
+            if !out.is_null() {
+                // SAFETY: writable, per the caller.
+                unsafe { out.write(u32::from_be_bytes(code)) };
+            }
+        }
+        1
     }
 
     unsafe extern "C" fn CFBundleGetInfoDictionary(bundle: Id) -> Id {
@@ -715,7 +929,7 @@ pub mod cf {
     /// `CFArrayRef CFBundleCopyExecutableArchitectures(CFBundleRef)`
     ///
     /// The CPU types the executable has slices for, read from its header.
-    unsafe extern "C" fn CFBundleCopyExecutableArchitectures(bundle: Id) -> Id {
+    pub(crate) unsafe extern "C" fn CFBundleCopyExecutableArchitectures(bundle: Id) -> Id {
         let Some(layout) = layout(bundle) else {
             return std::ptr::null_mut();
         };
@@ -742,6 +956,22 @@ pub mod cf {
             unsafe { corefoundation::api::CFRelease(number) };
         }
         array as Id
+    }
+
+    /// `Boolean CFBundleIsArchitectureLoadable(cpu_type_t)`
+    ///
+    /// An arm64 Mac answers x86-64 by whether Rosetta is installed; this
+    /// runtime is what translates x86-64 code here, so it is loadable. An
+    /// x86-64 process loads only its own.
+    unsafe extern "C" fn CFBundleIsArchitectureLoadable(cpu: i32) -> u8 {
+        /// `CPU_TYPE_X86_64` and `CPU_TYPE_ARM64`, from `<mach/machine.h>`.
+        const X86_64: i32 = 0x0100_0007;
+        const ARM64: i32 = 0x0100_000c;
+        let loadable = match darwin::sysctl::guest_arch() {
+            darwin::sysctl::GuestArch::Arm64 => matches!(cpu, ARM64 | X86_64),
+            darwin::sysctl::GuestArch::X86_64 => cpu == X86_64,
+        };
+        loadable as u8
     }
 
     /// `CFArrayRef CFBundleCopyExecutableArchitecturesForURL(CFURLRef)`
@@ -810,6 +1040,68 @@ pub mod cf {
             objc::arc::retain(object);
         }
         object
+    }
+
+    /// `CFArrayRef CFBundleCreateBundlesFromDirectory(CFAllocatorRef, CFURLRef
+    /// directoryURL, CFStringRef bundleType)`
+    ///
+    /// A bundle for each directory in `directoryURL` whose extension is
+    /// `bundleType`, or for every one when it is null. Entries are taken in
+    /// name order: the host's directory order is not the one macOS would give.
+    unsafe extern "C" fn CFBundleCreateBundlesFromDirectory(
+        _allocator: *const std::ffi::c_void,
+        url: Id,
+        bundle_type: Id,
+    ) -> Id {
+        // SAFETY: a `CFString` or null.
+        let bundle_type = (!bundle_type.is_null()).then(|| {
+            String::from_utf8_lossy(&unsafe { crate::string::bytes(bundle_type) }).into_owned()
+        });
+        // SAFETY: a `CFURL` or null.
+        let directory = unsafe { corefoundation::url::as_url(url as CFTypeRef) }
+            .and_then(|url| url.file_path());
+        let mut names: Vec<_> = directory
+            .as_deref()
+            .and_then(|directory| std::fs::read_dir(super::opened(directory.as_ref())).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| match &bundle_type {
+                Some(kind) => std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension == kind.as_str()),
+                None => true,
+            })
+            .collect();
+        names.sort();
+        let bundles: Vec<CFTypeRef> = directory
+            .iter()
+            .flat_map(|directory| {
+                names
+                    .iter()
+                    .map(move |name| format!("{}/{name}", directory.trim_end_matches('/')))
+            })
+            .filter_map(|path| {
+                let url = corefoundation::url::new_file_url(&path, true);
+                // SAFETY: a file URL this function owns.
+                let bundle = unsafe { CFBundleCreate(std::ptr::null(), url as Id) };
+                // SAFETY: the reference made just above.
+                unsafe { corefoundation::api::CFRelease(url) };
+                (!bundle.is_null()).then_some(bundle as CFTypeRef)
+            })
+            .collect();
+        let array = corefoundation::collections::new_array(
+            &bundles,
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        for bundle in bundles {
+            // The array retained each bundle this function created.
+            objc::arc::release(bundle as Id);
+        }
+        array as Id
     }
 
     /// The loader's handle for a bundle's executable, loading it if it is not
@@ -939,6 +1231,7 @@ pub mod cf {
             "CFBundleCopyPrivateFrameworksURL" => CFBundleCopyPrivateFrameworksURL,
             "CFBundleCopyBuiltInPlugInsURL" => CFBundleCopyBuiltInPlugInsURL,
             "CFBundleCopyBundleLocalizations" => CFBundleCopyBundleLocalizations,
+            "CFBundleCopyLocalizationsForPreferences" => CFBundleCopyLocalizationsForPreferences,
             "CFBundleCopyPreferredLocalizationsFromArray" => CFBundleCopyPreferredLocalizationsFromArray,
             "CFBundleGetIdentifier" => CFBundleGetIdentifier,
             "CFBundleGetInfoDictionary" => CFBundleGetInfoDictionary,
@@ -947,7 +1240,12 @@ pub mod cf {
             "CFBundleGetPackageInfo" => CFBundleGetPackageInfo,
             "CFBundleCopyExecutableArchitectures" => CFBundleCopyExecutableArchitectures,
             "CFBundleCopyExecutableArchitecturesForURL" => CFBundleCopyExecutableArchitecturesForURL,
+            "CFBundleIsArchitectureLoadable" => CFBundleIsArchitectureLoadable,
             "CFBundleCreate" => CFBundleCreate,
+            "CFBundleCopyInfoDictionaryInDirectory" => CFBundleCopyInfoDictionaryInDirectory,
+            "CFBundleCopyInfoDictionaryForURL" => CFBundleCopyInfoDictionaryForURL,
+            "CFBundleGetPackageInfoInDirectory" => CFBundleGetPackageInfoInDirectory,
+            "CFBundleCreateBundlesFromDirectory" => CFBundleCreateBundlesFromDirectory,
             "CFBundleLoadExecutable" => CFBundleLoadExecutable,
             "CFBundleGetFunctionPointerForName" => CFBundleGetFunctionPointerForName,
             "CFBundleGetDataPointerForName" => CFBundleGetDataPointerForName,
@@ -1033,6 +1331,7 @@ mod tests {
     /// named after it, at the top level as a framework's is; one it does not
     /// know is no bundle at all.
     #[test]
+    #[cfg_attr(windows, ignore = "needs a prefix, where / is no drive")]
     fn a_provided_framework_is_a_bundle_with_its_executable_at_the_top() {
         darwin::images::install(darwin::images::Loader {
             virtual_directory: |path| {
@@ -1041,6 +1340,7 @@ mod tests {
             open: |_| None,
             symbol: |_, _| None,
             image_path: |_| None,
+            finish_reading: || {},
         });
         let layout =
             Layout::provided_framework("/System/Library/Frameworks/RosemaryProbe.framework/")
@@ -1076,9 +1376,35 @@ mod tests {
         assert_eq!(apple_framework("com.example.thing"), None);
     }
 
+    #[test]
+    fn package_info_prefers_pkginfo_then_the_plist_then_the_extension() {
+        let root = libc::os::fs::temp_dir().join("rosemary-bundle-package-info");
+        let _ = std::fs::remove_dir_all(&root);
+        let make = |name: &str, plist: Option<&str>, pkg: Option<&str>| {
+            let contents = root.join(name).join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            for (file, text) in [("Info.plist", plist), ("PkgInfo", pkg)] {
+                if let Some(text) = text {
+                    std::fs::write(contents.join(file), text).unwrap();
+                }
+            }
+            package_info(&root.join(name))
+        };
+        let plist = r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>CFBundlePackageType</key><string>FMWK</string>
+            <key>CFBundleSignature</key><string>wxyz</string></dict></plist>"#;
+        assert_eq!(
+            make("both.app", Some(plist), Some("APPLabcd")),
+            (*b"APPL", *b"abcd")
+        );
+        assert_eq!(make("plist.app", Some(plist), None), (*b"FMWK", *b"wxyz"));
+        assert_eq!(make("bare.app", None, None), (*b"APPL", *b"????"));
+        assert_eq!(make("bare", None, None), (*b"BNDL", *b"????"));
+    }
+
     /// Build a bundle-shaped directory, since the claim is about shape.
     fn scratch(name: &str, info: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("rosemary-bundle-{name}"));
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-bundle-{name}"));
         let _ = std::fs::remove_dir_all(&root);
         let app = root.join("Thing.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
@@ -1157,6 +1483,36 @@ mod tests {
     }
 
     #[test]
+    fn a_framework_version_directory_is_a_bundle_at_its_own_path() {
+        let root = libc::os::fs::temp_dir().join("rosemary-bundle-framework");
+        let _ = std::fs::remove_dir_all(&root);
+        let version = root.join("Thing.framework/Versions/1.0");
+        std::fs::create_dir_all(version.join("Resources")).unwrap();
+        std::fs::write(version.join("Resources/Info.plist"), INFO).unwrap();
+        std::fs::write(version.join("Thing"), b"").unwrap();
+        libc::os::fs::symlink("1.0", root.join("Thing.framework/Versions/Current")).unwrap();
+        libc::os::fs::symlink(
+            "Versions/Current/Resources",
+            root.join("Thing.framework/Resources"),
+        )
+        .unwrap();
+
+        let layout = Layout::at(&version).expect("a bundle");
+        assert_eq!(layout.root, libc::os::fs::canonicalize(&version).unwrap());
+        assert_eq!(layout.executable, layout.root.join("Thing"));
+        assert_eq!(layout.identifier(), Some("com.example.thing"));
+        assert!(layout.resource("Info", "plist").is_some());
+
+        let framework = Layout::at(&root.join("Thing.framework")).expect("a bundle");
+        assert_eq!(framework.root.file_name().unwrap(), "Thing.framework");
+        assert_eq!(framework.identifier(), Some("com.example.thing"));
+        assert!(
+            Layout::at(&root).is_none(),
+            "a plain directory is no bundle"
+        );
+    }
+
+    #[test]
     fn an_empty_executable_name_falls_back_to_the_bundle_name() {
         let exe = scratch(
             "empty-executable",
@@ -1167,6 +1523,21 @@ mod tests {
         let root = exe.parent().unwrap().parent().unwrap().parent().unwrap();
         let layout = Layout::at(root).expect("a bundle");
         assert_eq!(layout.executable.file_name().unwrap(), "Thing");
+    }
+
+    #[test]
+    fn the_localized_info_is_infoplist_strings_alone() {
+        let exe = scratch("localized-info", INFO);
+        let root = exe.parent().unwrap().parent().unwrap().parent().unwrap();
+        assert!(Layout::at(root).unwrap().localized_info().is_none());
+
+        let strings = root.join("Contents/Resources/English.lproj/InfoPlist.strings");
+        std::fs::write(strings, "CFBundleName = \"Thing\";\n").unwrap();
+        let Some(Value::Dictionary(info)) = Layout::at(root).unwrap().localized_info() else {
+            panic!("a dictionary");
+        };
+        assert_eq!(info.len(), 1);
+        assert_eq!(info["CFBundleName"].as_str(), Some("Thing"));
     }
 
     #[test]
@@ -1736,6 +2107,13 @@ pub(crate) mod class {
         path(unsafe { layout_of(receiver) }.map(|b| b.executable.clone()))
     }
 
+    /// `-executableArchitectures`, which is CoreFoundation's answer.
+    unsafe extern "C" fn executable_architectures(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an `NSBundle` is a `CFBundleRef`.
+        let array = unsafe { super::cf::CFBundleCopyExecutableArchitectures(receiver) };
+        objc::arc::autorelease(array)
+    }
+
     /// `-pathForAuxiliaryExecutable:`: a file of that name beside the main
     /// executable, or nil.
     unsafe extern "C" fn path_for_auxiliary_executable(receiver: Id, _sel: Sel, name: Id) -> Id {
@@ -1754,6 +2132,8 @@ pub(crate) mod class {
         }))
     }
 
+    const SHARED_SUPPORT: &str = "SharedSupport";
+
     unsafe extern "C" fn private_frameworks_path(receiver: Id, _sel: Sel) -> Id {
         path(unsafe { layout_of(receiver) }.map(|b| b.frameworks.clone()))
     }
@@ -1763,6 +2143,24 @@ pub(crate) mod class {
     /// the wrong one and finds nothing.
     unsafe extern "C" fn built_in_plug_ins_path(receiver: Id, _sel: Sel) -> Id {
         path(unsafe { layout_of(receiver) }.map(|b| b.plugins.clone()))
+    }
+
+    unsafe extern "C" fn private_frameworks_url(receiver: Id, _sel: Sel) -> Id {
+        url(unsafe { layout_of(receiver) }.map(|b| b.frameworks.clone()))
+    }
+
+    unsafe extern "C" fn built_in_plug_ins_url(receiver: Id, _sel: Sel) -> Id {
+        url(unsafe { layout_of(receiver) }.map(|b| b.plugins.clone()))
+    }
+
+    /// `Contents/SharedSupport`, answered whether or not it exists, as
+    /// CFBundle answers.
+    unsafe extern "C" fn shared_support_path(receiver: Id, _sel: Sel) -> Id {
+        path(unsafe { layout_of(receiver) }.map(|b| b.contents.join(SHARED_SUPPORT)))
+    }
+
+    unsafe extern "C" fn shared_support_url(receiver: Id, _sel: Sel) -> Id {
+        url(unsafe { layout_of(receiver) }.map(|b| b.contents.join(SHARED_SUPPORT)))
     }
 
     unsafe extern "C" fn bundle_identifier(receiver: Id, _sel: Sel) -> Id {
@@ -1826,6 +2224,33 @@ pub(crate) mod class {
         path(unsafe { layout_of(receiver) }.and_then(|b| b.resource_in(name, kind, directory)))
     }
 
+    unsafe extern "C" fn path_for_resource_localized(
+        receiver: Id,
+        sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        if localization.is_null() {
+            // SAFETY: the same arguments, but for the one that is nil.
+            return unsafe { path_for_resource_in_directory(receiver, sel, name, kind, directory) };
+        }
+        // SAFETY: each argument is an `NSString` or nil.
+        let texts =
+            [name, kind, directory, localization].map(|text| unsafe { crate::string::bytes(text) });
+        let [Ok(name), Ok(kind), Ok(directory), Ok(localization)] =
+            texts.each_ref().map(|text| std::str::from_utf8(text))
+        else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the receiver is an `NSBundle`.
+        path(
+            unsafe { layout_of(receiver) }
+                .and_then(|b| b.resource_localized(name, kind, directory, localization)),
+        )
+    }
+
     /// `-infoDictionary`: the whole `Info.plist` as objects.
     ///
     /// This was refused until `crate::objectify` existed, and the reason is
@@ -1837,6 +2262,15 @@ pub(crate) mod class {
         // SAFETY: the receiver is an `NSBundle`.
         match unsafe { layout_of(receiver) } {
             Some(layout) => crate::objectify::object(&layout.info, "-[NSBundle infoDictionary]"),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    /// `-localizedInfoDictionary`: nil for a bundle with no `InfoPlist.strings`.
+    unsafe extern "C" fn localized_info_dictionary(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: the receiver is an `NSBundle`.
+        match unsafe { layout_of(receiver) }.and_then(|layout| layout.localized_info()) {
+            Some(info) => crate::objectify::object(&info, "-[NSBundle localizedInfoDictionary]"),
             None => std::ptr::null_mut(),
         }
     }
@@ -1855,15 +2289,22 @@ pub(crate) mod class {
             "executableURL" => executable_url, c"@16@0:8";
             "resourcePath" => resource_path, c"@16@0:8";
             "executablePath" => executable_path, c"@16@0:8";
+            "executableArchitectures" => executable_architectures, c"@16@0:8";
             "pathForAuxiliaryExecutable:" => path_for_auxiliary_executable, c"@24@0:8@16";
             "privateFrameworksPath" => private_frameworks_path, c"@16@0:8";
             "builtInPlugInsPath" => built_in_plug_ins_path, c"@16@0:8";
+            "privateFrameworksURL" => private_frameworks_url, c"@16@0:8";
+            "builtInPlugInsURL" => built_in_plug_ins_url, c"@16@0:8";
+            "sharedSupportPath" => shared_support_path, c"@16@0:8";
+            "sharedSupportURL" => shared_support_url, c"@16@0:8";
             "bundleIdentifier" => bundle_identifier, c"@16@0:8";
             "objectForInfoDictionaryKey:" => object_for_info_key, c"@24@0:8@16";
             "pathForResource:ofType:" => path_for_resource, c"@32@0:8@16@24";
             "URLForResource:withExtension:" => url_for_resource, c"@32@0:8@16@24";
             "pathForResource:ofType:inDirectory:" => path_for_resource_in_directory, c"@40@0:8@16@24@32";
+            "pathForResource:ofType:inDirectory:forLocalization:" => path_for_resource_localized, c"@48@0:8@16@24@32@40";
             "infoDictionary" => info_dictionary, c"@16@0:8";
+            "localizedInfoDictionary" => localized_info_dictionary, c"@16@0:8";
             "executableName" => executable_name, c"*16@0:8";
             "localizedStringForKey:value:table:" => localized_string_for_key, c"@40@0:8@16@24@32";
             "preferredLocalizations" => preferred_localizations, c"@16@0:8";
@@ -1883,5 +2324,34 @@ pub(crate) mod class {
             "bundleWithIdentifier:" => bundle_with_identifier, c"@24@0:8@16";
             "bundleWithURL:" => bundle_with_url, c"@24@0:8@16"
         });
+    }
+}
+
+#[cfg(test)]
+mod localization_match_tests {
+    use super::cf::match_localization;
+
+    fn names(list: &[&str]) -> Vec<(corefoundation::base::CFTypeRef, String)> {
+        list.iter()
+            .enumerate()
+            .map(|(i, n)| ((i + 1) as corefoundation::base::CFTypeRef, n.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn matches_region_preference_to_language_localization() {
+        let available = names(&["fr", "en"]);
+        assert_eq!(match_localization(&available, "en-US"), Some(2 as _));
+    }
+
+    #[test]
+    fn matches_language_preference_to_regional_localization() {
+        let available = names(&["pt_BR", "de"]);
+        assert_eq!(match_localization(&available, "pt"), Some(1 as _));
+    }
+
+    #[test]
+    fn rejects_unserved_preference() {
+        assert_eq!(match_localization(&names(&["fr"]), "ja"), None);
     }
 }

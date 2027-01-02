@@ -6,8 +6,8 @@
 //! second mapping could share, so an entry sharing it is refused rather than
 //! made from a copy.
 
+use libc::os::fd::{AsRawFd, OwnedFd};
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::kern::*;
@@ -117,6 +117,27 @@ pub struct Entry {
     /// Made from a range with `MAP_MEM_VM_COPY` or `MAP_MEM_VM_SHARE`, which
     /// Mach will not take as a parent.
     is_copy: bool,
+}
+
+impl Entry {
+    pub fn is_copy(&self) -> bool {
+        self.is_copy
+    }
+}
+
+/// A send right to an entry that arrived from another task, on the object
+/// whose descriptor came with it.
+pub fn adopt(fd: OwnedFd, offset: u64, size: u64, protection: i32, is_copy: bool) -> Name {
+    space::insert(Right::Memory {
+        entry: Arc::new(Entry {
+            object: Arc::new(Object { fd }),
+            offset,
+            size,
+            protection,
+            is_copy,
+        }),
+        refs: 1,
+    })
 }
 
 /// The entry `name` is a send right to. `Err` is what `mach_vm_map` answers
@@ -464,7 +485,7 @@ mod tests {
     const COPY: u32 = 1;
 
     fn page() -> u64 {
-        crate::mach::info::page_size()
+        starnix::system::page_size()
     }
 
     fn named(size: u64, permission: i32) -> Name {
@@ -632,14 +653,37 @@ mod tests {
     /// even when the host puts something else at the same address.
     #[test]
     fn an_unmapped_mapping_is_no_longer_shareable() {
+        /// Windows cannot replace a shared mapping in one step, and another thread
+        /// may take the address first.
+        const TRIES: usize = 16;
         let entry = named(page(), RW);
-        let mapped = map(entry, 0, page(), 0, RW).unwrap();
-        // SAFETY: the mapping just made.
-        unsafe { libc::munmap(mapped as *mut c_void, page() as usize) };
+        // Replaced in place rather than unmapped, so a concurrent test cannot
+        // put a shared mapping of its own there before the check.
+        let (mapped, replaced) = (0..TRIES)
+            .map(|_| {
+                let mapped = map(entry, 0, page(), 0, RW).unwrap();
+                // SAFETY: the mapping just made, which nothing else uses.
+                let replaced = unsafe {
+                    libc::mmap(
+                        mapped as *mut c_void,
+                        page() as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                (mapped, replaced)
+            })
+            .find(|(_, replaced)| cfg!(unix) || *replaced != libc::MAP_FAILED)
+            .expect("the mapping replaced");
+        assert_eq!(replaced as u64, mapped);
         assert_eq!(
             entry_on(mapped, page(), RW, MACH_PORT_NULL),
             Err(KERN_INVALID_ARGUMENT)
         );
+        // SAFETY: the private mapping above.
+        unsafe { libc::munmap(replaced, page() as usize) };
     }
 
     #[test]

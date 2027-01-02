@@ -559,10 +559,14 @@ unsafe fn installed_in(view: Id, key: bool, first: Id, out: &mut Vec<Installed>)
             true => crate::view::bounds_of(view),
             false => tracked.rect,
         };
+        let visible = crate::view::visible_rect_of(view);
         out.push(Installed {
             area: objc::arc::retain(area),
             active: is_active(tracked.options, key, tracked.owner == first),
-            holds: !hidden && point.is_some_and(|p| crate::view::holds(view, rect, p)),
+            holds: !hidden
+                && point.is_some_and(|p| {
+                    crate::view::holds(view, rect, p) && crate::view::holds(view, visible, p)
+                }),
         });
     }
     for child in unsafe { crate::view::children(view) } {
@@ -579,10 +583,7 @@ fn installed(window: Id) -> Vec<Installed> {
     let key = crate::window::key_window() == window;
     let first = match key {
         // SAFETY: `-firstResponder` is `id (id, SEL)` on a window this crate made.
-        true => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(window, objc::sel::get("firstResponder"))
-        },
+        true => unsafe { objc::msg_send!(window, objc::sel::get("firstResponder"); Id) },
         false => std::ptr::null_mut(),
     };
     let mut out = Vec::new();
@@ -801,6 +802,17 @@ static SHAPES: &[&str] = &[
     "dragLinkCursor",
     "dragCopyCursor",
     "contextualMenuCursor",
+    "columnResizeCursor",
+    "rowResizeCursor",
+    // Private, but toolkits ask for them: AppKit's public cursors have no busy
+    // one, and none for a diagonal resize before macOS 15.
+    "_windowResizeEastWestCursor",
+    "_windowResizeNorthSouthCursor",
+    "_windowResizeNorthEastSouthWestCursor",
+    "_windowResizeNorthWestSouthEastCursor",
+    "busyButClickableCursor",
+    "zoomInCursor",
+    "zoomOutCursor",
 ];
 
 fn cursor_for(shape: usize) -> Id {
@@ -920,10 +932,13 @@ fn system_cursor(name: &str) -> Option<std::ffi::c_int> {
         "crosshairCursor" => CROSSHAIR,
         "resizeLeftCursor" => W_RESIZE,
         "resizeRightCursor" => E_RESIZE,
-        "resizeLeftRightCursor" => EW_RESIZE,
+        "resizeLeftRightCursor" | "columnResizeCursor" | "_windowResizeEastWestCursor" => EW_RESIZE,
         "resizeUpCursor" => N_RESIZE,
         "resizeDownCursor" => S_RESIZE,
-        "resizeUpDownCursor" => NS_RESIZE,
+        "resizeUpDownCursor" | "rowResizeCursor" | "_windowResizeNorthSouthCursor" => NS_RESIZE,
+        "_windowResizeNorthEastSouthWestCursor" => NESW_RESIZE,
+        "_windowResizeNorthWestSouthEastCursor" => NWSE_RESIZE,
+        "busyButClickableCursor" => PROGRESS,
         "operationNotAllowedCursor" => NOT_ALLOWED,
         _ => return None,
     })

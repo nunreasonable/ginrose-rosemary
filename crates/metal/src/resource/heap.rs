@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::constants::{MTL_STORAGE_MODE_PRIVATE, storage_mode};
 
-const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 const MTL_HEAP_TYPE_PLACEMENT: u64 = 1;
 const MTL_PURGEABLE_STATE_NON_VOLATILE: u64 = 2;
 
@@ -42,7 +42,7 @@ impl HeapDescriptor {
 
     fn set_resource_options(&mut self, options: u64) {
         self.cpu_cache_mode = options & 0xf;
-        self.storage_mode = (options >> 4) & 0xf;
+        self.storage_mode = storage_mode(options);
         self.hazard_tracking_mode = (options >> 8) & 0x3;
     }
 }
@@ -365,6 +365,8 @@ unsafe extern "C" fn heap_place_buffer(
         return std::ptr::null_mut();
     }
     let options = (options & !0x3ff) | heap.descriptor.resource_options();
+    // Filling it must not overtake committed work on what was there before.
+    heap.gpu.flush_commits();
     let inner = match heap
         .gpu
         .create_placed_buffer(length, Arc::clone(placement), offset)
@@ -403,6 +405,8 @@ unsafe extern "C" fn heap_place_texture(
     // SAFETY: `MTLTextureDescriptor` is this crate's class.
     let mut descriptor = *unsafe { object::body::<TextureDescriptor>(descriptor) };
     descriptor.storage_mode = heap.descriptor.storage_mode;
+    // Nor may laying it out, as for a buffer.
+    heap.gpu.flush_commits();
     let texture =
         texture::new_texture_in(heap.gpu, descriptor, Some((Arc::clone(placement), offset)));
     if !texture.is_null() {

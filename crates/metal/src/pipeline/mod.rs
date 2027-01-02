@@ -1,6 +1,8 @@
+mod buffer_descriptor;
 mod compute;
 mod compute_descriptor;
 pub(crate) use compute_descriptor::{
+    descriptor_function as compute_descriptor_function,
     new_with_descriptor as new_compute_pipeline_with_descriptor,
     new_with_function_reflection as new_compute_pipeline_with_reflection,
 };
@@ -9,7 +11,6 @@ mod enums;
 mod link;
 mod render;
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use ash::vk;
@@ -23,14 +24,15 @@ use objc::object::Id;
 use objc::sel::Sel;
 
 use compute::*;
+pub(crate) use descriptor::copy_render_pipeline_descriptor;
 use descriptor::*;
 use enums::*;
 use render::render_pipeline_dealloc;
 
 pub(crate) use compute::ComputePipeline;
 pub(crate) use render::{
-    COLOR_ATTACHMENTS, ColorAttachment, DepthStencilKey, RenderPipeline, RenderPipelineDescriptor,
-    RenderVariantKey,
+    COLOR_ATTACHMENTS, ColorAttachment, DepthStencilKey, RenderDynamicState, RenderPipeline,
+    RenderPipelineDescriptor, RenderVariantKey,
 };
 
 /// The four descriptor sets of the Metal resource ABI.
@@ -43,6 +45,80 @@ pub(crate) struct Layouts {
     /// The binding numbers of the buffer set (0) declared as dynamic storage
     /// buffers, in ascending order - the order Vulkan takes their offsets in.
     pub dynamic: Vec<u32>,
+    /// The binding slots each set's resources are read from.
+    pub reads: [SlotSet; SETS],
+    pub indirect: [bool; SETS],
+}
+
+/// Metal's per-stage binding tables: compute, vertex and fragment.
+pub(crate) const STAGES: usize = 3;
+
+/// The index of `stage`'s binding tables.
+pub(crate) fn stage_slot(stage: Stage) -> usize {
+    match stage {
+        Stage::Vertex => 1,
+        Stage::Fragment => 2,
+        _ => 0,
+    }
+}
+
+/// One of a stage's three binding tables.
+#[derive(Clone, Copy)]
+pub(crate) enum Table {
+    Buffers,
+    Textures,
+    Samplers,
+}
+
+const TABLES: usize = 3;
+
+/// A set of binding slots across every stage's tables, one bit a slot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SlotSet {
+    slots: [[u32; STAGES]; TABLES],
+}
+
+impl SlotSet {
+    /// The most slots of one table a set can name.
+    pub(crate) const CAPACITY: usize = u32::BITS as usize;
+
+    /// Add a slot. One past [`Self::CAPACITY`] is not a slot an encoder has.
+    pub(crate) fn insert(&mut self, table: Table, stage: usize, index: usize) {
+        if index < Self::CAPACITY {
+            self.slots[table as usize][stage] |= 1 << index;
+        }
+    }
+
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        self.slots
+            .as_flattened()
+            .iter()
+            .zip(other.slots.as_flattened())
+            .any(|(mine, theirs)| mine & theirs != 0)
+    }
+}
+
+/// The binding slots the resources of each descriptor set are read from. A
+/// `constexpr sampler` is made with the pipeline and reads none.
+fn slot_reads(resources: &[&[ResourceBinding]]) -> [SlotSet; SETS] {
+    let mut reads = [SlotSet::default(); SETS];
+    for binding in resources.iter().copied().flatten() {
+        let table = match binding.kind {
+            _ if binding.argument_offset.is_some() => Table::Buffers,
+            ResourceKind::Buffer => Table::Buffers,
+            ResourceKind::Texture => Table::Textures,
+            ResourceKind::Sampler if binding.inline_sampler.is_none() => Table::Samplers,
+            _ => continue,
+        };
+        if let Some(set) = reads.get_mut(binding.descriptor_set as usize) {
+            set.insert(
+                table,
+                stage_slot(binding.stage),
+                binding.metal_index as usize,
+            );
+        }
+    }
+    reads
 }
 
 /// The sampler each resource's `constexpr sampler` describes, null for every
@@ -106,6 +182,7 @@ fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
 /// Build the four descriptor-set layouts and the pipeline layout for the
 /// resources of one or two entry points.
 pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result<Layouts, String> {
+    let mut indirect = [false; SETS];
     let mut per_set: [Vec<(u32, vk::DescriptorType)>; SETS] = Default::default();
     let mut stages = vk::ShaderStageFlags::empty();
     for group in resources {
@@ -121,6 +198,7 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
             if set >= SETS {
                 return Err(format!("descriptor set {set} is outside the Metal ABI"));
             }
+            indirect[set] |= binding.argument_offset.is_some();
             per_set[set].push((binding.binding, kind));
         }
     }
@@ -148,6 +226,8 @@ pub(crate) fn layouts_for(gpu: &Gpu, resources: &[&[ResourceBinding]]) -> Result
         pipeline,
         push_set,
         dynamic,
+        reads: slot_reads(resources),
+        indirect,
     })
 }
 
@@ -231,14 +311,51 @@ impl From<&DepthStencilState> for DepthStencilKey {
     }
 }
 
+/// `MTLMathMode`.
+pub(crate) mod math_mode {
+    pub const SAFE: u64 = 0;
+    #[cfg(any(target_os = "macos", test))]
+    pub const RELAXED: u64 = 1;
+    pub const FAST: u64 = 2;
+}
+
+/// `MTLMathFloatingPointFunctions`; listed whole, though only the default is
+/// named outside tests.
+#[allow(dead_code)]
+pub(crate) mod math_functions {
+    pub const FAST: u64 = 0;
+    pub const PRECISE: u64 = 1;
+}
+
+/// `MTLLanguageVersion2_2`, the dialect the translator's frontend accepts.
+const TRANSLATED_LANGUAGE_VERSION: u64 = 2 << 16 | 2;
+
 /// `MTLCompileOptions`.
 pub(crate) struct CompileOptions {
     pub macros: Vec<(String, String)>,
+    // The Vulkan translator only needs macros; native Metal also needs the
+    // values the guest explicitly configured. None means host defaults.
+    /// `fastMathEnabled` is this, as Fast or Safe.
+    pub math_mode: Option<u64>,
+    pub math_functions: Option<u64>,
+    pub preserve_invariance: Option<bool>,
+    pub language_version: Option<u64>,
 }
 
 unsafe extern "C" fn compile_options_init(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a freshly allocated options object.
-    unsafe { object::init(receiver, CompileOptions { macros: Vec::new() }) };
+    unsafe {
+        object::init(
+            receiver,
+            CompileOptions {
+                macros: Vec::new(),
+                math_mode: None,
+                math_functions: None,
+                preserve_invariance: None,
+                language_version: None,
+            },
+        )
+    };
     receiver
 }
 
@@ -297,29 +414,96 @@ unsafe extern "C" fn set_preprocessor_macros(receiver: Id, _sel: Sel, dictionary
     unsafe { object::body::<CompileOptions>(receiver) }.macros = macros;
 }
 
+unsafe extern "C" fn set_compile_options_flag(receiver: Id, sel: Sel, value: u8) {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
+        b"setFastMathEnabled:" => {
+            options.math_mode = Some(match value != 0 {
+                true => math_mode::FAST,
+                false => math_mode::SAFE,
+            })
+        }
+        b"setPreserveInvariance:" => options.preserve_invariance = Some(value != 0),
+        _ => unreachable!("only compile option flag setters use this callback"),
+    }
+}
+
+unsafe extern "C" fn fast_math_enabled(receiver: Id, _sel: Sel) -> bool {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.math_mode.unwrap_or(math_mode::FAST) == math_mode::FAST
+}
+
+unsafe extern "C" fn set_math_mode(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.math_mode = Some(value);
+}
+
+unsafe extern "C" fn get_math_mode(receiver: Id, _sel: Sel) -> u64 {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.math_mode.unwrap_or(math_mode::FAST)
+}
+
+unsafe extern "C" fn set_math_functions(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.math_functions = Some(value);
+}
+
+unsafe extern "C" fn get_math_functions(receiver: Id, _sel: Sel) -> u64 {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.math_functions.unwrap_or(math_functions::FAST)
+}
+
+unsafe extern "C" fn preserve_invariance(receiver: Id, _sel: Sel) -> bool {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    options.preserve_invariance.unwrap_or(false)
+}
+
+/// Unset, the newest version the compiler takes, as on a Mac.
+unsafe extern "C" fn compile_language_version(receiver: Id, _sel: Sel) -> u64 {
+    let options = unsafe { object::body::<CompileOptions>(receiver) };
+    if let Some(version) = options.language_version {
+        return version;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::native::enabled() {
+        return crate::native::default_language_version();
+    }
+    TRANSLATED_LANGUAGE_VERSION
+}
+
+unsafe extern "C" fn set_compile_language_version(receiver: Id, _sel: Sel, value: u64) {
+    unsafe { object::body::<CompileOptions>(receiver) }.language_version = Some(value);
+}
+
 pub(crate) fn install() {
+    buffer_descriptor::install();
     compute_descriptor::install();
     let descriptor = object::register::<RenderPipelineDescriptor>(c"MTLRenderPipelineDescriptor");
     let color = object::register::<ColorElement>(c"RosemaryMTLColorAttachmentDescriptor");
     // Of `MTLCompileOptions` only the preprocessor macros change what a
     // library says. The frontend accepts one dialect whatever language
-    // version is asked for, and fast math is the driver's choice.
+    // version is asked for, and the math mode and functions are the
+    // driver's choice.
     // `[[invariant]]` is always honored, which preserving invariance asks for
     // and not preserving it permits.
     let options = object::register::<CompileOptions>(c"MTLCompileOptions");
     methods!(options, {
         "init" => compile_options_init, c"@16@0:8";
         "dealloc" => compile_options_dealloc, c"v16@0:8";
-        "setFastMathEnabled:" => crate::no_op, c"v20@0:8c16";
-        "setPreserveInvariance:" => crate::no_op, c"v20@0:8c16";
-        "setLanguageVersion:" => crate::no_op, c"v24@0:8Q16";
+        "setFastMathEnabled:" => set_compile_options_flag, c"v20@0:8c16";
+        "fastMathEnabled" => fast_math_enabled, c"c16@0:8";
+        "setMathMode:" => set_math_mode, c"v24@0:8q16";
+        "mathMode" => get_math_mode, c"q16@0:8";
+        "setMathFloatingPointFunctions:" => set_math_functions, c"v24@0:8q16";
+        "mathFloatingPointFunctions" => get_math_functions, c"q16@0:8";
+        "setPreserveInvariance:" => set_compile_options_flag, c"v20@0:8c16";
+        "preserveInvariance" => preserve_invariance, c"c16@0:8";
+        "languageVersion" => compile_language_version, c"Q16@0:8";
+        "setLanguageVersion:" => set_compile_language_version, c"v24@0:8Q16";
         "setPreprocessorMacros:" => set_preprocessor_macros, c"v24@0:8@16";
     });
     methods!(descriptor, {
-        // Vulkan takes the topology from each draw, and no function here is
-        // ever a post-tessellation vertex function, so tessellation state has
-        // nothing to configure: a patch function is refused when it is made.
-        "setInputPrimitiveTopology:" => crate::no_op, c"v24@0:8Q16";
+        // No function here is ever a post-tessellation vertex function, so
+        // tessellation state has nothing to configure: a patch function is
+        // refused when it is made.
         "setMaxTessellationFactor:" => crate::no_op, c"v24@0:8Q16";
         "setTessellationControlPointIndexType:" => crate::no_op, c"v24@0:8Q16";
         "setTessellationFactorFormat:" => crate::no_op, c"v24@0:8Q16";
@@ -330,6 +514,8 @@ pub(crate) fn install() {
         "vertexDescriptor" => descriptor_object, c"@16@0:8";
         "vertexFunction" => descriptor_object, c"@16@0:8";
         "fragmentFunction" => descriptor_object, c"@16@0:8";
+        "vertexBuffers" => descriptor_buffers, c"@16@0:8";
+        "fragmentBuffers" => descriptor_buffers, c"@16@0:8";
         "depthAttachmentPixelFormat" => descriptor_number, c"Q16@0:8";
         "stencilAttachmentPixelFormat" => descriptor_number, c"Q16@0:8";
         "sampleCount" => descriptor_number, c"Q16@0:8";
@@ -337,11 +523,12 @@ pub(crate) fn install() {
         "isAlphaToCoverageEnabled" => descriptor_number, c"Q16@0:8";
         "isAlphaToOneEnabled" => descriptor_number, c"Q16@0:8";
         "isRasterizationEnabled" => descriptor_number, c"Q16@0:8";
+        "inputPrimitiveTopology" => descriptor_number, c"Q16@0:8";
         "init" => descriptor_init, c"@16@0:8";
         "colorAttachments" => color_attachments, c"@16@0:8";
         "dealloc" => descriptor_dealloc, c"v16@0:8";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
-        "reset" => descriptor_init, c"@16@0:8";
+        "reset" => descriptor_reset, c"v16@0:8";
     });
     for selector in [
         "setVertexFunction:",
@@ -362,6 +549,8 @@ pub(crate) fn install() {
         "setAlphaToCoverageEnabled:",
         "setAlphaToOneEnabled:",
         "setRasterizationEnabled:",
+        "setInputPrimitiveTopology:",
+        "setSupportIndirectCommandBuffers:",
     ] {
         descriptor.replace_method(
             objc::sel::get(selector),
@@ -429,8 +618,71 @@ pub(crate) fn install() {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_push_set, dynamic_bindings};
+    use super::{
+        ResourceBinding, ResourceKind, SETS, SlotSet, Stage, Table, choose_push_set,
+        dynamic_bindings, slot_reads, stage_slot,
+    };
     use ash::vk;
+
+    fn resource(stage: Stage, kind: ResourceKind, metal_index: u32, set: u32) -> ResourceBinding {
+        ResourceBinding {
+            stage,
+            kind,
+            metal_index,
+            descriptor_set: set,
+            binding: metal_index,
+            count: 1,
+            access: metal_translate::ir::Access::Read,
+            sampled: true,
+            texel_buffer: false,
+            cube_faces: false,
+            inline_sampler: None,
+            argument_offset: None,
+        }
+    }
+
+    #[test]
+    fn each_set_reads_the_slots_of_its_own_resources() {
+        let vertex = [resource(Stage::Vertex, ResourceKind::Buffer, 3, 0)];
+        let fragment = [
+            resource(Stage::Fragment, ResourceKind::Texture, 3, 1),
+            resource(Stage::Fragment, ResourceKind::Sampler, 0, 2),
+            // Past the slots an encoder has, so no slot at all.
+            resource(Stage::Fragment, ResourceKind::Buffer, 40, 0),
+        ];
+        let reads = slot_reads(&[&vertex, &fragment]);
+        let slot = |table, stage, index| {
+            let mut set = SlotSet::default();
+            set.insert(table, stage_slot(stage), index);
+            set
+        };
+        let which = |changed: SlotSet| reads.map(|set| set.intersects(&changed));
+        assert_eq!(
+            which(slot(Table::Buffers, Stage::Vertex, 3)),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            which(slot(Table::Textures, Stage::Fragment, 3)),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            which(slot(Table::Samplers, Stage::Fragment, 0)),
+            [false, false, true, false]
+        );
+        // The same index of another stage's table, or of another table.
+        assert_eq!(
+            which(slot(Table::Buffers, Stage::Fragment, 3)),
+            [false; SETS]
+        );
+        assert_eq!(
+            which(slot(Table::Samplers, Stage::Fragment, 3)),
+            [false; SETS]
+        );
+        assert_eq!(
+            which(slot(Table::Buffers, Stage::Fragment, 40)),
+            [false; SETS]
+        );
+    }
 
     #[test]
     fn the_lowest_buffer_bindings_become_dynamic_up_to_the_limit() {

@@ -14,10 +14,14 @@ pub const DRIVE: &str = "root";
 const DIRECTORIES: &[&str] = &[
     "/Applications",
     "/Library",
+    // Where `System.keychain` is mounted; see `ns`.
+    "/Library/Keychains",
     "/System",
     "/System/Library",
     // Where `SystemVersion.plist` is mounted; see `ns`.
     "/System/Library/CoreServices",
+    // Where `SystemRootCertificates.keychain` is mounted; see `ns`.
+    "/System/Library/Keychains",
     "/usr",
     "/usr/lib",
     "/private",
@@ -151,7 +155,7 @@ pub fn create(directory: &Path) -> std::io::Result<bool> {
     fill_in(directory)?;
     for (path, target) in SYMLINKS {
         // `original` should not be absolute because that would make the prefix unmovable from folder to folder
-        std::os::unix::fs::symlink(target, drive.join(path.trim_start_matches('/')))?;
+        libc::os::fs::symlink(target, drive.join(path.trim_start_matches('/')))?;
     }
     // The `~/Library` subtree every Mac ships. `foundation::paths` creates
     // these too, for a guest that runs before anything made a prefix; listing
@@ -357,8 +361,8 @@ mod tests {
         crate::repair::apply(&prefix, &root, &expected, &base, &initial, false).unwrap();
 
         std::fs::remove_dir(root.join("Applications")).unwrap();
-        std::fs::remove_file(root.join("tmp")).unwrap();
-        std::os::unix::fs::symlink("elsewhere", root.join("tmp")).unwrap();
+        libc::os::fs::remove_file(root.join("tmp")).unwrap();
+        libc::os::fs::symlink("elsewhere", root.join("tmp")).unwrap();
         std::fs::write(root.join("Library/my-file"), b"user data").unwrap();
         let damage = compare(&root, &expected, true, &Scope::All).unwrap();
         assert!(
@@ -384,7 +388,7 @@ mod tests {
             b"user data"
         );
         assert_eq!(
-            std::fs::read_link(root.join("tmp")).unwrap(),
+            libc::os::fs::read_link(root.join("tmp")).unwrap(),
             Path::new("private/tmp")
         );
         let _ = std::fs::remove_dir_all(&at);
