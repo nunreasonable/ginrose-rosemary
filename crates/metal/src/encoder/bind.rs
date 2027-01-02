@@ -1,15 +1,21 @@
 use super::*;
 
-pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
-    stats::count(Counter::Encoders);
-    // An encoder is vended autoreleased, as Metal vends one, and reads its
-    // command buffer for as long as it lives - so it holds a reference to it
-    // rather than trusting the guest to outlive the encoder it made.
-    objc::arc::autorelease(object::make(
-        c"RosemaryMTLCommandEncoder",
-        Encoder {
-            command_buffer: objc::arc::retain(command_buffer),
+impl Encoder {
+    pub(super) fn new(command_buffer: Id, kind: Kind) -> Box<Self> {
+        stats::count(Counter::Encoders);
+        if kind == Kind::Compute {
+            // Dispatches are not tracked by what they touch, so they wait for
+            // all the work before them. Blits wait copy by copy.
+            // SAFETY: the caller has this command buffer's recorder half.
+            unsafe { CommandBuffer::of(command_buffer) }.flush_hazards();
+        }
+        let (bound, set_cache, wanted, dynamic_offsets, descriptor_scratch, attachments) =
+            Encoder::scratch_fields(super::EncoderScratch::take());
+        Box::new(Encoder {
+            command_buffer,
             kind,
+            concurrent: false,
+            ordered: std::cell::Cell::new(Ordered::Not),
             compute_pipeline: std::ptr::null_mut(),
             render_pipeline: std::ptr::null_mut(),
             depth_state: std::ptr::null_mut(),
@@ -21,48 +27,43 @@ pub(crate) fn new_encoder(command_buffer: Id, kind: Kind) -> Id {
             winding: 0,
             fill_mode: 0,
             depth_clip: 0,
+            depth_bias: RecordedDepthBias::default(),
+            viewports: ViewportState::default(),
             in_render_pass: false,
+            lazy: None,
             sub_encoder: false,
             inheritance: None,
             resolve_mask: 0,
             depth_resolve: None,
             pending_copies: Vec::new(),
+            pending_depth_stencil_bridges: Vec::new(),
             capture_targets: Vec::new(),
             capture_pass: None,
+            visibility: None,
             render_variant: None,
+            variant_stale: true,
+            render_dynamic: None,
             compute_variant: None,
-            bound: Default::default(),
-            set_cache: Default::default(),
-            wanted: Default::default(),
-            dynamic_offsets: Vec::new(),
+            attachments,
+            copies: Hazards::default(),
+            copy_accesses: CopyAccesses::default(),
+            writes_elsewhere: false,
+            bound,
+            set_cache,
+            wanted,
+            resolved: std::ptr::null(),
+            dirty: SlotSet::default(),
+            dynamic_offsets,
             vertex_buffers: [(vk::Buffer::null(), 0); SLOTS],
             index_buffer: (vk::Buffer::null(), 0, vk::IndexType::UINT16),
-        },
-    ))
+            descriptor_scratch,
+        })
+    }
 }
 
-/// `-[MTLCommandEncoder dealloc]`.
-///
-/// An encoder binds nothing of its own: the command buffer retains every
-/// resource bound through it, because that is the object whose recording still
-/// refers to them. What is left is the reference to that command buffer.
-pub(super) unsafe extern "C" fn encoder_dealloc(receiver: Id, _sel: Sel) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    objc::arc::release(std::mem::replace(
-        &mut encoder.command_buffer,
-        std::ptr::null_mut(),
-    ));
-    // SAFETY: the body was established by `object::make` and is not read again.
-    unsafe { std::ptr::drop_in_place(encoder as *mut Encoder) };
-    objc::arc::finalize(receiver);
-}
-
-pub(super) fn stage_slot(stage: Stage) -> usize {
-    match stage {
-        Stage::Vertex => 1,
-        Stage::Fragment => 2,
-        _ => 0,
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        self.give_back_scratch();
     }
 }
 
@@ -70,79 +71,123 @@ pub(super) fn bind_point_slot(bind_point: vk::PipelineBindPoint) -> usize {
     usize::from(bind_point == vk::PipelineBindPoint::GRAPHICS)
 }
 
-pub(super) unsafe extern "C" fn end_encoding(receiver: Id, _sel: Sel) {
-    // SAFETY: an encoder of this crate's.
-    let encoder = unsafe { object::body::<Encoder>(receiver) };
-    if encoder.sub_encoder {
-        // The pass belongs to the parallel encoder, which ends it; this
-        // encoder's recording is a secondary command buffer, closed here so
-        // the parallel encoder only has to execute it.
+impl Encoder {
+    /// `-endEncoding`.
+    pub(super) fn end(&mut self) {
+        let encoder = self;
+        if encoder.sub_encoder {
+            // The pass belongs to the parallel encoder, which ends it; this
+            // encoder's recording is a secondary command buffer, closed here so
+            // the parallel encoder only has to execute it.
+            if encoder.in_render_pass {
+                encoder.in_render_pass = false;
+                close_secondary(encoder.command());
+            }
+            return;
+        }
+        let mut recorded = true;
         if encoder.in_render_pass {
-            encoder.in_render_pass = false;
-            close_secondary(encoder.command());
-        }
-        return;
-    }
-    if encoder.in_render_pass {
-        let command = encoder.command();
-        // SAFETY: a render pass began when the encoder was made.
-        unsafe {
+            let command = encoder.command();
             command
-                .gpu
-                .device
-                .cmd_end_render_pass(command.command_buffer)
-        };
-        encoder.in_render_pass = false;
-        for copy in std::mem::take(&mut encoder.pending_copies) {
-            let source = vk::ImageSubresourceLayers {
-                aspect_mask: copy.aspect,
-                mip_level: copy.source_level,
-                base_array_layer: copy.source_slice,
-                layer_count: 1,
-            };
-            let destination = vk::ImageSubresourceLayers {
-                aspect_mask: copy.aspect,
-                mip_level: copy.destination_level,
-                base_array_layer: copy.destination_slice,
-                layer_count: 1,
-            };
-            let extent = vk::Extent3D {
-                width: copy.width,
-                height: copy.height,
-                depth: 1,
-            };
-            let region = vk::ImageCopy::default()
-                .src_subresource(source)
-                .dst_subresource(destination)
-                .extent(extent);
-            // SAFETY: recording into this command buffer, outside the pass.
-            unsafe {
-                command.gpu.device.cmd_copy_image(
-                    command.command_buffer,
-                    copy.source,
-                    vk::ImageLayout::GENERAL,
-                    copy.destination,
-                    vk::ImageLayout::GENERAL,
-                    &[region],
-                )
-            };
-        }
-        let targets = std::mem::take(&mut encoder.capture_targets);
-        if let Some(pass) = encoder.capture_pass.take() {
-            for target in &targets {
-                if let Some(capture) = crate::capture::record(
-                    command.gpu,
-                    command.command_buffer,
-                    pass,
-                    "post",
-                    target,
-                ) {
-                    command.captures.push(capture);
+                .occlusion
+                .end(&command.gpu.device, command.command_buffer);
+            if encoder.lazy.is_some() {
+                recorded = encoder.end_lazy_pass();
+            } else {
+                // A pass began when the encoder was made.
+                end_pass(command.gpu, command.command_buffer);
+            }
+            encoder.in_render_pass = false;
+            visibility::resolve(encoder);
+            let mut bridges = std::mem::take(&mut encoder.pending_depth_stencil_bridges);
+            let copies = std::mem::take(&mut encoder.pending_copies);
+            if !bridges.is_empty() || !copies.is_empty() {
+                // The copies read what the pass just drew.
+                for &(image, aspect) in &encoder.attachments {
+                    command
+                        .hazards
+                        .note_written(image, aspect, ATTACHMENT_WRITES);
+                }
+                command.flush_hazards();
+            }
+            for bridge in &mut bridges {
+                if let Err(reason) = record_depth_stencil_bridge(command, bridge, false) {
+                    gpu::trace(format!("depth/stencil bridge store failed: {reason}"));
+                    continue;
+                }
+                command.hazards.note_written(
+                    bridge.original,
+                    bridge.aspect,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                );
+            }
+            for copy in copies {
+                let source = vk::ImageSubresourceLayers {
+                    aspect_mask: copy.aspect,
+                    mip_level: copy.source_level,
+                    base_array_layer: copy.source_slice,
+                    layer_count: 1,
+                };
+                let destination = vk::ImageSubresourceLayers {
+                    aspect_mask: copy.aspect,
+                    mip_level: copy.destination_level,
+                    base_array_layer: copy.destination_slice,
+                    layer_count: 1,
+                };
+                let extent = vk::Extent3D {
+                    width: copy.width,
+                    height: copy.height,
+                    depth: 1,
+                };
+                let region = vk::ImageCopy::default()
+                    .src_subresource(source)
+                    .dst_subresource(destination)
+                    .extent(extent);
+                // SAFETY: recording into this command buffer, outside the pass.
+                unsafe {
+                    command.gpu.device.cmd_copy_image(
+                        command.command_buffer,
+                        copy.source,
+                        vk::ImageLayout::GENERAL,
+                        copy.destination,
+                        vk::ImageLayout::GENERAL,
+                        &[region],
+                    )
+                };
+            }
+            // Captures write buffers.
+            encoder.writes_elsewhere |= encoder.capture_pass.is_some();
+            let targets = std::mem::take(&mut encoder.capture_targets);
+            if let Some(pass) = encoder.capture_pass.take() {
+                for target in &targets {
+                    if let Some(capture) = crate::capture::record(
+                        command.gpu,
+                        command.command_buffer,
+                        pass,
+                        "post",
+                        target,
+                    ) {
+                        command.captures.push(capture);
+                    }
                 }
             }
         }
+        if encoder.lazy.is_some() && !encoder.writes_elsewhere {
+            if recorded {
+                encoder.leave_pending();
+            }
+            encoder.lazy = None;
+            return;
+        }
+        if encoder.kind == Kind::Blit && !encoder.writes_elsewhere {
+            encoder.leave_copies_pending();
+            return;
+        }
+        encoder.lazy = None;
+        if recorded {
+            encoder.barrier();
+        }
     }
-    encoder.barrier();
 }
 
 /// Whether two entries write one binding - a buffer both stages declare -
@@ -173,22 +218,24 @@ fn unbound(binding: &metal_translate::ResourceBinding, what: &str, represented: 
 
 impl Encoder {
     pub(super) fn command<'a>(&self) -> &'a mut CommandBuffer {
-        // SAFETY: the encoder holds the command buffer which made it.
-        unsafe { object::body::<CommandBuffer>(self.command_buffer) }
+        // SAFETY: whoever runs an encoder has its command buffer's recorder
+        // half, and the command buffer outlives it.
+        unsafe { CommandBuffer::of(self.command_buffer) }
     }
 
     /// Record one draw or dispatch, timed under `ROSEMARY_METAL_PROFILE`.
     pub(super) fn record(&self, body: impl FnOnce()) {
+        self.ordered.set(Ordered::Not);
         let command = self.command();
         let Some(profile) = &command.profile else {
             return body();
         };
         let label = match self.kind {
             // SAFETY: only pipeline states of this crate's are ever bound.
-            Kind::Render => unsafe { object::body::<RenderPipeline>(self.render_pipeline) }
+            Kind::Render => unsafe { object::body_ref::<RenderPipeline>(self.render_pipeline) }
                 .profile_label
                 .as_ref(),
-            Kind::Compute => unsafe { object::body::<ComputePipeline>(self.compute_pipeline) }
+            Kind::Compute => unsafe { object::body_ref::<ComputePipeline>(self.compute_pipeline) }
                 .profile_label
                 .as_ref(),
             Kind::Blit => None,
@@ -201,6 +248,7 @@ impl Encoder {
 
     /// Record work timed under a fixed name rather than the bound pipeline's.
     pub(super) fn record_named(&self, name: &'static str, body: impl FnOnce()) {
+        self.ordered.set(Ordered::Not);
         let command = self.command();
         match &command.profile {
             Some(profile) => profile.span(
@@ -215,6 +263,7 @@ impl Encoder {
 
     /// Record work timed under an explicit label, or untimed without one.
     pub(super) fn record_as(&self, label: Option<std::sync::Arc<str>>, body: impl FnOnce()) {
+        self.ordered.set(Ordered::Not);
         let command = self.command();
         match (&command.profile, label) {
             (Some(profile), Some(label)) => {
@@ -233,11 +282,12 @@ impl Encoder {
     pub(super) fn bind_resources(
         &mut self,
         resources: &[metal_translate::ResourceBinding],
+        inline_samplers: &[vk::Sampler],
         layouts: &Layouts,
         bind_point: vk::PipelineBindPoint,
     ) -> bool {
         let start = stats::enabled().then(std::time::Instant::now);
-        let bound = self.bind_resources_inner(resources, layouts, bind_point);
+        let bound = self.bind_resources_inner(resources, inline_samplers, layouts, bind_point);
         if let Some(start) = start {
             stats::add(Counter::BindMicros, start.elapsed().as_micros() as u64);
         }
@@ -248,12 +298,33 @@ impl Encoder {
     pub(super) fn bind_resources_inner(
         &mut self,
         resources: &[metal_translate::ResourceBinding],
+        inline_samplers: &[vk::Sampler],
         layouts: &Layouts,
         bind_point: vk::PipelineBindPoint,
     ) -> bool {
-        let used = self.collect_writes(resources, layouts);
+        // A set whose slots are as the last draw with this pipeline left them
+        // is already bound or pushed with what this one needs.
+        let stale = if std::ptr::eq(self.resolved, layouts) {
+            // The guest can re-encode a resource without rebinding its parent.
+            std::array::from_fn(|i| layouts.indirect[i] || layouts.reads[i].intersects(&self.dirty))
+        } else {
+            [true; SETS]
+        };
+        if !stale.contains(&true) {
+            return true;
+        }
+        // Until every stale set is bound, the bind point holds no pipeline's
+        // resources in full.
+        self.resolved = std::ptr::null();
+        let Some(used) = self.collect_writes(resources, inline_samplers, layouts, &stale) else {
+            gpu::trace_once(
+                "invalid or unavailable argument buffer resource; draw or dispatch rejected",
+            );
+            return false;
+        };
         let push_compatible = self.bound[bind_point_slot(bind_point)].layouts == layouts.sets;
-        let Some(sets) = self.materialize_sets(&layouts.sets, &used, layouts.push_set) else {
+        let Some(sets) = self.materialize_sets(&layouts.sets, &used, &stale, layouts.push_set)
+        else {
             gpu::trace_once(
                 "a descriptor set could not be allocated, so the draw or dispatch which needed \
                  it is not recorded",
@@ -261,7 +332,10 @@ impl Encoder {
             return false;
         };
         self.bind_sets(&used, &sets, &layouts.sets, layouts.pipeline, bind_point);
-        if let Some(index) = layouts.push_set.filter(|index| used[*index]) {
+        if let Some(index) = layouts
+            .push_set
+            .filter(|index| used[*index] && stale[*index])
+        {
             self.push_set(
                 index,
                 layouts.sets[index],
@@ -270,11 +344,68 @@ impl Encoder {
                 push_compatible,
             );
         }
+        self.resolved = layouts;
+        self.dirty = SlotSet::default();
         true
     }
 
-    /// Gather each binding into the descriptor writes its set wants, and
-    /// report which sets the pipeline actually uses.
+    fn indirect_resource(
+        &mut self,
+        parent: BufferBinding,
+        at: u32,
+        resource: ResourceKind,
+    ) -> Option<(Id, u64)> {
+        use crate::argument::{self, Kind};
+        use metal_translate::ir::{ARGUMENT_HANDLE_SIZE, ARGUMENT_POINTER_SIZE};
+        let kind = match resource {
+            ResourceKind::Buffer => Kind::Buffer,
+            ResourceKind::Texture => Kind::Texture,
+            ResourceKind::Sampler => Kind::Sampler,
+            _ => return None,
+        };
+        let width = if kind == Kind::Buffer {
+            ARGUMENT_POINTER_SIZE
+        } else {
+            ARGUMENT_HANDLE_SIZE
+        };
+        let start = parent.offset.checked_add(u64::from(at))?;
+        if parent.object.is_null() || start.checked_add(u64::from(width))? > parent.end {
+            return None;
+        }
+        let buffer = unsafe { object::body_ref::<Buffer>(parent.object) };
+        if buffer.inner.contents.is_null() || buffer.inner.private {
+            return None;
+        }
+        // SAFETY: the bound buffer is retained and both words are in range.
+        let record = unsafe { buffer.inner.contents.add(start as usize).cast::<u64>() };
+        let token = unsafe { record.read_unaligned() };
+        let gpu = self.command().gpu;
+        if token == 0 {
+            return Some((std::ptr::null_mut(), 0));
+        }
+        let id = argument::resolve(token, kind, gpu)?;
+        self.command().retain(id);
+        objc::arc::release(id);
+        let offset = if kind == Kind::Buffer {
+            let offset = unsafe { record.add(1).read_unaligned() };
+            let target = unsafe { object::body_ref::<Buffer>(id) };
+            if offset >= target.inner.length
+                || !offset.is_multiple_of(gpu.limits.min_storage_buffer_offset_alignment.max(1))
+            {
+                return None;
+            }
+            offset
+        } else {
+            0
+        };
+        if kind == Kind::Texture {
+            self.note_read(id);
+        }
+        Some((id, offset))
+    }
+
+    /// Gather each binding of a `stale` set into the descriptor writes that
+    /// set wants, and report which sets the pipeline actually uses.
     ///
     /// With robustness2, a resource the pipeline declares but the guest never
     /// bound becomes an explicit null descriptor. Vulkan does not admit null
@@ -285,15 +416,23 @@ impl Encoder {
     fn collect_writes(
         &mut self,
         resources: &[metal_translate::ResourceBinding],
+        inline_samplers: &[vk::Sampler],
         layouts: &Layouts,
-    ) -> [bool; SETS] {
+        stale: &[bool; SETS],
+    ) -> Option<[bool; SETS]> {
         let gpu = self.command().gpu;
         let (null_descriptors, null_sampler) = (gpu.null_descriptors, gpu.null_sampler);
         let mut used = [false; SETS];
-        for wanted in &mut self.wanted {
+        for (wanted, _) in self
+            .wanted
+            .iter_mut()
+            .zip(stale)
+            .filter(|(_, stale)| **stale)
+        {
             wanted.clear();
         }
-        for binding in resources {
+        debug_assert_eq!(resources.len(), inline_samplers.len());
+        for (binding, inline_sampler) in resources.iter().zip(inline_samplers) {
             let set = binding.descriptor_set as usize;
             if set >= SETS {
                 // Rejected by `layouts_for`, so not reachable through a
@@ -301,16 +440,40 @@ impl Encoder {
                 continue;
             }
             used[set] = true;
+            if !stale[set] {
+                continue;
+            }
             let slot = stage_slot(binding.stage);
             let index = binding.metal_index as usize;
             let Some(kind) = binding_type(binding, layouts) else {
                 continue;
             };
+            let indirect = match binding.argument_offset {
+                Some(at) => Some(self.indirect_resource(
+                    self.buffers[slot].get(index).copied()?,
+                    at,
+                    binding.kind,
+                )?),
+                None => None,
+            };
             let dynamic = kind == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
             let mut dynamic_offset = 0;
             let (handle, offset, range) = match binding.kind {
                 ResourceKind::Buffer => {
-                    let bound = self.buffers[slot].get(index).copied().unwrap_or_default();
+                    let bound = match indirect {
+                        Some((id, offset)) if !id.is_null() => {
+                            let body = unsafe { object::body_ref::<Buffer>(id) };
+                            BufferBinding {
+                                buffer: body.device_buffer(),
+                                offset,
+                                end: body.inner.length,
+                                object: id,
+                                ..Default::default()
+                            }
+                        }
+                        Some(_) => BufferBinding::default(),
+                        None => self.buffers[slot].get(index).copied().unwrap_or_default(),
+                    };
                     if bound.buffer == vk::Buffer::null() {
                         let what = if index < SLOTS {
                             "has no buffer bound to it"
@@ -340,10 +503,12 @@ impl Encoder {
                     }
                 }
                 ResourceKind::Texture => {
-                    let bound = self.textures[slot]
-                        .get(index)
-                        .copied()
-                        .unwrap_or(std::ptr::null_mut());
+                    let bound = indirect.map(|(id, _)| id).unwrap_or_else(|| {
+                        self.textures[slot]
+                            .get(index)
+                            .copied()
+                            .unwrap_or(std::ptr::null_mut())
+                    });
                     if bound.is_null() {
                         let what = if index < SLOTS {
                             "has no texture bound to it"
@@ -357,17 +522,43 @@ impl Encoder {
                         (0, 0, 0)
                     } else {
                         // SAFETY: only a texture of this crate's is ever bound.
-                        let texture = unsafe { object::body::<Texture>(bound) };
+                        let texture = unsafe { object::body_ref::<Texture>(bound) };
                         use vk::Handle;
-                        (texture.image.view.as_raw(), 0, 0)
+                        let is_texel_buffer = texture.texel_view != vk::BufferView::null();
+                        if is_texel_buffer != binding.texel_buffer {
+                            let what = match binding.texel_buffer {
+                                true => "is a texture_buffer bound to a texture with an image",
+                                false => "is a texture bound to a texture buffer",
+                            };
+                            unbound(binding, what, null_descriptors);
+                            if !null_descriptors {
+                                continue;
+                            }
+                            (0, 0, 0)
+                        } else if is_texel_buffer {
+                            (texture.texel_view.as_raw(), 0, 0)
+                        } else if binding.cube_faces {
+                            match texture.cube_faces_view() {
+                                Ok(view) => (view.as_raw(), 0, 0),
+                                Err(reason) => {
+                                    unbound(
+                                        binding,
+                                        &format!("is a cube without a view of its faces: {reason}"),
+                                        null_descriptors,
+                                    );
+                                    if !null_descriptors {
+                                        continue;
+                                    }
+                                    (0, 0, 0)
+                                }
+                            }
+                        } else {
+                            (texture.image.view.as_raw(), 0, 0)
+                        }
                     }
                 }
                 ResourceKind::Sampler if binding.inline_sampler.is_some() => {
-                    let made = binding
-                        .inline_sampler
-                        .as_ref()
-                        .map(|sampler| crate::resource::sampler::inline(gpu, sampler))
-                        .unwrap_or_default();
+                    let made = *inline_sampler;
                     use vk::Handle;
                     if made == vk::Sampler::null() {
                         unbound(
@@ -384,10 +575,12 @@ impl Encoder {
                     }
                 }
                 ResourceKind::Sampler => {
-                    let bound = self.samplers[slot]
-                        .get(index)
-                        .copied()
-                        .unwrap_or(std::ptr::null_mut());
+                    let bound = indirect.map(|(id, _)| id).unwrap_or_else(|| {
+                        self.samplers[slot]
+                            .get(index)
+                            .copied()
+                            .unwrap_or(std::ptr::null_mut())
+                    });
                     if bound.is_null() {
                         let what = if index < SLOTS {
                             "has no sampler bound to it"
@@ -402,7 +595,7 @@ impl Encoder {
                         (null_sampler.as_raw(), 0, 0)
                     } else {
                         // SAFETY: only a sampler state of this crate's is bound.
-                        let sampler = unsafe { object::body::<SamplerState>(bound) };
+                        let sampler = unsafe { object::body_ref::<SamplerState>(bound) };
                         use vk::Handle;
                         (sampler.sampler.as_raw(), 0, 0)
                     }
@@ -418,26 +611,29 @@ impl Encoder {
                 dynamic_offset,
             });
         }
-        // One offset per dynamic binding of the layout, in binding order,
-        // including one nothing satisfied.
-        self.dynamic_offsets.clear();
-        for binding in &layouts.dynamic {
-            let offset = self.wanted[BUFFER_SET]
-                .iter()
-                .rev()
-                .find(|entry| entry.binding == *binding)
-                .map_or(0, |entry| entry.dynamic_offset);
-            self.dynamic_offsets.push(offset);
+        if stale[BUFFER_SET] {
+            // One offset per dynamic binding of the layout, in binding order,
+            // including one nothing satisfied.
+            self.dynamic_offsets.clear();
+            for binding in &layouts.dynamic {
+                let offset = self.wanted[BUFFER_SET]
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.binding == *binding)
+                    .map_or(0, |entry| entry.dynamic_offset);
+                self.dynamic_offsets.push(offset);
+            }
         }
-        used
+        Some(used)
     }
 
     /// Allocate or reuse a descriptor set per used set index, writing it only
-    /// when its contents differ from the one this encoder last wrote.
+    /// when no set this command buffer wrote already holds its contents.
     fn materialize_sets(
         &mut self,
         layouts: &[vk::DescriptorSetLayout; SETS],
         used: &[bool; SETS],
+        stale: &[bool; SETS],
         push_set: Option<usize>,
     ) -> Option<[vk::DescriptorSet; SETS]> {
         let command = self.command();
@@ -451,11 +647,22 @@ impl Encoder {
                 continue;
             }
             let cache = &mut self.set_cache[index];
+            if !stale[index] {
+                sets[index] = cache.set;
+                continue;
+            }
             if cache.set != vk::DescriptorSet::null()
                 && cache.layout == layouts[index]
                 && cache.entries == self.wanted[index]
             {
                 sets[index] = cache.set;
+                continue;
+            }
+            if let Some(set) = command.written_set(layouts[index], &self.wanted[index]) {
+                cache.layout = layouts[index];
+                cache.set = set;
+                std::mem::swap(&mut cache.entries, &mut self.wanted[index]);
+                sets[index] = set;
                 continue;
             }
             let set = command.allocate_set(layouts[index])?;
@@ -467,12 +674,21 @@ impl Encoder {
         }
 
         if fresh.iter().any(|fresh| *fresh) {
-            let mut buffer_infos = Vec::new();
-            let mut image_infos = Vec::new();
+            let mut scratch = std::mem::take(&mut self.descriptor_scratch);
+            scratch.clear();
+            let super::DescriptorScratch {
+                buffer_infos,
+                image_infos,
+                texel_views,
+            } = &mut scratch;
             for index in (0..SETS).filter(|index| fresh[*index]) {
                 for entry in &self.set_cache[index].entries {
                     use vk::Handle;
                     match entry.kind {
+                        vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                        | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                            texel_views.push(vk::BufferView::from_raw(entry.handle))
+                        }
                         vk::DescriptorType::STORAGE_BUFFER
                         | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => buffer_infos.push(
                             vk::DescriptorBufferInfo::default()
@@ -492,7 +708,7 @@ impl Encoder {
                     }
                 }
             }
-            let (mut next_buffer, mut next_image) = (0, 0);
+            let (mut next_buffer, mut next_image, mut next_texel) = (0, 0, 0);
             let mut writes = Vec::with_capacity(buffer_infos.len() + image_infos.len());
             for index in (0..SETS).filter(|index| fresh[*index]) {
                 for entry in &self.set_cache[index].entries {
@@ -501,6 +717,13 @@ impl Encoder {
                         .dst_binding(entry.binding)
                         .descriptor_type(entry.kind);
                     writes.push(match entry.kind {
+                        vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                        | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                            next_texel += 1;
+                            write.texel_buffer_view(std::slice::from_ref(
+                                &texel_views[next_texel - 1],
+                            ))
+                        }
                         vk::DescriptorType::STORAGE_BUFFER
                         | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => {
                             next_buffer += 1;
@@ -518,6 +741,11 @@ impl Encoder {
                 // sets are fresh, so no recorded command refers to them yet.
                 unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
             }
+            for index in (0..SETS).filter(|index| fresh[*index]) {
+                command.remember_set(layouts[index], &self.set_cache[index].entries, sets[index]);
+            }
+            drop(writes);
+            self.descriptor_scratch = scratch;
         }
         Some(sets)
     }
@@ -559,11 +787,20 @@ impl Encoder {
             .filter(|(at, entry)| !incremental || cache.entries[*at] != **entry)
             .map(|(_, entry)| entry);
 
-        let mut buffer_infos = Vec::new();
-        let mut image_infos = Vec::new();
+        let mut scratch = std::mem::take(&mut self.descriptor_scratch);
+        scratch.clear();
+        let super::DescriptorScratch {
+            buffer_infos,
+            image_infos,
+            texel_views,
+        } = &mut scratch;
         for entry in changed.clone() {
             use vk::Handle;
             match entry.kind {
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    texel_views.push(vk::BufferView::from_raw(entry.handle))
+                }
                 vk::DescriptorType::STORAGE_BUFFER => buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
                         .buffer(vk::Buffer::from_raw(entry.handle))
@@ -580,13 +817,18 @@ impl Encoder {
                 ),
             }
         }
-        let (mut next_buffer, mut next_image) = (0, 0);
+        let (mut next_buffer, mut next_image, mut next_texel) = (0, 0, 0);
         let mut writes = Vec::with_capacity(buffer_infos.len() + image_infos.len());
         for entry in changed {
             let write = vk::WriteDescriptorSet::default()
                 .dst_binding(entry.binding)
                 .descriptor_type(entry.kind);
             writes.push(match entry.kind {
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+                    next_texel += 1;
+                    write.texel_buffer_view(std::slice::from_ref(&texel_views[next_texel - 1]))
+                }
                 vk::DescriptorType::STORAGE_BUFFER => {
                     next_buffer += 1;
                     write.buffer_info(std::slice::from_ref(&buffer_infos[next_buffer - 1]))
@@ -614,6 +856,8 @@ impl Encoder {
             )
         };
         stats::add(Counter::PushDescriptorWrites, writes.len() as u64);
+        drop(writes);
+        self.descriptor_scratch = scratch;
         let cache = &mut self.set_cache[index];
         cache.layout = layout;
         cache.set = vk::DescriptorSet::null();
@@ -694,13 +938,18 @@ impl Encoder {
         };
     }
 
-    /// Metal orders the work of one encoder against the next; nothing here
-    /// tracks which resource a later encoder reads, so one full barrier
-    /// between encoders is what keeps the order Metal promises.
+    /// A full barrier: everything recorded before it completes, and its
+    /// writes are visible, before anything after it runs. It closes compute
+    /// encoders, which are not tracked by what they touch, and render passes
+    /// and blit encoders which wrote more than tracked images; see
+    /// [`hazards`](super::hazards) for those which did not.
     ///
-    /// It is not what makes a frame slow: removing it entirely takes an app's
-    /// home page from 6.65 ms of device time a frame to 6.45 ms.
+    /// A second barrier with no work recorded since the first orders
+    /// nothing more and is skipped.
     pub(super) fn barrier(&self) {
+        if self.ordered.replace(Ordered::All) == Ordered::All {
+            return;
+        }
         let command = self.command();
         let memory = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -717,6 +966,62 @@ impl Encoder {
                 &[],
             )
         };
+        command.hazards.clear();
+        count_barrier();
+    }
+
+    /// The pipeline variant a draw of `primitive` uses, and the state it
+    /// sets per draw.
+    fn choose_variant(
+        &mut self,
+        state: &RenderPipeline,
+        primitive: u64,
+    ) -> Option<(vk::Pipeline, RenderDynamicState)> {
+        let viewport_count = self.viewports.count();
+        if !self.variant_stale
+            && let Some((_, cached, pipeline, dynamic)) = self.render_variant
+            && cached.topology == primitive
+            && cached.viewport_count == viewport_count
+        {
+            return Some((pipeline, dynamic));
+        }
+        let depth = if self.depth_state.is_null() {
+            DepthStencilState::default()
+        } else {
+            // SAFETY: only a depth/stencil state of this crate's is bound.
+            *unsafe { object::body_ref::<DepthStencilState>(self.depth_state) }
+        };
+        let key = RenderVariantKey {
+            topology: primitive,
+            viewport_count,
+            cull_mode: self.cull_mode,
+            winding: self.winding,
+            fill_mode: self.fill_mode,
+            depth_clip: self.depth_clip,
+            depth: DepthStencilKey::from(&depth),
+            resolve_mask: self.resolve_mask,
+            depth_resolve: self.depth_resolve,
+        };
+        let (pipeline, wanted) = match self.render_variant {
+            Some((object, cached, pipeline, dynamic))
+                if object == self.render_pipeline && cached == key =>
+            {
+                (pipeline, dynamic)
+            }
+            _ => match state.variant(&state.pipeline_key(&key)) {
+                Ok(pipeline) => {
+                    let dynamic = state.dynamic_state(&key);
+                    self.render_variant = Some((self.render_pipeline, key, pipeline, dynamic));
+                    (pipeline, dynamic)
+                }
+                Err(reason) => {
+                    gpu::trace(format!("render pipeline creation failed: {reason}"));
+                    return None;
+                }
+            },
+        };
+        self.variant_stale = false;
+        Some((pipeline, wanted))
     }
 
     /// Bind the pipeline variant and the resources one draw needs.
@@ -729,48 +1034,25 @@ impl Encoder {
             return None;
         }
         // SAFETY: only a render pipeline state of this crate's is ever bound.
-        let state = unsafe { object::body::<RenderPipeline>(self.render_pipeline) };
+        let state = unsafe { object::body_ref::<RenderPipeline>(self.render_pipeline) };
+        self.writes_elsewhere |= state.writes_resources;
         if !state.supports_base_instance(base_instance) {
             gpu::trace_once(
                 "a draw with a vertex step rate greater than one and a non-zero base instance is unsupported by this Vulkan device",
             );
             return None;
         }
-        let depth = if self.depth_state.is_null() {
-            DepthStencilState::default()
-        } else {
-            // SAFETY: only a depth/stencil state of this crate's is bound.
-            *unsafe { object::body::<DepthStencilState>(self.depth_state) }
-        };
-        let key = RenderVariantKey {
-            topology: primitive,
-            cull_mode: self.cull_mode,
-            winding: self.winding,
-            fill_mode: self.fill_mode,
-            depth_clip: self.depth_clip,
-            depth: DepthStencilKey::from(&depth),
-            resolve_mask: self.resolve_mask,
-            depth_resolve: self.depth_resolve,
-        };
-        let pipeline = match self.render_variant {
-            Some((object, cached, pipeline)) if object == self.render_pipeline && cached == key => {
-                pipeline
-            }
-            _ => match state.variant(&key) {
-                Ok(pipeline) => {
-                    self.render_variant = Some((self.render_pipeline, key, pipeline));
-                    pipeline
-                }
-                Err(reason) => {
-                    gpu::trace(format!("render pipeline creation failed: {reason}"));
-                    return None;
-                }
-            },
-        };
+        let (pipeline, wanted) = self.choose_variant(state, primitive)?;
+
         self.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline);
         let command = self.command();
         let device = &command.gpu.device;
         let vk_command = command.command_buffer;
+        self.viewports.record(device, vk_command);
+        if command.gpu.dynamic_render_state && self.render_dynamic != Some(wanted) {
+            wanted.record(command.gpu, vk_command, self.render_dynamic.as_ref());
+            self.render_dynamic = Some(wanted);
+        }
 
         // Vertex streams are the buffer indices the vertex descriptor claims;
         // every other bound buffer is a descriptor resource. The buffers were
@@ -795,9 +1077,13 @@ impl Encoder {
         }
         if !self.bind_resources(
             &state.resources,
+            &state.inline_samplers,
             &state.layouts,
             vk::PipelineBindPoint::GRAPHICS,
         ) {
+            return None;
+        }
+        if !self.ensure_pass() {
             return None;
         }
         gpu::milestone("draw");

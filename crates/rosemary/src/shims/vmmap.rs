@@ -1,9 +1,10 @@
-use microlift::arch::x86_64::context::RegisterContext;
+use libc::os::error::ErrorExt;
 use static_init::dynamic;
 
 use crate::abi::{GuestMemory, Result};
+use crate::guest::GuestContext;
 
-use super::set_int_return;
+use crate::shims::bind;
 
 /// `MAP_JIT`. Not in the `libc` crate's Darwin bindings, and it is the flag this
 /// module exists to remove, so it is spelled out with the value from `mman.h`.
@@ -151,12 +152,11 @@ pub fn contains(va: u64) -> bool {
 }
 
 /// The shim for `name`, if this module has one.
-pub fn shim_for(
-    name: &str,
-) -> Option<fn(&str, &mut RegisterContext, &mut dyn GuestMemory) -> Result<()>> {
+pub fn shim_for(name: &str) -> Option<super::Shim> {
     match name {
-        "mmap" => Some(mmap),
-        "mprotect" => Some(mprotect),
+        "mmap" => Some(bind!("mmap" => mmap)),
+        "mprotect" => Some(bind!("mprotect" => mprotect)),
+        "munmap" => Some(bind!("munmap" => munmap)),
         _ => None,
     }
 }
@@ -181,15 +181,15 @@ pub(crate) fn host_flags(flags: i32) -> i32 {
 }
 
 /// `void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)`
-fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (addr, len) = (ctx.rdi as usize, ctx.rsi as usize);
-    let (prot, flags) = (ctx.rdx as i32, ctx.rcx as i32);
-    let (fd, off) = (ctx.r8 as i32, ctx.r9 as i64);
+fn mmap(_symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len) = (ctx.arg(0) as usize, ctx.arg(1) as usize);
+    let (prot, flags) = (ctx.arg(2) as i32, ctx.arg(3) as i32);
+    let (fd, off) = (ctx.arg(4) as i32, ctx.arg(5) as i64);
     let (want_prot, want_flags) = (host_prot(prot), host_flags(flags));
 
     // SAFETY: the guest's own request, with executable permission removed. The
     // address and length are the guest's to choose; the kernel judges both.
-    let p = unsafe {
+    let map = || unsafe {
         libc::mmap(
             addr as *mut libc::c_void,
             len,
@@ -200,6 +200,16 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
             darwin::vmmap::map_fd(flags, fd),
             off,
         )
+    };
+    // Only a fixed mapping can replace an arena the code cache reads.
+    let p = match flags & darwin::vmmap::darwin::MAP_FIXED {
+        _ if darwin::vmmap::wants_superpages(flags, fd) => {
+            darwin::vmmap::map_superpages(addr as *mut libc::c_void, len, want_prot, flags, fd)
+        }
+        0 => map(),
+        _ => darwin::vmmap::changing(addr as u64, len as u64, Some(want_prot), map, |&p| {
+            p != libc::MAP_FAILED
+        }),
     };
 
     // The guest said it means to execute these bytes; see [`ARENAS`].
@@ -218,7 +228,7 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
             outcome(p as isize)
         );
     }
-    ctx.rax = p as u64;
+    ctx.set_ret(p as u64);
     Ok(())
 }
 
@@ -226,14 +236,25 @@ fn mmap(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) ->
 /// cache's books: an executable range is an arena, and whatever guard the cache
 /// held on these pages was just replaced. Answers `mprotect`'s return value.
 ///
-/// Async-signal-safe once [`crate::smc::warm`] has run, but for the rare
+/// Async-signal-safe once [`crate::smc::warm`] has run, but for a trampoline's
+/// first [opening](crate::trampoline::open), which takes locks, and the rare
 /// allocation of another chunk of arena slots: `darwin`'s service handler
 /// calls it for `vm_protect` from another task.
 fn protect(addr: usize, len: usize, prot: i32) -> i32 {
     let want_prot = host_prot(prot);
 
+    if crate::trampoline::contains(addr as u64) {
+        if prot & libc::PROT_WRITE != 0 {
+            crate::trampoline::open(addr as u64, len as u64);
+        }
+        return 0;
+    }
+
     // SAFETY: the guest's own request, with executable permission removed.
-    let rc = unsafe { libc::mprotect(addr as *mut libc::c_void, len, want_prot) };
+    let change = || unsafe { libc::mprotect(addr as *mut libc::c_void, len, want_prot) };
+    let rc = darwin::vmmap::changing(addr as u64, len as u64, Some(want_prot), change, |&rc| {
+        rc == 0
+    });
 
     if prot & libc::PROT_EXEC != 0 && rc == 0 {
         arenas::push(addr as u64, len as u64);
@@ -254,14 +275,14 @@ pub(crate) unsafe fn protect_hook(address: u64, len: u64, prot: i32) -> i32 {
     match protect(address as usize, len as usize, prot) {
         0 => 0,
         _ => std::io::Error::last_os_error()
-            .raw_os_error()
+            .errno()
             .unwrap_or(libc::EINVAL),
     }
 }
 
 /// `int mprotect(void *addr, size_t len, int prot)`
-fn mprotect(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory) -> Result<()> {
-    let (addr, len, prot) = (ctx.rdi as usize, ctx.rsi as usize, ctx.rdx as i32);
+fn mprotect(_symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len, prot) = (ctx.arg(0) as usize, ctx.arg(1) as usize, ctx.arg(2) as i32);
     let want_prot = host_prot(prot);
     let rc = protect(addr, len, prot);
 
@@ -273,7 +294,27 @@ fn mprotect(_symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemory
             outcome(rc as isize)
         );
     }
-    set_int_return(ctx, rc);
+    ctx.set_int_ret(rc);
+    Ok(())
+}
+
+/// `int munmap(void *addr, size_t len)`
+///
+/// Through [`darwin::vmmap::munmap`] on every host, never the host's own: the
+/// code cache may be copying from an arena on another thread, and only that
+/// route waits for the copy and stops the next one. See [`crate::smc`].
+fn munmap(_symbol: &str, ctx: &mut dyn GuestContext, _mem: &mut dyn GuestMemory) -> Result<()> {
+    let (addr, len) = (ctx.arg(0) as usize, ctx.arg(1) as usize);
+    // SAFETY: the guest's own range.
+    let rc = unsafe { darwin::vmmap::munmap(addr as *mut libc::c_void, len) };
+
+    if tracing() {
+        eprintln!(
+            "rosemary: munmap({addr:#x}, {len:#x}) -> {}",
+            outcome(rc as isize)
+        );
+    }
+    ctx.set_int_ret(rc);
     Ok(())
 }
 

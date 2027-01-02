@@ -20,24 +20,34 @@ applicationservices.workspace = true
 coreservices.workspace = true
 audiotoolbox.workspace = true
 sdl3.workspace = true
+coremedia.workspace = true
 corevideo.workspace = true
 iosurface.workspace = true
+coretext.workspace = true
 coreaudio.workspace = true
 contacts.workspace = true
+unavailable.workspace = true
 avfoundation.workspace = true
 security.workspace = true
 gamecontroller.workspace = true
 webkit.workspace = true
+coreanalytics.workspace = true
+coremidi.workspace = true
 forcefeedback.workspace = true
 network.workspace = true
+openal.workspace = true
 opencl.workspace = true
+opengl.workspace = true
 metal.workspace = true
+videotoolbox.workspace = true
+starnix.workspace = true
 gimli.workspace = true
+sha2.workspace = true
 libc.workspace = true
 static_init.workspace = true
 clap = { version = "4", features = ["derive"] }
 iced-x86 = "1"
-microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"] }
+microlift = { git = "https://github.com/microlift/microlift", features = ["disasm", "runtime"], rev = "68d5b376efa38f0d796f3c49c3e25aa88fba5ee9" }
 # `override` feature disabled on macOS for now because it has a bug where it improperly sets `_malloc_fork` info,
 # causing child processes to get their memory allocator corrupted.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -49,3 +59,6 @@ mimalloc = { version = "0.1.52", features = ["override"] }
 [dev-dependencies]
 libc.workspace = true
 darwin.workspace = true
+
+[lints]
+workspace = true

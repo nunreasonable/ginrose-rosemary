@@ -8,6 +8,7 @@ pub mod block;
 pub mod census;
 pub mod class;
 pub mod debug;
+pub mod encoding;
 pub mod imp_block;
 pub mod msg;
 mod nsobject;
@@ -15,6 +16,7 @@ pub mod object;
 pub mod property;
 pub mod protocol;
 pub mod sel;
+pub mod send;
 pub mod shorthand;
 
 use std::sync::Once;
@@ -54,6 +56,7 @@ exports::exports! {
         "objc_disposeClassPair" => api::objc_disposeClassPair,
         "class_getName" => api::class_getName,
         "class_getSuperclass" => api::class_getSuperclass,
+        "class_setSuperclass" => api::class_setSuperclass,
         "class_isMetaClass" => api::class_isMetaClass,
         "class_getInstanceSize" => api::class_getInstanceSize,
         "class_addMethod" => api::class_addMethod,
@@ -67,16 +70,37 @@ exports::exports! {
         "class_addProtocol" => api::class_addProtocol,
         "class_conformsToProtocol" => api::class_conformsToProtocol,
         "class_createInstance" => api::class_createInstance,
+        "class_copyIvarList" => api::class_copyIvarList,
+        "class_copyMethodList" => api::class_copyMethodList,
+        "class_copyProtocolList" => api::class_copyProtocolList,
+        "class_getClassVariable" => api::class_getClassVariable,
+        "class_getVersion" => api::class_getVersion,
+        "class_setVersion" => api::class_setVersion,
+        "class_getIvarLayout" => api::class_getIvarLayout,
+        "class_getWeakIvarLayout" => api::class_getWeakIvarLayout,
+        "class_setIvarLayout" => api::class_setIvarLayout,
+        "class_setWeakIvarLayout" => api::class_setWeakIvarLayout,
+        "class_getImageName" => api::class_getImageName,
+        "objc_copyImageNames" => api::objc_copyImageNames,
+        "objc_copyClassNamesForImage" => api::objc_copyClassNamesForImage,
+        "objc_getClassList" => api::objc_getClassList,
+        "objc_copyClassList" => api::objc_copyClassList,
         "method_getImplementation" => api::method_getImplementation,
         "method_getTypeEncoding" => api::method_getTypeEncoding,
         "method_getName" => api::method_getName,
         "method_setImplementation" => api::method_setImplementation,
         "method_exchangeImplementations" => api::method_exchangeImplementations,
+        "method_getNumberOfArguments" => api::method_getNumberOfArguments,
+        "method_copyReturnType" => api::method_copyReturnType,
+        "method_copyArgumentType" => api::method_copyArgumentType,
+        "method_getReturnType" => api::method_getReturnType,
+        "method_getArgumentType" => api::method_getArgumentType,
         "imp_implementationWithBlock" => imp_block::imp_implementationWithBlock,
         "imp_getBlock" => imp_block::imp_getBlock,
         "imp_removeBlock" => imp_block::imp_removeBlock,
         "ivar_getOffset" => api::ivar_getOffset,
         "ivar_getName" => api::ivar_getName,
+        "ivar_getTypeEncoding" => api::ivar_getTypeEncoding,
         "class_copyPropertyList" => api::class_copyPropertyList,
         "class_getProperty" => api::class_getProperty,
         "class_addProperty" => api::class_addProperty,
@@ -84,6 +108,7 @@ exports::exports! {
         "property_getName" => api::property_getName,
         "property_getAttributes" => api::property_getAttributes,
         "property_copyAttributeList" => api::property_copyAttributeList,
+        "property_copyAttributeValue" => api::property_copyAttributeValue,
         "object_getClass" => api::object_getClass,
         "object_setClass" => api::object_setClass,
         "object_getClassName" => api::object_getClassName,
@@ -91,6 +116,9 @@ exports::exports! {
         "object_getIvar" => api::object_getIvar,
         "object_getInstanceVariable" => api::object_getInstanceVariable,
         "object_setIvar" => api::object_setIvar,
+        "object_setInstanceVariable" => api::object_setInstanceVariable,
+        "object_copy" => api::object_copy,
+        "object_dispose" => api::object_dispose,
         "objc_constructInstance" => api::objc_constructInstance,
         "objc_destructInstance" => api::objc_destructInstance,
         "objc_loadClassref" => api::objc_loadClassref,
@@ -101,15 +129,30 @@ exports::exports! {
         "protocol_addProtocol" => api::protocol_addProtocol,
         "protocol_addMethodDescription" => api::protocol_addMethodDescription,
         "protocol_getMethodDescription" => api::protocol_getMethodDescription,
+        "protocol_copyMethodDescriptionList" => api::protocol_copyMethodDescriptionList,
+        "protocol_conformsToProtocol" => api::protocol_conformsToProtocol,
+        "protocol_isEqual" => api::protocol_isEqual,
+        "protocol_copyProtocolList" => api::protocol_copyProtocolList,
+        "objc_copyProtocolList" => api::objc_copyProtocolList,
+        "protocol_addProperty" => api::protocol_addProperty,
+        "protocol_getProperty" => api::protocol_getProperty,
+        "protocol_copyPropertyList" => api::protocol_copyPropertyList,
         "objc_retain" => api::objc_retain,
         "objc_release" => api::objc_release,
         "objc_autorelease" => api::objc_autorelease,
+        "_objc_rootAutorelease" => api::_objc_rootAutorelease,
+        "objc_setHook_getClass" => api::objc_setHook_getClass,
+        "objc_setHook_getImageName" => api::objc_setHook_getImageName,
+        "objc_setHook_lazyClassNamer" => api::objc_setHook_lazyClassNamer,
+        "_objc_realizeClassFromSwift" => api::_objc_realizeClassFromSwift,
+        "objc_readClassPair" => api::objc_readClassPair,
         "objc_autoreleasePoolPush" => api::objc_autoreleasePoolPush,
         "objc_autoreleasePoolPop" => api::objc_autoreleasePoolPop,
         "objc_autoreleaseReturnValue" => api::objc_autoreleaseReturnValue,
         "objc_retainAutorelease" => api::objc_retainAutorelease,
         "objc_retainAutoreleaseReturnValue" => api::objc_retainAutoreleaseReturnValue,
         "objc_retainAutoreleasedReturnValue" => api::objc_retainAutoreleasedReturnValue,
+        "objc_claimAutoreleasedReturnValue" => api::objc_claimAutoreleasedReturnValue,
         "objc_unsafeClaimAutoreleasedReturnValue" => api::objc_unsafeClaimAutoreleasedReturnValue,
         "objc_storeStrong" => api::objc_storeStrong,
         "objc_initWeak" => api::objc_initWeak,
@@ -123,6 +166,7 @@ exports::exports! {
         "objc_sync_exit" => api::objc_sync_exit,
         "objc_setAssociatedObject" => api::objc_setAssociatedObject,
         "objc_getAssociatedObject" => api::objc_getAssociatedObject,
+        "objc_removeAssociatedObjects" => api::objc_removeAssociatedObjects,
         "objc_alloc" => shorthand::objc_alloc,
         "objc_allocWithZone" => shorthand::objc_allocWithZone,
         "objc_alloc_init" => shorthand::objc_alloc_init,
@@ -138,8 +182,11 @@ exports::exports! {
         "objc_setProperty_atomic_copy" => shorthand::objc_setProperty_atomic_copy,
         "objc_setProperty_nonatomic_copy" => shorthand::objc_setProperty_nonatomic_copy,
         "objc_copyStruct" => shorthand::objc_copyStruct,
+        "objc_copyCppObjectAtomic" => shorthand::objc_copyCppObjectAtomic,
+        "objc_setExceptionPreprocessor" => shorthand::objc_setExceptionPreprocessor,
         "objc_retainBlock" => shorthand::objc_retainBlock,
         "objc_enumerationMutation" => shorthand::objc_enumerationMutation,
+        "objc_setEnumerationMutationHandler" => shorthand::objc_setEnumerationMutationHandler,
         "objc_terminate" => shorthand::objc_terminate,
         "objc_msgSend" => msg::entry() as usize as u64,
         "objc_msgSendSuper" => msg::entry_super() as usize as u64,
@@ -188,10 +235,33 @@ static EMPTY_CACHE: ObjcCache = ObjcCache {
     buckets: [0],
 };
 
-/// The classes this crate owns, as opposed to a framework's.
-///
-/// One, and it is the one the system's libobjc owns too.
-pub const ROOT_CLASSES: &[&str] = &["NSObject"];
+/// The classes this crate owns, as opposed to a framework's: the ones the
+/// system's libobjc owns too.
+pub const ROOT_CLASSES: &[&str] = &["NSObject", "Protocol"];
+
+/// The hooks each `objc_setHook_*` chain starts with, by the private name a
+/// guest that is handed one as the hook it replaced calls it through. Two may
+/// share an address, folded as identical code; their signatures agree.
+pub fn default_hooks() -> [(&'static str, u64); 4] {
+    [
+        (
+            "rosemary_objc_default_exception_preprocessor",
+            shorthand::DEFAULT_EXCEPTION_PREPROCESSOR as *const () as u64,
+        ),
+        (
+            "rosemary_objc_default_getClass_hook",
+            api::DEFAULT_GET_CLASS_HOOK as *const () as u64,
+        ),
+        (
+            "rosemary_objc_default_getImageName_hook",
+            api::DEFAULT_GET_IMAGE_NAME_HOOK as *const () as u64,
+        ),
+        (
+            "rosemary_objc_default_lazyClassNamer_hook",
+            api::DEFAULT_LAZY_CLASS_NAMER_HOOK as *const () as u64,
+        ),
+    ]
+}
 
 /// The class objects this runtime exports as *data*.
 ///

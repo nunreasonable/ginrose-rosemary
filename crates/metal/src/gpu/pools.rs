@@ -29,6 +29,41 @@ impl Gpu {
         }
     }
 
+    /// A pool of `OCCLUSION_QUERIES` occlusion queries, every one reset.
+    pub fn acquire_occlusion_pool(&self) -> Result<vk::QueryPool, String> {
+        if !self.host_query_reset {
+            return Err("occlusion queries need hostQueryReset, which this device lacks".into());
+        }
+        let recycled = self.occlusion_pools.lock().expect("occlusion pools").pop();
+        let pool = match recycled {
+            Some(pool) => pool,
+            None => {
+                let info = vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::OCCLUSION)
+                    .query_count(OCCLUSION_QUERIES);
+                // SAFETY: a well-formed create info on this live device.
+                unsafe { self.device.create_query_pool(&info, None) }
+                    .map_err(|error| format!("vkCreateQueryPool failed with {error:?}"))?
+            }
+        };
+        // SAFETY: the pool is fresh or its last submission has retired, so no
+        // pending work uses it; the feature was enabled with the device.
+        unsafe { self.device.reset_query_pool(pool, 0, OCCLUSION_QUERIES) };
+        Ok(pool)
+    }
+
+    /// Hand back an occlusion query pool no pending submission still uses.
+    pub fn release_occlusion_pool(&self, pool: vk::QueryPool) {
+        let mut pools = self.occlusion_pools.lock().expect("occlusion pools");
+        if pools.len() < RECYCLED {
+            pools.push(pool);
+            return;
+        }
+        drop(pools);
+        // SAFETY: nothing pending uses it.
+        unsafe { self.device.destroy_query_pool(pool, None) };
+    }
+
     /// A command buffer ready to begin, recycled where one has retired.
     pub fn acquire_context(&self) -> Result<CommandContext, String> {
         let mut used = self
@@ -115,7 +150,7 @@ impl Gpu {
                 .reset_command_pool(context.pool, vk::CommandPoolResetFlags::empty())
         };
         let mut contexts = self.contexts.lock().expect("command contexts");
-        if reset.is_ok() && contexts.len() < RECYCLED {
+        if reset.is_ok() && contexts.len() < self.context_budget.recycled_contexts() {
             contexts.push(context);
             return;
         }
@@ -210,6 +245,12 @@ impl Gpu {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(CAPACITY * 2),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                .descriptor_count(CAPACITY),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                .descriptor_count(CAPACITY),
         ];
         let info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(CAPACITY)
@@ -237,18 +278,82 @@ impl Gpu {
     }
 
     /// A host-visible buffer of [`UPLOAD_CHUNK`] bytes for small copies.
+    ///
+    /// Not zeroed: a descriptor or copy only ever covers bytes an upload
+    /// wrote, and a recycled chunk holds earlier uploads anyway.
     pub fn acquire_upload_chunk(&self) -> Result<GpuBuffer, String> {
-        if let Some(chunk) = self.upload_chunks.lock().expect("upload chunks").pop() {
+        if let Some((chunk, _)) = self.upload_chunks.lock().expect("upload chunks").pop() {
             return Ok(chunk);
         }
-        self.create_buffer(UPLOAD_CHUNK)
+        self.create_staging_buffer(UPLOAD_CHUNK)
+    }
+
+    /// A host-visible buffer of at least `length` bytes whose contents the
+    /// caller overwrites, recycled rather than made per transfer: streaming
+    /// textures in would otherwise create and free a buffer for each.
+    pub fn acquire_staging_buffer(&self, length: u64) -> Result<GpuBuffer, String> {
+        let mut pool = self.staging_buffers.lock().expect("staging buffers");
+        let idle = take_idle_staging(&mut pool, std::time::Instant::now());
+        let fit = (0..pool.len())
+            .filter(|at| pool[*at].0.length >= length)
+            .min_by_key(|at| pool[*at].0.length);
+        let found = fit.map(|at| pool.swap_remove(at).0);
+        drop(pool);
+        idle.into_iter()
+            .for_each(|buffer| self.destroy_buffer(buffer));
+        match found {
+            Some(buffer) => Ok(buffer),
+            None => self.create_staging_buffer(length),
+        }
+    }
+
+    /// Hand back a staging buffer no pending submission still uses.
+    pub fn release_staging_buffer(&self, buffer: GpuBuffer) {
+        let now = std::time::Instant::now();
+        let mut pool = self.staging_buffers.lock().expect("staging buffers");
+        let mut idle = take_idle_staging(&mut pool, now);
+        let held: u64 = pool.iter().map(|(buffer, _)| buffer.length).sum();
+        if held + buffer.length <= STAGING_POOL_BYTES {
+            pool.push((buffer, now));
+        } else {
+            idle.push(buffer);
+        }
+        drop(pool);
+        idle.into_iter()
+            .for_each(|buffer| self.destroy_buffer(buffer));
+    }
+
+    /// Free the pooled staging buffers and upload chunks left unused for
+    /// [`STAGING_IDLE`], at most once per [`STAGING_TRIM_INTERVAL`].
+    pub(super) fn trim_staging_buffers(&self) {
+        let now = std::time::Instant::now();
+        {
+            // Another thread holding it is trimming already.
+            let Ok(mut due) = self.staging_trim_due.try_lock() else {
+                return;
+            };
+            if now < *due {
+                return;
+            }
+            *due = now + STAGING_TRIM_INTERVAL;
+        }
+        let mut idle = take_idle_staging(
+            &mut self.staging_buffers.lock().expect("staging buffers"),
+            now,
+        );
+        idle.extend(take_idle_staging(
+            &mut self.upload_chunks.lock().expect("upload chunks"),
+            now,
+        ));
+        idle.into_iter()
+            .for_each(|buffer| self.destroy_buffer(buffer));
     }
 
     /// Hand back an upload chunk no pending submission still reads.
     pub fn release_upload_chunk(&self, chunk: GpuBuffer) {
         let mut chunks = self.upload_chunks.lock().expect("upload chunks");
-        if chunks.len() < RECYCLED / 2 {
-            chunks.push(chunk);
+        if chunks.len() < self.context_budget.recycled_upload_chunks() {
+            chunks.push((chunk, std::time::Instant::now()));
             return;
         }
         drop(chunks);
@@ -262,4 +367,21 @@ impl Gpu {
     pub fn timestamp_valid_bits(&self) -> u32 {
         self.timestamp_valid_bits
     }
+}
+
+/// Take out the pooled staging buffers unused for longer than [`STAGING_IDLE`]
+/// at `now`.
+fn take_idle_staging(
+    pool: &mut Vec<(GpuBuffer, std::time::Instant)>,
+    now: std::time::Instant,
+) -> Vec<GpuBuffer> {
+    let mut idle = Vec::new();
+    let mut at = 0;
+    while at < pool.len() {
+        match now.saturating_duration_since(pool[at].1) > STAGING_IDLE {
+            true => idle.push(pool.swap_remove(at).0),
+            false => at += 1,
+        }
+    }
+    idle
 }

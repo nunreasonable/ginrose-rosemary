@@ -311,19 +311,75 @@ pub mod cf {
             return std::ptr::null_mut();
         }
         // SAFETY: `objc_msgSend`, called as `-localizedDescription` is.
-        let description = unsafe {
-            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            send(err, objc::sel::get("localizedDescription"))
-        };
+        let description =
+            unsafe { objc::msg_send!(err, objc::sel::get("localizedDescription"); Id) };
         match description.is_null() {
             true => description,
             false => objc::arc::retain(description),
         }
     }
 
+    /// `CFIndex CFErrorGetCode(CFErrorRef)`: CFIndex is a signed pointer-width
+    /// integer. CFError and NSError are toll-free bridged, so use `-code` to
+    /// retrieve the error's actual domain-specific value without truncation.
+    unsafe extern "C" fn CFErrorGetCode(err: Id) -> isize {
+        if err.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller's live CFError handle responds to -code and
+        // Objective-C NSInteger has the same width/sign as CFIndex.
+        unsafe {
+            let msg: unsafe extern "C" fn(Id, Sel) -> isize =
+                std::mem::transmute(objc::msg::entry());
+            msg(err, objc::sel::get("code"))
+        }
+    }
+
+    /// `CFErrorDomain CFErrorGetDomain(CFErrorRef)`, not retained.
+    unsafe extern "C" fn CFErrorGetDomain(err: Id) -> Id {
+        if err.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `-domain`, sent so that a subclass's own is the one read.
+        unsafe { objc::msg_send!(err, objc::sel::get("domain"); Id) }
+    }
+
+    /// `CFDictionaryRef CFErrorCopyUserInfo(CFErrorRef)`: never null.
+    unsafe extern "C" fn CFErrorCopyUserInfo(err: Id) -> Id {
+        if err.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `-userInfo`, as above.
+        objc::arc::retain(unsafe { objc::msg_send!(err, objc::sel::get("userInfo"); Id) })
+    }
+
+    /// `CFTypeID CFErrorGetTypeID(void)`
+    unsafe extern "C" fn CFErrorGetTypeID() -> corefoundation::base::CFTypeID {
+        let class = objc::class::lookup(c"NSError").expect("registered at start");
+        corefoundation::base::type_id_of(class)
+    }
+
     exports::exports! {
         functions {
+            "CFErrorGetDomain" => CFErrorGetDomain,
+            "CFErrorCopyUserInfo" => CFErrorCopyUserInfo,
+            "CFErrorGetTypeID" => CFErrorGetTypeID,
             "CFErrorCopyDescription" => CFErrorCopyDescription,
+            "CFErrorGetCode" => CFErrorGetCode,
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cf_error_get_code_preserves_signed_cfindex() {
+        crate::bootstrap();
+        let error_code: i64 = -0x1_0000_0001;
+        let error = super::create("NSOSStatusErrorDomain", error_code, "test", &[]);
+        assert!(!error.is_null());
+        // SAFETY: the error above is an owned Foundation NSError handle.
+        unsafe {
+            assert_eq!(CFErrorGetCode(error), error_code as isize);
+            objc::arc::release(error);
         }
     }
 }
@@ -335,6 +391,7 @@ pub(crate) fn install() {
         "code" => code, c"q16@0:8";
         "localizedDescription" => localized_description, c"@16@0:8";
         "description" => localized_description, c"@16@0:8";
+        "debugDescription" => localized_description, c"@16@0:8";
         "userInfo" => user_info, c"@16@0:8";
         "localizedFailureReason" => localized_failure_reason, c"@16@0:8";
         "localizedRecoverySuggestion" => localized_recovery_suggestion, c"@16@0:8";

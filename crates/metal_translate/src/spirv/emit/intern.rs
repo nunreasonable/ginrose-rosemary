@@ -84,14 +84,7 @@ impl Emitter {
                 Operand::Composite { .. } => self.composite_constant(element),
                 Operand::Integer { ty, value } => self.constant(ty, *value),
                 Operand::Float { ty, bits } => self.constant(ty, *bits),
-                Operand::Bool(value) => {
-                    let ty = self.type_id(&Type::Bool)?;
-                    Ok(if *value {
-                        self.builder.constant_true(ty)
-                    } else {
-                        self.builder.constant_false(ty)
-                    })
-                }
+                Operand::Bool(value) => self.boolean(*value),
                 Operand::Undef(ty) => self.undef(ty),
                 Operand::Global { .. } => {
                     Err(emission("a global variable is not a constant element"))
@@ -111,7 +104,7 @@ impl Emitter {
         }
         let ty_id = self.type_id(ty)?;
         let id = match ty {
-            Type::Int { bits: 1..=32, .. } | Type::Float { bits: 32 } => {
+            Type::Int { bits: 1..=32, .. } | Type::Float { bits: 16 | 32 } => {
                 self.builder.constant_bit32(ty_id, value as u32)
             }
             Type::Int { bits: 33..=64, .. } => self.builder.constant_bit64(ty_id, value),
@@ -126,14 +119,7 @@ impl Emitter {
         match operand {
             Operand::Integer { ty, value } => self.constant(ty, *value),
             Operand::Float { ty, bits } => self.constant(ty, *bits),
-            Operand::Bool(value) => {
-                let ty = self.type_id(&Type::Bool)?;
-                Ok(if *value {
-                    self.builder.constant_true(ty)
-                } else {
-                    self.builder.constant_false(ty)
-                })
-            }
+            Operand::Bool(value) => self.boolean(*value),
             Operand::Composite { ty, elements } => {
                 if let Some(id) = self.unlaid_composites.get(operand) {
                     return Ok(*id);
@@ -251,6 +237,7 @@ impl Emitter {
                     TextureDimension::D2 => Dim::Dim2D,
                     TextureDimension::D3 => Dim::Dim3D,
                     TextureDimension::Cube => Dim::DimCube,
+                    TextureDimension::Buffer => Dim::DimBuffer,
                 };
                 // `Sampled` distinguishes an image a sampler or a fetch reads
                 // from a storage image; only a texture a shader writes is the
@@ -258,6 +245,14 @@ impl Emitter {
                 let sampled = if texture.sampled_image() { 1 } else { 2 };
                 if texture.dimension == TextureDimension::D1 && sampled == 2 {
                     self.capability(Capability::Image1D)?;
+                }
+                // A uniform texel buffer is a sampled one, a storage texel
+                // buffer an image.
+                if texture.dimension == TextureDimension::Buffer {
+                    self.capability(match sampled {
+                        1 => Capability::SampledBuffer,
+                        _ => Capability::ImageBuffer,
+                    })?;
                 }
                 if texture.multisampled && sampled == 2 {
                     self.capability(Capability::StorageImageMultisample)?;

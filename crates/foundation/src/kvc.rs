@@ -9,7 +9,7 @@ use crate::geometry::{NSPoint, NSRange, NSRect, NSSize};
 
 /// The argument or return shapes an accessor may have here.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Shape {
+pub(crate) enum Shape {
     Object,
     Bool,
     /// A signed or unsigned integer, with its width in bytes.
@@ -24,7 +24,7 @@ enum Shape {
 
 impl Shape {
     /// The shape a type encoding names, or `None` for one not handled here.
-    fn of(encoding: &[u8]) -> Option<Shape> {
+    pub(crate) fn of(encoding: &[u8]) -> Option<Shape> {
         Some(match encoding.first()? {
             b'@' | b'#' => Shape::Object,
             b'B' => Shape::Bool,
@@ -81,7 +81,7 @@ fn type_length(encoding: &[u8]) -> usize {
 /// frame offsets that follow each.
 ///
 /// `v48@0:8{CGRect=...}16` becomes `["v", "@", ":", "{CGRect=...}"]`.
-fn parts(encoding: &CStr) -> Vec<Vec<u8>> {
+pub(crate) fn parts(encoding: &CStr) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut rest = encoding.to_bytes();
     while !rest.is_empty() {
@@ -101,7 +101,7 @@ fn parts(encoding: &CStr) -> Vec<Vec<u8>> {
 }
 
 /// `bounds` as `setBounds:`.
-fn setter_name(key: &str) -> String {
+pub(crate) fn setter_name(key: &str) -> String {
     let mut chars = key.chars();
     match chars.next() {
         Some(first) => format!("set{}{}:", first.to_uppercase(), chars.as_str()),
@@ -273,6 +273,9 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key: 
                     .map_or(String::new(), |p| String::from_utf8_lossy(p).into_owned())
             );
         };
+        if value.is_null() && shape != Shape::Object {
+            return send_key(receiver, "setNilValueForKey:", key);
+        }
         // SAFETY: the value is an object this runtime allocated, or nil.
         let Some(bytes) = (unsafe { unbox_value(shape, value) }) else {
             objc::fail!(
@@ -287,12 +290,22 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key: 
         return;
     }
 
-    // Then the ivar, which is what Apple falls back to.
+    // Then the ivar, which is what Apple falls back to, and then the class's
+    // own answer for a key it does not have.
     let Some(ivar) = ivar_for(class, key) else {
-        objc::fail!(
-            "-[{} setValue:forKey:@\"{key}\"]: no setter and no ivar of that name",
-            class.name_str()
-        );
+        let key = crate::string::from_str(key);
+        // SAFETY: `void (id, SEL, id, NSString *)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+            f(
+                receiver,
+                objc::sel::get("setValue:forUndefinedKey:"),
+                value,
+                key,
+            );
+        }
+        objc::arc::release(key);
+        return;
     };
     let Some(shape) = Shape::of(ivar.types().to_bytes()) else {
         objc::fail!(
@@ -301,6 +314,9 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key: 
             ivar.types().to_string_lossy()
         );
     };
+    if value.is_null() && shape != Shape::Object {
+        return send_key(receiver, "setNilValueForKey:", key);
+    }
     // SAFETY: a live object and a value of the ivar's own type.
     let Some(bytes) = (unsafe { unbox_value(shape, value) }) else {
         objc::fail!(
@@ -308,6 +324,12 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key: 
             class.name_str()
         );
     };
+    // A setter announces its own change once KVO has wrapped it; a store
+    // straight into the ivar has to be announced here.
+    let announce = crate::kvo::is_watched(receiver) && automatically_notifies(class, key);
+    if announce {
+        send_key(receiver, "willChangeValueForKey:", key);
+    }
     // SAFETY: the ivar is inside the allocation and is `bytes.len()` wide.
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -316,6 +338,113 @@ unsafe extern "C" fn set_value_for_key(receiver: Id, _sel: Sel, value: Id, key: 
             bytes.len().min(ivar.size()),
         )
     };
+    if announce {
+        send_key(receiver, "didChangeValueForKey:", key);
+    }
+}
+
+/// Send a `void (id, SEL, NSString *)` message naming `key`.
+fn send_key(receiver: Id, selector: &str, key: &str) {
+    let key = crate::string::from_str(key);
+    // SAFETY: the selectors this is used with are `void (id, SEL, NSString *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get(selector), key);
+        corefoundation::api::CFRelease(key as corefoundation::base::CFTypeRef);
+    }
+}
+
+fn automatically_notifies(class: &'static Class, key: &str) -> bool {
+    let key = crate::string::from_str(key);
+    // SAFETY: `BOOL (Class, SEL, NSString *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 = std::mem::transmute(objc::msg::entry());
+        let answer = f(
+            objc::class::ptr(class) as Id,
+            objc::sel::get("automaticallyNotifiesObserversForKey:"),
+            key,
+        );
+        corefoundation::api::CFRelease(key as corefoundation::base::CFTypeRef);
+        answer != 0
+    }
+}
+
+/// Send `-valueForKey:` with `key`, so an override answers.
+fn send_value_for_key(receiver: Id, key: &[u8]) -> Id {
+    let key = crate::string::from_str(&String::from_utf8_lossy(key));
+    // SAFETY: `id (id, SEL, NSString *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc::msg::entry());
+        let value = f(receiver, objc::sel::get("valueForKey:"), key);
+        corefoundation::api::CFRelease(key as corefoundation::base::CFTypeRef);
+        value
+    }
+}
+
+/// `-valueForKeyPath:`: `-valueForKey:` for each component in turn.
+unsafe extern "C" fn value_for_key_path(receiver: Id, _sel: Sel, path: Id) -> Id {
+    // SAFETY: the path is an `NSString`.
+    let path = unsafe { crate::string::bytes(path) };
+    path.split(|b| *b == b'.')
+        .fold(receiver, |object, key| match object.is_null() {
+            true => object,
+            false => send_value_for_key(object, key),
+        })
+}
+
+/// `-dictionaryWithValuesForKeys:`: `-valueForKey:` for each, `NSNull` for nil.
+unsafe extern "C" fn dictionary_with_values_for_keys(receiver: Id, _sel: Sel, keys: Id) -> Id {
+    use corefoundation::base::CFTypeRef;
+    // SAFETY: an `NSArray` of strings, or nil.
+    let keys = unsafe { crate::collections::elements_of(keys) }.unwrap_or_default();
+    let pairs: Vec<(CFTypeRef, CFTypeRef)> = keys
+        .into_iter()
+        .map(|key| {
+            // SAFETY: the key is an `NSString`.
+            let value = send_value_for_key(receiver, &unsafe { crate::string::bytes(key as Id) });
+            match value.is_null() {
+                true => (key, crate::value::null_object() as CFTypeRef),
+                false => (key, value as CFTypeRef),
+            }
+        })
+        .collect();
+    let dictionary = corefoundation::collections::new_dictionary(
+        &pairs,
+        corefoundation::callbacks::Policy::from_key_callbacks(),
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a dictionary this call just created.
+    unsafe { corefoundation::api::CFAutorelease(dictionary) as Id }
+}
+
+/// `-setValue:forKeyPath:`: `-setValue:forKey:` on what the path's head leads to.
+unsafe extern "C" fn set_value_for_key_path(receiver: Id, _sel: Sel, value: Id, path: Id) {
+    // SAFETY: the path is an `NSString`.
+    let path = unsafe { crate::string::bytes(path) };
+    let (head, last) = match path.iter().rposition(|b| *b == b'.') {
+        Some(dot) => (&path[..dot], &path[dot + 1..]),
+        None => (&path[..0], &path[..]),
+    };
+    let target = match head.is_empty() {
+        true => receiver,
+        false => head
+            .split(|b| *b == b'.')
+            .fold(receiver, |object, key| match object.is_null() {
+                true => object,
+                false => send_value_for_key(object, key),
+            }),
+    };
+    if target.is_null() {
+        return;
+    }
+    let key = crate::string::from_str(&String::from_utf8_lossy(last));
+    // SAFETY: `void (id, SEL, id, NSString *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+        f(target, objc::sel::get("setValue:forKey:"), value, key);
+        corefoundation::api::CFRelease(key as corefoundation::base::CFTypeRef);
+    }
 }
 
 unsafe extern "C" fn value_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
@@ -361,10 +490,14 @@ unsafe extern "C" fn value_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
     }
 
     let Some(ivar) = ivar_for(class, key) else {
-        objc::fail!(
-            "-[{} valueForKey:@\"{key}\"]: no getter and no ivar of that name",
-            class.name_str()
-        );
+        // Autoreleased: the answer may be the key itself.
+        let key = objc::arc::autorelease(crate::string::from_str(key));
+        // SAFETY: `id (id, SEL, NSString *)`.
+        return unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get("valueForUndefinedKey:"), key)
+        };
     };
     let Some(shape) = Shape::of(ivar.types().to_bytes()) else {
         objc::fail!(
@@ -382,6 +515,64 @@ unsafe extern "C" fn value_for_key(receiver: Id, _sel: Sel, key: Id) -> Id {
     }
 }
 
+/// `-valueForUndefinedKey:`, which a class overrides to answer keys it has
+/// no accessor or ivar for, as PyObjC's classes do with Python attributes.
+///
+/// FIXME (ACCURACY): Apple raises `NSUndefinedKeyException`; this runtime
+/// cannot raise from here, so it stops.
+unsafe extern "C" fn value_for_undefined_key(receiver: Id, _sel: Sel, key: Id) -> Id {
+    // SAFETY: a live object, and the key is an `NSString`.
+    let (class, key) = unsafe { (objc::object::class_of(receiver), crate::string::bytes(key)) };
+    objc::fail!(
+        "-[{} valueForKey:@\"{}\"]: no getter and no ivar of that name",
+        class.map_or("nil", |c| c.name_str()),
+        String::from_utf8_lossy(&key)
+    );
+}
+
+/// `-setValue:forUndefinedKey:`; see [`value_for_undefined_key`].
+unsafe extern "C" fn set_value_for_undefined_key(receiver: Id, _sel: Sel, _value: Id, key: Id) {
+    // SAFETY: a live object, and the key is an `NSString`.
+    let (class, key) = unsafe { (objc::object::class_of(receiver), crate::string::bytes(key)) };
+    objc::fail!(
+        "-[{} setValue:forKey:@\"{}\"]: no setter and no ivar of that name",
+        class.map_or("nil", |c| c.name_str()),
+        String::from_utf8_lossy(&key)
+    );
+}
+
+/// `-setNilValueForKey:`, which Apple makes an exception: nil is no scalar.
+unsafe extern "C" fn set_nil_value_for_key(receiver: Id, _sel: Sel, key: Id) {
+    // SAFETY: a live object, and the key is an `NSString`.
+    let (class, key) = unsafe { (objc::object::class_of(receiver), crate::string::bytes(key)) };
+    objc::fail!(
+        "-[{} setNilValueForKey:]: could not set nil as the value for the key {}",
+        class.map_or("nil", |c| c.name_str()),
+        String::from_utf8_lossy(&key)
+    );
+}
+
+/// Whether setting nil for `key` on an object of `class` would reach
+/// `-setNilValueForKey:` - a scalar key - and the class has not overridden
+/// that to make it mean something.
+pub fn rejects_nil(class: &'static Class, key: &str) -> bool {
+    let shape = match class.method(objc::sel::get(&setter_name(key))) {
+        // SAFETY: a method's type encoding is a NUL-terminated string the
+        // runtime owns.
+        Some(method) => parts(unsafe { CStr::from_ptr(method.types()) })
+            .get(3)
+            .and_then(|p| Shape::of(p)),
+        None => ivar_for(class, key).and_then(|i| Shape::of(i.types().to_bytes())),
+    };
+    if shape.is_none_or(|s| s == Shape::Object) {
+        return false;
+    }
+    let nsobject = objc::class::lookup(c"NSObject").expect("NSObject");
+    let handler = objc::sel::get("setNilValueForKey:");
+    class.method(handler).map(|m| m.implementation())
+        == nsobject.method(handler).map(|m| m.implementation())
+}
+
 /// Whether `-setValue:forKey:` on an object of `class` would reach anything.
 pub fn accepts(class: &'static Class, key: &str) -> bool {
     if let Some(method) = class.method(objc::sel::get(&setter_name(key))) {
@@ -395,19 +586,100 @@ pub fn accepts(class: &'static Class, key: &str) -> bool {
     ivar_for(class, key).is_some_and(|i| Shape::of(i.types().to_bytes()).is_some())
 }
 
+/// `-setValuesForKeysWithDictionary:`, a null standing for nil.
+unsafe extern "C" fn set_values_for_keys(receiver: Id, _sel: Sel, values: Id) {
+    let null = objc::class::lookup(c"NSNull");
+    // SAFETY: a dictionary or nil.
+    for (key, value) in unsafe { crate::pairs_of(values) }.unwrap_or_default() {
+        // SAFETY: a live value.
+        let is_null =
+            null.is_some_and(|null| unsafe { corefoundation::base::is_kind_of(value, null) });
+        let value = if is_null { std::ptr::null() } else { value };
+        // SAFETY: `void (id, SEL, id, id)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+            f(
+                receiver,
+                objc::sel::get("setValue:forKey:"),
+                value as Id,
+                key as Id,
+            );
+        }
+    }
+}
+
 pub(crate) fn install() {
     let nsobject = objc::class::lookup(c"NSObject").expect("the runtime's own NSObject");
     methods!(nsobject, {
         "setValue:forKey:" => set_value_for_key, c"v32@0:8@16@24";
+        "setValuesForKeysWithDictionary:" => set_values_for_keys, c"v24@0:8@16";
+        "setNilValueForKey:" => set_nil_value_for_key, c"v24@0:8@16";
         "valueForKey:" => value_for_key, c"@24@0:8@16";
-        "setValue:forKeyPath:" => set_value_for_key, c"v32@0:8@16@24";
-        "valueForKeyPath:" => value_for_key, c"@24@0:8@16"
+        "valueForUndefinedKey:" => value_for_undefined_key, c"@24@0:8@16";
+        "setValue:forUndefinedKey:" => set_value_for_undefined_key, c"v32@0:8@16@24";
+        "setValue:forKeyPath:" => set_value_for_key_path, c"v32@0:8@16@24";
+        "valueForKeyPath:" => value_for_key_path, c"@24@0:8@16";
+        "dictionaryWithValuesForKeys:" => dictionary_with_values_for_keys, c"@24@0:8@16"
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" fn answer_undefined(_receiver: Id, _sel: Sel, key: Id) -> Id {
+        key
+    }
+
+    /// A key with no accessor or ivar is the class's own to answer.
+    #[test]
+    fn an_unknown_key_asks_value_for_undefined_key() {
+        crate::bootstrap();
+        let class = corefoundation::base::register(c"RosemaryKvcUndefined", None, 8, false);
+        class.replace_method(
+            objc::sel::get("valueForUndefinedKey:"),
+            answer_undefined as *const std::ffi::c_void,
+            c"@24@0:8@16",
+        );
+        let object = objc::object::create_instance(class, 0);
+        let key = crate::string::from_str("profile");
+        // SAFETY: a live object and an `NSString`.
+        let value = unsafe { value_for_key(object, objc::sel::get("valueForKey:"), key) };
+        // SAFETY: the string `answer_undefined` handed back.
+        assert_eq!(unsafe { crate::string::bytes(value) }, b"profile");
+        objc::arc::release(key);
+        objc::arc::release(object);
+    }
+
+    #[test]
+    fn values_for_keys_hold_null_where_there_is_none() {
+        use corefoundation::base::CFTypeRef;
+        crate::bootstrap();
+        let policy = corefoundation::callbacks::Policy::from_type_callbacks;
+        let [held, missing, value] = ["held", "missing", "value"].map(crate::string::from_str);
+        let source = corefoundation::collections::new_dictionary(
+            &[(held as CFTypeRef, value as CFTypeRef)],
+            corefoundation::callbacks::Policy::from_key_callbacks(),
+            policy(),
+            false,
+        );
+        let keys = corefoundation::collections::new_array(
+            &[held as CFTypeRef, missing as CFTypeRef],
+            policy(),
+            false,
+        );
+        // SAFETY: a dictionary and an array of strings this test made.
+        unsafe {
+            let values = dictionary_with_values_for_keys(
+                source as Id,
+                objc::sel::get("dictionaryWithValuesForKeys:"),
+                keys as Id,
+            ) as CFTypeRef;
+            let get = |key: Id| corefoundation::api::CFDictionaryGetValue(values, key as CFTypeRef);
+            assert_eq!(get(held) as Id, value);
+            assert_eq!(get(missing) as Id, crate::value::null_object());
+        }
+    }
 
     #[test]
     fn a_method_encoding_splits_into_its_types() {

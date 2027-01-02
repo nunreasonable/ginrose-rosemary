@@ -57,19 +57,26 @@ int main(int argc, char **argv) {
     CHECK(dlsym(framework, "CGLFlushDrawable") == (void *)CGLFlushDrawable);
     CHECK(dlsym(framework, "gluOrtho2D") == (void *)gluOrtho2D);
     CHECK(dlsym(framework, "glGetString") == (void *)glGetString);
-    CHECK(dlsym(framework, "CGLChoosePixelFormat") == NULL);
-    CHECK(dlsym(RTLD_DEFAULT, "CGLChoosePixelFormat") == NULL);
-    CHECK(dlsym(framework, "gluPerspective") == NULL);
-    CHECK(dlsym(RTLD_DEFAULT, "gluPerspective") == NULL);
-    // A real host handle must obey the same fallback policy.
+    CHECK(dlsym(framework, "CGLChoosePixelFormat") == (void *)CGLChoosePixelFormat);
+    // GLU is the Darwin base's image, which the framework re-exports.
+    CHECK(dlsym(framework, "gluPerspective") == (void *)gluPerspective);
+    CHECK(dlsym(RTLD_DEFAULT, "gluPerspective") == (void *)gluPerspective);
+    CHECK(!strcmp((const char *)gluErrorString(GL_INVALID_ENUM), "invalid enumerant"));
+    // GL 4.3, which a Mac's framework does not export.
+    CHECK(dlsym(framework, "glDispatchCompute") == NULL);
+    CHECK(dlsym(RTLD_DEFAULT, "glDispatchCompute") == NULL);
+    // libSystem does not link OpenGL, so its handle finds none of it.
     void *system = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    CHECK(system && dlsym(system, "CGLChoosePixelFormat") == NULL);
+    CHECK(system && dlsym(system, "glDispatchCompute") == NULL);
+    CHECK(dlsym(system, "CGLChoosePixelFormat") == NULL);
+    CHECK(dlsym(system, "glGetString") == NULL);
     GLint zero = 0, one = 1;
     CHECK(CGLSetParameter(first_handle, kCGLCPSwapInterval, &zero) == kCGLNoError);
     CHECK(CGLSetParameter(second_handle, kCGLCPSwapInterval, &one) == kCGLNoError);
     CHECK(CGLGetCurrentContext() == NULL);
     NSWindow *window = [[NSWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, 64, 64) styleMask:0 backing:2 defer:NO];
+    if (argc > 3 && !strcmp(argv[3], "shown")) [window orderFront:nil];
     [first setView:[window contentView]];
     [first makeCurrentContext];
     CHECK(CGLGetCurrentContext() == first_handle);
@@ -126,6 +133,13 @@ int main(int argc, char **argv) {
         CHECK(compiled && glGetError() == GL_NO_ERROR);
         glDeleteShader(shader);
     } else {
+        // A Mac's legacy profile is GL 2.1, which has no GL_MAJOR_VERSION.
+        CHECK(!strncmp((const char *)glGetString(GL_VERSION), "2.1", 3));
+        CHECK(!strcmp((const char *)glGetString(GL_SHADING_LANGUAGE_VERSION), "1.20"));
+        GLint major = -1;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        CHECK(major == -1 && glGetError() == GL_INVALID_ENUM);
+        CHECK(!strstr((const char *)glGetString(GL_EXTENSIONS), "GL_ARB_direct_state_access"));
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         gluOrtho2D(0, 10, 0, 20);
@@ -199,7 +213,18 @@ fn run(mode: &str, engine: &str) {
     if std::env::var_os("ROSEMARY_GL_TEST_FIXTURE").is_none() && !common::can_build_x86_64() {
         skip!("cannot build Mach-O OpenGL fixture")
     }
+    if cfg!(windows) && !sdl3::available() {
+        skip!("no SDL3.dll")
+    }
     let path = fixture().expect("compile the OpenGL fixture");
+    // GLU is an image of the base, for one architecture.
+    let arch = match engine {
+        "--native" => std::env::consts::ARCH,
+        _ => "x86_64",
+    };
+    let Some(prefix) = common::prefix_with_base(arch) else {
+        skip!("no {arch} Darwin base is cached")
+    };
     let output = common::driver_command()
         .args([
             "run",
@@ -212,9 +237,11 @@ fn run(mode: &str, engine: &str) {
                 "nointerval"
             },
         ])
+        // Wine gives a window that is not shown nothing to draw into.
+        .args(cfg!(windows).then_some("shown"))
         .env("ROSEMARY_OBJC", "builtin")
         .env("ROSEMARY_BUNDLED", "1")
-        .env("ROSEMARY_PREFIX", "off")
+        .env("ROSEMARY_PREFIX", prefix)
         .env("ROSEMARY_LIBC", "builtin")
         .output()
         .unwrap();

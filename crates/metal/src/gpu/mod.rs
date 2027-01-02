@@ -1,27 +1,72 @@
+mod clock;
 mod deferred;
 mod format;
 mod guard;
 mod host;
 mod memory;
+mod pipeline_cache;
+mod placement;
 mod pools;
 mod submit;
 mod trace;
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, Once, OnceLock,
+    atomic::{AtomicBool, AtomicUsize},
+};
 
-use ash::{Device, Instance, vk};
+use ash::{Device, Entry, Instance, vk};
 use static_init::dynamic;
 
 use crate::heap::{Allocation, Heap};
 
 pub(crate) use format::sample_count;
 pub use format::{
-    aspect_of, block_extent, is_srgb, pixel_format, pixel_format_components, shader_aspect,
-    srgb_twin, texel_size,
+    aspect_of, block_extent, is_integer, is_srgb, pixel_format, pixel_format_components,
+    shader_aspect, srgb_twin, texel_size,
 };
+
+/// The Vulkan attachment format which can carry Metal's independently
+/// declared depth and stencil formats in one image.
+pub(crate) fn combined_depth_stencil_format(
+    depth: vk::Format,
+    stencil: vk::Format,
+) -> Option<vk::Format> {
+    use vk::Format as F;
+    match (depth, stencil) {
+        (F::UNDEFINED, F::UNDEFINED) => None,
+        (format, F::UNDEFINED) | (F::UNDEFINED, format) => Some(format),
+        (left, right)
+            if left == right
+                && aspect_of(left)
+                    .contains(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) =>
+        {
+            Some(left)
+        }
+        (F::D16_UNORM | F::D16_UNORM_S8_UINT, stencil)
+            if aspect_of(stencil).contains(vk::ImageAspectFlags::STENCIL) =>
+        {
+            Some(F::D16_UNORM_S8_UINT)
+        }
+        (F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT, stencil)
+            if aspect_of(stencil).contains(vk::ImageAspectFlags::STENCIL) =>
+        {
+            Some(F::D32_SFLOAT_S8_UINT)
+        }
+        (F::X8_D24_UNORM_PACK32 | F::D24_UNORM_S8_UINT, stencil)
+            if aspect_of(stencil).contains(vk::ImageAspectFlags::STENCIL) =>
+        {
+            Some(F::D24_UNORM_S8_UINT)
+        }
+        _ => None,
+    }
+}
 pub(crate) use guard::{Guard, GuardedVec};
 pub use host::HostPages;
+pub use memory::Fill;
+pub use placement::Placement;
+pub use submit::{Batch, Commit, EventSignal};
 use trace::dump_spirv;
 pub use trace::{milestone, trace, trace_once};
 
@@ -42,6 +87,13 @@ struct DeviceCapabilities {
     /// Whether `VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE` is legal, as
     /// the Vulkan 1.2 feature bit rather than the extension.
     sampler_mirror_clamp_to_edge: bool,
+    host_query_reset: bool,
+    timeline_semaphores: bool,
+    /// Whether culling, winding, depth and stencil state may be set per draw,
+    /// as `VK_EXT_extended_dynamic_state` - core in Vulkan 1.3 - allows.
+    extended_dynamic_state: bool,
+    dynamic_rendering: bool,
+    dynamic_raster: bool,
 }
 
 /// What `VK_KHR_depth_stencil_resolve` - core in Vulkan 1.2 - can do on this
@@ -77,10 +129,16 @@ pub struct Gpu {
     /// Vulkan requires external synchronization on a queue, and Metal lets any
     /// thread commit a command buffer.
     queue: Mutex<vk::Queue>,
-    /// Commits hold this across the guest submit and every presentation
-    /// submit attached to it. Queue calls themselves keep using `queue` for
-    /// Vulkan's external-synchronization rule.
-    submission_boundary: Mutex<()>,
+    /// Serialize driver WSI construction with presentation on the same GPU.
+    /// Some ICDs do not tolerate concurrent VkSwapchain/semaphore creation
+    /// and vkQueuePresentKHR for different windows on a shared device.
+    pub(crate) wsi: Mutex<()>,
+    /// Command buffers committed and not yet submitted. Whoever takes the
+    /// queue submits them first, so the queue keeps the order of commits.
+    commits: submit::Commits,
+    /// Submissions on the queue which wait for an event. Work behind one may
+    /// run only once the CPU signals it, after writes it makes past commit.
+    pub(crate) event_waits_in_flight: AtomicUsize,
     /// In-flight work and its completion worker are device-local. Independent
     /// Vulkan devices must never head-of-line block one another.
     pub(crate) submissions: crate::submission::Tracker,
@@ -90,26 +148,76 @@ pub struct Gpu {
     /// The thread drawables are presented on, so presentation never holds
     /// up a commit.
     pub(crate) presenter: crate::present::Presenter,
+    /// The thread encoders' calls are recorded on.
+    pub(crate) recorder: crate::encoder::Recorder,
+    /// VK_ERROR_DEVICE_LOST invalidates the logical device, not one window.
+    pub(crate) lost: AtomicBool,
     memory: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
+    /// Whether the device works in the CPU's memory, as an integrated GPU
+    /// does: Metal's `hasUnifiedMemory`, which decides whether a managed
+    /// buffer needs a copy of its own in device memory.
+    pub(crate) unified_memory: bool,
+    /// Whether an image in memory the driver has only just handed over reads as zeros,
+    /// as Metal promises and Vulkan does not.
+    fresh_images_are_zero: bool,
+    /// Whether the device reports what each memory heap has left
+    /// (`VK_EXT_memory_budget`).
+    memory_budget: bool,
+    pub(crate) max_viewports: u32,
     /// One layout per distinct set of Metal binding indices, so pipelines
     /// sharing a resource shape share a layout.
     layouts: Mutex<DescriptorLayouts>,
-    render_passes: Mutex<HashMap<RenderPassKey, vk::RenderPass>>,
-    /// The pool and fence behind `one_shot`, which runs the small transfers
-    /// and layout transitions Metal performs outside a command buffer.
-    immediate: Mutex<Option<Immediate>>,
+    render_passes: Mutex<crate::hash::FastMap<RenderPassKey, vk::RenderPass>>,
+    pipeline_cache: pipeline_cache::PipelineCache,
+    /// Fence-owned immediate command contexts. Recording or waiting on an
+    /// unrelated window must not hold a global command-pool mutex.
+    immediate: Mutex<ImmediatePool>,
+    immediate_ready: Condvar,
+    #[cfg(test)]
+    fail_immediate_wait_after_submit: AtomicBool,
     /// The blocks Metal buffers are cut out of, made on first use because the
     /// memory type depends on what a buffer's requirements admit.
     buffers: OnceLock<Heap>,
     /// The blocks `MTLStorageModePrivate` buffers are cut out of: device
     /// memory, never mapped.
     private_buffers: OnceLock<Heap>,
+    /// The blocks ordinary textures are cut out of, one heap per memory
+    /// type: textures disagree on which types admit them, and none is
+    /// linear, so none needs `bufferImageGranularity` from a neighbour.
+    private_images: [OnceLock<Heap>; vk::MAX_MEMORY_TYPES],
+    /// Zeros a reused heap range is copied from where a texture cannot be
+    /// cleared: see `Gpu::zero_image`. Never written after it is made.
+    zeros: OnceLock<vk::Buffer>,
     /// Two-timestamp query pools, one per command buffer in flight, kept for
     /// reuse by command-buffer timing and the optional statistics.
     timestamp_pools: Mutex<Vec<vk::QueryPool>>,
     timestamp_period: f32,
     timestamp_valid_bits: u32,
+    /// Samples the device clock against the host's, where the device can.
+    calibration: Option<clock::Calibration>,
+    /// Occlusion query pools whose submission has retired.
+    occlusion_pools: Mutex<Vec<vk::QueryPool>>,
+    /// Whether an occlusion query can count samples rather than only say
+    /// whether any passed.
+    pub(crate) occlusion_precise: bool,
+    /// Whether a pipeline can force coverage-written alpha to one.
+    pub(crate) alpha_to_one: bool,
+    /// Whether culling, winding, depth and stencil state and the topology
+    /// within its class are set per draw, as Vulkan 1.3 can, rather than
+    /// compiled into one pipeline per combination.
+    pub(crate) dynamic_render_state: bool,
+    /// Whether a pass begins with `vkCmdBeginRendering` rather than a render
+    /// pass and framebuffer, so a pipeline is independent of the pass's load,
+    /// store and resolve actions.
+    pub(crate) dynamic_rendering: bool,
+    /// `VK_EXT_extended_dynamic_state3`'s polygon mode and depth clamp, where
+    /// the device has both: fill and depth clip mode are then set per draw too.
+    pub(crate) dynamic_raster: Option<ash::ext::extended_dynamic_state3::Device>,
+    host_query_reset: bool,
+    /// Whether the device has timeline semaphores, which `MTLEvent`s are.
+    pub(crate) timeline_semaphores: bool,
+    pub(crate) supports_bc: bool,
     /// Command pools, descriptor pools and upload chunks whose submission has
     /// retired, kept for the next command buffer. A game commits several
     /// command buffers a frame, and creating and destroying each one's pool,
@@ -120,7 +228,13 @@ pub struct Gpu {
     secondaries: Mutex<Vec<SecondaryContext>>,
     context_budget: ContextBudget,
     descriptor_pools: Mutex<Vec<vk::DescriptorPool>>,
-    upload_chunks: Mutex<Vec<GpuBuffer>>,
+    /// Each with when it was handed back, as for `staging_buffers`.
+    upload_chunks: Mutex<Vec<(GpuBuffer, std::time::Instant)>>,
+    /// Larger host-visible buffers for texture uploads and readbacks.
+    /// Each with when it was handed back, so idle ones can be freed.
+    staging_buffers: Mutex<Vec<(GpuBuffer, std::time::Instant)>>,
+    /// When the pools above are next checked for idle buffers.
+    staging_trim_due: Mutex<std::time::Instant>,
     /// `VK_KHR_push_descriptor`, where advertised, and the descriptor limit
     /// which decides whether one set in a pipeline can use it.
     push_descriptor_api: Option<ash::khr::push_descriptor::Device>,
@@ -152,6 +266,8 @@ pub struct Gpu {
     /// Whether present operations can carry fences which retire their wait
     /// semaphores and swapchain resources without making the whole queue idle.
     swapchain_maintenance1: bool,
+    /// `VK_EXT_metal_objects`, where the device offers it: Vulkan on Metal.
+    metal_objects: Option<ash::ext::metal_objects::Device>,
     /// Depth/stencil resolve, where the device has it. `None` is a device
     /// which cannot resolve a multisampled depth or stencil attachment at
     /// all, and a pass which asks for one is reported and left unresolved.
@@ -169,6 +285,8 @@ pub struct Gpu {
 /// What importing a dma-buf as an image takes.
 pub(crate) struct DmabufImport {
     pub memory_fd: ash::khr::external_memory_fd::Device,
+    /// Where the device can share semaphores too.
+    pub semaphore_fd: Option<ash::khr::external_semaphore_fd::Device>,
     /// Whether ownership comes from `VK_QUEUE_FAMILY_FOREIGN_EXT`, rather
     /// than the less specific `VK_QUEUE_FAMILY_EXTERNAL`.
     pub foreign: bool,
@@ -180,6 +298,20 @@ struct Immediate {
     pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Submission-owned buffers, descriptors, imports and images are retired
+    /// only after the fence, even if the synchronous waiter returned an error.
+    retained: Option<Box<dyn Send>>,
+}
+
+/// Bounded recycler: command pools are never reused until their GPU fence
+/// completes. A failed wait quarantines the context instead of resetting a
+/// command buffer which the Vulkan queue may still be reading.
+#[derive(Default)]
+struct ImmediatePool {
+    available: Vec<Immediate>,
+    quarantined: Vec<Immediate>,
+    in_use: usize,
+    retiring: usize,
 }
 
 /// One command buffer with the pool it was allocated from and the fence its
@@ -216,6 +348,19 @@ impl ContextBudget {
             limit,
         }
     }
+
+    /// How many retired command contexts are kept for reuse: every one the
+    /// budget allows, because rebuilding a pool and fence can stall for
+    /// milliseconds while other threads do the same.
+    fn recycled_contexts(&self) -> usize {
+        self.limit
+    }
+
+    /// How many upload chunks are kept for reuse, in proportion to the
+    /// command buffers whose `-setBytes:` copies they hold.
+    fn recycled_upload_chunks(&self) -> usize {
+        self.limit.div_ceil(4)
+    }
 }
 
 /// How many retired objects of each kind are kept for reuse. Enough for the
@@ -226,6 +371,42 @@ const RECYCLED: usize = 32;
 /// The size of one chunk `-setBytes:` copies are cut from. Metal limits one
 /// copy to four kilobytes, so a chunk holds a frame's worth of them.
 pub const UPLOAD_CHUNK: u64 = 256 << 10;
+
+/// The most staging memory a device keeps for reuse between transfers too
+/// large for an upload chunk.
+const STAGING_POOL_BYTES: u64 = 64 << 20;
+
+/// The size of the zero-filled buffer textures that cannot be cleared are
+/// copied from, a band at a time.
+const ZERO_SOURCE: u64 = 1 << 20;
+
+/// How long a pooled staging buffer may sit unused before it is freed, so a
+/// burst of large transfers does not keep its memory for good.
+const STAGING_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often the submission path looks for idle staging buffers. Looking on
+/// every commit cost two locks and a clock read per pooled buffer.
+const STAGING_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Makes the next device behave as one without `VK_KHR_push_descriptor`, so
+/// its descriptor paths are tested on a device which has the extension.
+#[cfg(test)]
+pub(crate) static TEST_WITHOUT_PUSH_DESCRIPTORS: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next device begin passes through render passes and keep fill
+/// and depth clip mode in its pipelines, so the paths for devices without
+/// dynamic rendering are tested on one which has it.
+#[cfg(test)]
+pub(crate) static TEST_WITHOUT_DYNAMIC_RENDERING: AtomicBool = AtomicBool::new(false);
+
+/// Makes the next device report memory of its own, so the copies a managed
+/// buffer keeps on a discrete GPU are tested on an integrated one.
+#[cfg(test)]
+pub(crate) static TEST_WITHOUT_UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// How many occlusion queries one pool holds; a command buffer which needs
+/// more takes another pool.
+pub const OCCLUSION_QUERIES: u32 = 256;
 
 fn create_device(
     instance: &Instance,
@@ -256,11 +437,24 @@ fn create_device(
         storage_push_constant8: target.storage_push_constant8.into(),
         shader_float16: target.shader_float16.into(),
         shader_int8: target.shader_int8.into(),
+        shader_output_viewport_index: target.shader_output_viewport_index.into(),
         sampler_mirror_clamp_to_edge: capabilities.sampler_mirror_clamp_to_edge.into(),
+        host_query_reset: capabilities.host_query_reset.into(),
+        timeline_semaphore: capabilities.timeline_semaphores.into(),
         ..Default::default()
     };
     let mut v13 = vk::PhysicalDeviceVulkan13Features {
         shader_demote_to_helper_invocation: target.demote_to_helper_invocation.into(),
+        dynamic_rendering: capabilities.dynamic_rendering.into(),
+        ..Default::default()
+    };
+    let mut extended_dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT {
+        extended_dynamic_state: capabilities.extended_dynamic_state.into(),
+        ..Default::default()
+    };
+    let mut dynamic_raster = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT {
+        extended_dynamic_state3_polygon_mode: vk::TRUE,
+        extended_dynamic_state3_depth_clamp_enable: vk::TRUE,
         ..Default::default()
     };
     let mut storage16 = vk::PhysicalDevice16BitStorageFeatures {
@@ -356,6 +550,12 @@ fn create_device(
     if capabilities.swapchain_maintenance1 {
         create_info = create_info.push_next(&mut swapchain_maintenance1);
     }
+    if capabilities.extended_dynamic_state {
+        create_info = create_info.push_next(&mut extended_dynamic_state);
+    }
+    if capabilities.dynamic_raster {
+        create_info = create_info.push_next(&mut dynamic_raster);
+    }
     // SAFETY: all feature structures and borrowed create-info data live
     // across the call, and every enabled bit came from the adapter query.
     unsafe { instance.create_device(physical, &create_info, None) }
@@ -388,23 +588,40 @@ fn mirror_clamp_support(core_feature: bool, extension: bool) -> (bool, bool) {
 /// descriptor.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RenderPassKey {
-    /// The pass's colour attachments, packed. See the MRT gap in
-    /// [the known gaps](../../../../docs/metal.md): an unattached render-target
-    /// index closes up rather than becoming a `VK_ATTACHMENT_UNUSED`
-    /// reference, so a pass which skips an index misroutes the ones after it.
+    /// The pass's actual colour attachment descriptions, packed for the
+    /// framebuffer and Vulkan attachment table.
     pub colors: Vec<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    /// Metal render-target index to packed attachment index. A gap becomes
+    /// `VK_ATTACHMENT_UNUSED` in a render pass or a null dynamic attachment.
+    pub color_slots: Vec<Option<u32>>,
     /// The single-sample attachment each colour is resolved into, where the
     /// Metal store action asks for a resolve, and `None` where it does not.
     /// One entry per colour, because Vulkan's resolve list is positional.
     pub color_resolves: Vec<Option<vk::Format>>,
     pub depth: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
-    pub stencil: Option<(vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    pub stencil: Option<(vk::Format, vk::AttachmentLoadOp, vk::AttachmentStoreOp)>,
+    /// Whether the depth and stencil slots use one image subresource. Vulkan
+    /// requires this under both render-pass APIs; separate Metal textures are
+    /// copied through a temporary combined image before this key is made.
+    pub depth_stencil_shared: bool,
     /// The single-sample attachment the depth/stencil attachment resolves
     /// into. Vulkan carries one for the whole subpass rather than one per
     /// aspect, which is why Metal's two resolve destinations must be the same
     /// texture.
     pub depth_resolve: Option<DepthResolve>,
     pub samples: vk::SampleCountFlags,
+}
+
+impl RenderPassKey {
+    /// The Vulkan formats declared for the depth and stencil slots. They are
+    /// the same when both are present, including a bridged Metal pair.
+    pub fn depth_stencil_formats(&self) -> (vk::Format, vk::Format) {
+        (
+            self.depth.map_or(vk::Format::UNDEFINED, |depth| depth.0),
+            self.stencil
+                .map_or(vk::Format::UNDEFINED, |stencil| stencil.0),
+        )
+    }
 }
 
 /// A depth/stencil resolve destination and the mode each aspect resolves
@@ -418,6 +635,7 @@ pub struct DepthResolve {
 
 impl Gpu {
     pub fn create(
+        entry: &Entry,
         instance: &Instance,
         physical: vk::PhysicalDevice,
         target: &metal_translate::TargetProfile,
@@ -478,6 +696,10 @@ impl Gpu {
         if swapchain_maintenance1 {
             enabled.push(ash::ext::swapchain_maintenance1::NAME.as_ptr());
         }
+        let metal_objects = presents && has(ash::ext::metal_objects::NAME);
+        if metal_objects {
+            enabled.push(ash::ext::metal_objects::NAME.as_ptr());
+        }
         let pushes = has(ash::khr::push_descriptor::NAME);
         if pushes {
             enabled.push(ash::khr::push_descriptor::NAME.as_ptr());
@@ -493,6 +715,12 @@ impl Gpu {
                 enabled.push(ash::khr::shader_float16_int8::NAME.as_ptr());
             }
         }
+        if target.vulkan_version < (1, 2) && target.shader_output_viewport_index {
+            enabled.push(ash::ext::shader_viewport_index_layer::NAME.as_ptr());
+        }
+        if target.shader_stencil_export {
+            enabled.push(ash::ext::shader_stencil_export::NAME.as_ptr());
+        }
         if target.vulkan_version < (1, 3) && target.demote_to_helper_invocation {
             enabled.push(ash::ext::shader_demote_to_helper_invocation::NAME.as_ptr());
         }
@@ -502,14 +730,22 @@ impl Gpu {
         // carries it as an optional feature bit, and the extension which
         // preceded it needs no bit at all - only enabling. Prefer the bit,
         // and fall back to the extension where the device reports it instead.
-        let mirror_clamp_feature = target.vulkan_version >= (1, 2) && {
+        let v12 = (target.vulkan_version >= (1, 2)).then(|| {
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
             // SAFETY: the device reports Vulkan 1.2 and both structures live
             // across the query.
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
-            v12.sampler_mirror_clamp_to_edge == vk::TRUE
-        };
+            v12
+        });
+        let mirror_clamp_feature =
+            v12.is_some_and(|v12| v12.sampler_mirror_clamp_to_edge == vk::TRUE);
+        // Occlusion query pools are reset from the host: a parallel render
+        // sub-encoder begins its queries inside a pass, where no reset can be
+        // recorded.
+        let host_query_reset = v12.is_some_and(|v12| v12.host_query_reset == vk::TRUE);
+        // `MTLEvent`s are timeline semaphores, which Vulkan 1.2 requires.
+        let timeline_semaphores = v12.is_some_and(|v12| v12.timeline_semaphore == vk::TRUE);
         let (mirror_clamp_feature, mirror_clamp_extension) = mirror_clamp_support(
             mirror_clamp_feature,
             has(ash::khr::sampler_mirror_clamp_to_edge::NAME),
@@ -609,6 +845,7 @@ impl Gpu {
             && has(ash::ext::image_drm_format_modifier::NAME)
             && (target.vulkan_version >= (1, 2) || has(ash::khr::image_format_list::NAME));
         let foreign = dmabuf && has(ash::ext::queue_family_foreign::NAME);
+        let semaphore_fd = dmabuf && has(ash::khr::external_semaphore_fd::NAME);
         if dmabuf {
             enabled.push(ash::khr::external_memory_fd::NAME.as_ptr());
             enabled.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
@@ -619,10 +856,67 @@ impl Gpu {
             if foreign {
                 enabled.push(ash::ext::queue_family_foreign::NAME.as_ptr());
             }
+            if semaphore_fd {
+                enabled.push(ash::khr::external_semaphore_fd::NAME.as_ptr());
+            }
         }
         let host_import = has(ash::ext::external_memory_host::NAME);
         if host_import {
             enabled.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        let memory_budget = has(ash::ext::memory_budget::NAME);
+        if memory_budget {
+            enabled.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
+        // Dynamic rendering and extended dynamic state are core in Vulkan 1.3,
+        // but RADV gates its PS epilog cache on the EXT feature bit, which is
+        // not promoted even though the commands are. A 1.3 device drawing with
+        // the core commands therefore faults in RADV unless the extension and
+        // its feature are enabled. Enabling them is legal on 1.3 and makes the
+        // PS epilog path work; keep it behind the feature query so a driver
+        // which does not offer it falls back to pipeline-per-state.
+        let dynamic_rendering = target.vulkan_version >= (1, 3) && {
+            let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v13);
+            // SAFETY: the device reports Vulkan 1.3 and both structures live
+            // across the query.
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+            v13.dynamic_rendering == vk::TRUE
+        };
+        #[cfg(test)]
+        let dynamic_rendering = dynamic_rendering
+            && !TEST_WITHOUT_DYNAMIC_RENDERING.load(std::sync::atomic::Ordering::Acquire);
+        let extended_dynamic_state =
+            target.vulkan_version >= (1, 3) && has(ash::ext::extended_dynamic_state::NAME) && {
+                let mut extended = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut extended);
+                // SAFETY: the extension is advertised and both structures live
+                // across the query.
+                unsafe { instance.get_physical_device_features2(physical, &mut features) };
+                extended.extended_dynamic_state == vk::TRUE
+            };
+        let dynamic_raster =
+            target.vulkan_version >= (1, 3) && has(ash::ext::extended_dynamic_state3::NAME) && {
+                let mut state3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut state3);
+                // SAFETY: the extension is advertised and both structures
+                // live across the query.
+                unsafe { instance.get_physical_device_features2(physical, &mut features) };
+                state3.extended_dynamic_state3_polygon_mode == vk::TRUE
+                    && state3.extended_dynamic_state3_depth_clamp_enable == vk::TRUE
+            };
+        #[cfg(test)]
+        let dynamic_raster = dynamic_raster
+            && !TEST_WITHOUT_DYNAMIC_RENDERING.load(std::sync::atomic::Ordering::Acquire);
+        if extended_dynamic_state {
+            enabled.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+        }
+        if dynamic_raster {
+            enabled.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+        }
+        let calibration = clock::Calibration::extension(entry, instance, physical, has);
+        if let Some(name) = calibration {
+            enabled.push(name.as_ptr());
         }
         let render_node = has(ash::ext::physical_device_drm::NAME)
             .then(|| {
@@ -654,6 +948,11 @@ impl Gpu {
                 vertex_attribute_divisor: max_vertex_attribute_divisor != 0,
                 swapchain_maintenance1,
                 sampler_mirror_clamp_to_edge: mirror_clamp_feature,
+                host_query_reset,
+                timeline_semaphores,
+                extended_dynamic_state,
+                dynamic_rendering,
+                dynamic_raster,
             },
         )?;
         // SAFETY: the family was requested above with one queue.
@@ -661,6 +960,22 @@ impl Gpu {
         // SAFETY: the physical device belongs to this live instance.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical) };
         let properties = unsafe { instance.get_physical_device_properties(physical) };
+        let pipeline_cache = pipeline_cache::PipelineCache::open(&device, &properties);
+        let unified_memory = matches!(
+            properties.device_type,
+            vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+        );
+        #[cfg(test)]
+        let unified_memory = unified_memory
+            && !TEST_WITHOUT_UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Acquire);
+
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut versions = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // A Vulkan older than the structure leaves it as it is.
+        // SAFETY: the physical device belongs to this live instance; the chain lives here.
+        unsafe { instance.get_physical_device_properties2(physical, &mut versions) };
+        // Apple's drivers fill a private texture with magenta.
+        let fresh_images_are_zero = driver.driver_id != vk::DriverId::MOLTENVK;
 
         let depth_stencil_resolve = resolve_support.map(|support| DepthStencilResolve {
             renderpass2: depth_stencil_resolve_extension
@@ -668,14 +983,24 @@ impl Gpu {
             support,
         });
         let swapchain_api = presents.then(|| ash::khr::swapchain::Device::new(instance, &device));
+        let metal_objects =
+            metal_objects.then(|| ash::ext::metal_objects::Device::new(instance, &device));
         let dmabuf = dmabuf.then(|| DmabufImport {
             memory_fd: ash::khr::external_memory_fd::Device::new(instance, &device),
+            semaphore_fd: semaphore_fd
+                .then(|| ash::khr::external_semaphore_fd::Device::new(instance, &device)),
             foreign,
             render_node,
         });
+        let calibration = calibration.map(|name| clock::Calibration::new(instance, &device, name));
+        let dynamic_raster = dynamic_raster
+            .then(|| ash::ext::extended_dynamic_state3::Device::new(instance, &device));
         let host_import = host_import
             .then(|| host::HostImport::new(instance, physical, &device))
             .flatten();
+        #[cfg(test)]
+        let pushes =
+            pushes && !TEST_WITHOUT_PUSH_DESCRIPTORS.load(std::sync::atomic::Ordering::Acquire);
         let push_descriptor_api =
             pushes.then(|| ash::khr::push_descriptor::Device::new(instance, &device));
         let max_push_descriptors = if pushes {
@@ -703,25 +1028,54 @@ impl Gpu {
             physical,
             queue_family,
             queue: Mutex::new(queue),
-            submission_boundary: Mutex::new(()),
+            wsi: Mutex::new(()),
+            commits: submit::Commits::default(),
+            event_waits_in_flight: AtomicUsize::new(0),
             submissions: crate::submission::Tracker::new(),
             deferred: deferred::Deferred::default(),
             presenter: crate::present::Presenter::new(),
+            recorder: crate::encoder::Recorder::default(),
+            lost: AtomicBool::new(false),
             memory,
             limits: properties.limits,
+            unified_memory,
+            fresh_images_are_zero,
+            memory_budget,
             layouts: Mutex::new(HashMap::new()),
-            render_passes: Mutex::new(HashMap::new()),
-            immediate: Mutex::new(None),
+            render_passes: Mutex::new(Default::default()),
+            pipeline_cache,
+            immediate: Mutex::new(ImmediatePool::default()),
+            immediate_ready: Condvar::new(),
+            #[cfg(test)]
+            fail_immediate_wait_after_submit: AtomicBool::new(false),
             buffers: OnceLock::new(),
             private_buffers: OnceLock::new(),
+            private_images: std::array::from_fn(|_| OnceLock::new()),
+            zeros: OnceLock::new(),
             timestamp_pools: Mutex::new(Vec::new()),
             timestamp_period: properties.limits.timestamp_period,
             timestamp_valid_bits: families[queue_family as usize].timestamp_valid_bits,
+            occlusion_pools: Mutex::new(Vec::new()),
+            occlusion_precise: features.occlusion_query_precise == vk::TRUE,
+            alpha_to_one: features.alpha_to_one == vk::TRUE,
+            max_viewports: if features.multi_viewport == vk::TRUE {
+                properties.limits.max_viewports
+            } else {
+                1
+            },
+            dynamic_render_state: extended_dynamic_state,
+            dynamic_rendering,
+            dynamic_raster,
+            host_query_reset,
+            timeline_semaphores,
+            supports_bc: features.texture_compression_bc == vk::TRUE,
             contexts: Mutex::new(Vec::new()),
             secondaries: Mutex::new(Vec::new()),
             context_budget: ContextBudget::new(),
             descriptor_pools: Mutex::new(Vec::new()),
             upload_chunks: Mutex::new(Vec::new()),
+            staging_buffers: Mutex::new(Vec::new()),
+            staging_trim_due: Mutex::new(std::time::Instant::now()),
             push_descriptor_api,
             max_push_descriptors,
             null_descriptors,
@@ -732,11 +1086,43 @@ impl Gpu {
             inline_samplers: Mutex::new(HashMap::new()),
             swapchain_api,
             swapchain_maintenance1,
+            metal_objects,
             depth_stencil_resolve,
             dmabuf,
             host_import,
             host_imported: std::sync::atomic::AtomicU64::new(0),
+            calibration,
         })
+    }
+}
+
+impl Gpu {
+    /// The cache every pipeline of this device is made through.
+    pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
+        self.pipeline_cache.handle
+    }
+
+    /// Where the pipeline cache is saved, where the shader cache is enabled.
+    #[cfg(test)]
+    pub(crate) fn pipeline_cache_path(&self) -> Option<&std::path::Path> {
+        self.pipeline_cache.path()
+    }
+
+    /// How many bytes the driver reports for a cache made from `initial`, or
+    /// from the saved file where it is `None`.
+    #[cfg(test)]
+    pub(crate) fn reopened_pipeline_cache_bytes(&self, initial: Option<&[u8]>) -> Option<usize> {
+        self.pipeline_cache.reopened_bytes(&self.device, initial)
+    }
+
+    /// Note that a guest pipeline was made through [`Self::pipeline_cache`].
+    pub(crate) fn pipeline_created(&'static self) {
+        self.pipeline_cache.created(&self.device);
+    }
+
+    /// Write the pipeline cache out, if anything was added to it.
+    pub(crate) fn save_pipeline_cache(&self) {
+        self.pipeline_cache.save(&self.device);
     }
 }
 
@@ -753,6 +1139,8 @@ pub struct GpuBuffer {
     pub length: u64,
     /// Cut from the private heap: device memory the host cannot map.
     pub private: bool,
+    /// The placement heap memory it is bound into, instead of `allocation`.
+    pub placement: Option<Arc<Placement>>,
 }
 
 // SAFETY: `contents` is a permanent mapping of device memory, valid on every
@@ -762,7 +1150,14 @@ unsafe impl Send for GpuBuffer {}
 pub struct GpuImage {
     pub image: vk::Image,
     pub memory: Option<vk::DeviceMemory>,
+    /// The private-image heap range it is bound into, and that heap's memory
+    /// type, instead of `memory`.
+    pub heap: Option<(u32, Allocation)>,
+    /// The placement heap memory it is bound into, instead of `memory`.
+    pub placement: Option<Arc<Placement>>,
     pub view: vk::ImageView,
+    /// The swizzle `view` applies: a copy or blit of the image bypasses it.
+    pub components: vk::ComponentMapping,
     pub format: vk::Format,
     pub aspect: vk::ImageAspectFlags,
     pub width: u32,
@@ -792,6 +1187,7 @@ impl GpuBuffer {
             contents: std::ptr::null_mut(),
             length: 0,
             private: false,
+            placement: None,
         }
     }
 }
@@ -819,6 +1215,12 @@ pub struct CheckedRegion {
 }
 
 impl GpuImage {
+    /// Whether `view` applies exactly `components`.
+    pub fn viewed_through(&self, components: vk::ComponentMapping) -> bool {
+        let swizzles = |c: vk::ComponentMapping| [c.r, c.g, c.b, c.a];
+        swizzles(self.components) == swizzles(components)
+    }
+
     /// The extent of one mip level, which is the base extent halved `level`
     /// times and never below one texel.
     pub fn level_extent(&self, level: u32) -> [u32; 3] {
@@ -904,7 +1306,10 @@ impl GpuImage {
         Self {
             image: vk::Image::null(),
             memory: None,
+            heap: None,
+            placement: None,
             view: vk::ImageView::null(),
+            components: vk::ComponentMapping::default(),
             format: vk::Format::UNDEFINED,
             aspect: vk::ImageAspectFlags::COLOR,
             width: 0,
@@ -978,6 +1383,23 @@ mod tests {
     #[test]
     fn mirror_clamp_is_unsupported_without_either_spelling() {
         assert_eq!(mirror_clamp_support(false, false), (false, false));
+    }
+
+    #[test]
+    fn standalone_depth_and_stencil_formats_select_a_lossless_combined_format() {
+        use vk::Format as F;
+        assert_eq!(
+            combined_depth_stencil_format(F::D16_UNORM, F::S8_UINT),
+            Some(F::D16_UNORM_S8_UINT)
+        );
+        assert_eq!(
+            combined_depth_stencil_format(F::D32_SFLOAT, F::S8_UINT),
+            Some(F::D32_SFLOAT_S8_UINT)
+        );
+        assert_eq!(
+            combined_depth_stencil_format(F::D32_SFLOAT, F::R8_UINT),
+            None
+        );
     }
 
     #[test]

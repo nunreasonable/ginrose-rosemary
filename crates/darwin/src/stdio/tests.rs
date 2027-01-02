@@ -4,7 +4,7 @@ use super::*;
 
 /// A path under the system temporary directory, unique to this test.
 fn scratch(name: &str) -> CString {
-    let dir = std::env::temp_dir().join(format!("rosemary-stdio-{}", std::process::id()));
+    let dir = libc::os::fs::temp_dir().join(format!("rosemary-stdio-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     CString::new(dir.join(name).into_os_string().into_encoded_bytes()).unwrap()
 }
@@ -355,10 +355,38 @@ fn open_memstream_keeps_the_caller_s_variables_current() {
 }
 
 /// The variadic entry points, as a guest's call reaches them.
+#[cfg(not(all(target_arch = "aarch64", not(target_vendor = "apple"))))]
 fn variadic<T>(name: &str) -> T {
     let at = symbol(name).unwrap_or_else(|| panic!("{name} is published"));
     assert_eq!(size_of::<T>(), size_of::<usize>());
     // SAFETY: the caller names the symbol's real C type.
+    unsafe { std::mem::transmute_copy(&(at as usize)) }
+}
+
+/// The published entries take Darwin's convention here, which this host's
+/// ellipsis is not, so each is reached through its `va_list` form instead.
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+fn variadic<T>(name: &str) -> T {
+    unsafe extern "C" fn fprintf(fp: *mut File, format: *const c_char, args: ...) -> c_int {
+        // SAFETY: the caller's obligations.
+        unsafe { vfprintf(fp, format, args) }
+    }
+    unsafe extern "C" fn fscanf(fp: *mut File, format: *const c_char, args: ...) -> c_int {
+        // SAFETY: the caller's obligations.
+        unsafe { vfscanf(fp, format, args) }
+    }
+    unsafe extern "C" fn fwprintf(fp: *mut File, format: *const u32, args: ...) -> c_int {
+        // SAFETY: the caller's obligations.
+        unsafe { vfwprintf(fp, format, args) }
+    }
+    let at = match name {
+        "fprintf" => fprintf as *const (),
+        "fscanf" => fscanf as *const (),
+        "fwprintf" => fwprintf as *const (),
+        _ => panic!("{name} has no host-convention form here"),
+    };
+    assert_eq!(size_of::<T>(), size_of::<usize>());
+    // SAFETY: the caller names the function's real C type.
     unsafe { std::mem::transmute_copy(&(at as usize)) }
 }
 
@@ -495,6 +523,7 @@ fn tmpfile_is_readable_writable_and_already_unlinked() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "wide printf is only for emulated guests")]
 fn fwprintf_writes_multibyte_text() {
     let path = scratch("fwprintf");
     let wide: Vec<u32> = "n=%d\n\0".chars().map(|c| c as u32).collect();

@@ -12,28 +12,39 @@ mod block;
 pub mod boxed;
 pub mod bundle;
 pub mod calculate;
-mod characterset;
+mod cf_attributed_string;
+pub mod characterset;
 mod constant;
 pub mod cookies;
+mod date_symbols;
 pub mod decimal;
 pub mod defaults;
 mod define;
 mod distributed;
+mod enumeration;
 pub mod error;
 pub mod exception;
 pub mod filehandle;
 pub mod filemanager;
 pub mod formatter;
 pub mod geometry;
-mod indexset;
+pub mod indexpath;
+pub mod indexset;
 pub mod json;
+pub mod keyedarchiver;
 pub mod kvc;
 pub mod kvo;
 pub mod locale;
+mod maptable;
 pub mod notification;
 pub mod objectify;
 pub mod operation;
 pub mod paths;
+pub mod predicate;
+mod serialization;
+mod sort;
+mod transformer;
+mod uuid;
 pub use corefoundation::plist;
 pub mod pool;
 pub mod processinfo;
@@ -53,6 +64,7 @@ pub mod urlsession;
 pub mod value;
 
 mod collections;
+pub use collections::{elements_of, pairs_of};
 
 use std::sync::Once;
 
@@ -64,14 +76,21 @@ pub fn bootstrap() {
         string::install();
         characterset::install();
         indexset::install();
+        indexpath::install();
         attributed_string::install();
         collections::install();
+        enumeration::install();
+        transformer::install();
         decimal::install();
         pool::install();
         geometry::install();
         value::install();
         kvc::install();
         kvo::install();
+        predicate::install();
+        sort::install();
+        serialization::install();
+        uuid::install();
         runtime::install();
         signature::install();
         notification::install();
@@ -81,8 +100,10 @@ pub fn bootstrap() {
         bundle::class::install();
         filemanager::install();
         exception::install();
+        keyedarchiver::install();
         locale::install();
         formatter::install();
+        date_symbols::install();
         timer::install();
         timezone::install();
         thread::install();
@@ -102,6 +123,7 @@ pub fn bootstrap() {
 
 exports::group! {
     paths,
+    cf_attributed_string,
     /// Bundle and search-path calls are CoreFoundation and Foundation spellings
     /// of questions only this crate can answer - `corefoundation` is underneath
     /// it and has neither an `NSBundle` nor a `$HOME`.
@@ -111,10 +133,12 @@ exports::group! {
     runtime,
     calculate,
     locale::cf,
+    maptable,
     formatter::cf,
     timer::cf,
     appleevent,
     proxy,
+    url,
 }
 
 /// This user's home directory, as the guest spells it.
@@ -234,9 +258,12 @@ pub fn class_data() -> Vec<(String, u64)> {
 /// Only classes a guest in this tree has been seen to subclass. AppKit's -
 /// `NSView`, `NSWindow`, `NSApplication` - belong to AppKit and arrive with it.
 fn declare_abstract() {
-    for name in [c"NSFormatter", c"NSThread", c"NSLock", c"NSRecursiveLock"] {
+    for name in [c"NSFormatter", c"NSLock", c"NSRecursiveLock"] {
         corefoundation::base::abstract_class(name, None);
     }
+    // Not subclassed, but looked up by name: a bridge wraps CoreFoundation
+    // objects that have no Foundation class of their own as this one.
+    corefoundation::base::abstract_class(c"NSCFType", None);
 }
 
 /// Every class this crate answers for.
@@ -248,12 +275,18 @@ pub const CLASSES: &[&str] = &[
     "NSIndexSet",
     "NSMutableIndexSet",
     "NSURLComponents",
+    "NSURLQueryItem",
     "NSHTTPCookie",
     "NSHTTPCookieStorage",
     "NSUserDefaults",
     "NSMutableString",
     "NSArray",
     "NSMutableArray",
+    "NSConstantArray",
+    "NSConstantDictionary",
+    // CoreFoundation's, as on macOS, where a read stream is toll-free bridged.
+    "NSStream",
+    "NSInputStream",
     "NSSet",
     "NSMutableSet",
     "NSDictionary",
@@ -264,6 +297,16 @@ pub const CLASSES: &[&str] = &[
     "NSDecimalNumber",
     "NSDecimalNumberHandler",
     "NSPredicate",
+    "NSCompoundPredicate",
+    "NSSortDescriptor",
+    "NSPropertyListSerialization",
+    "NSKeyedArchiver",
+    "NSKeyedUnarchiver",
+    "NSUUID",
+    "NSProxy",
+    "NSValueTransformer",
+    "NSURLProtocol",
+    "NSScriptCommand",
     "NSEnumerator",
     "NSValue",
     "NSNull",
@@ -291,6 +334,8 @@ pub const CLASSES: &[&str] = &[
     "NSProcessInfo",
     "NSDateFormatter",
     "NSNumberFormatter",
+    "NSCalendar",
+    "NSDateComponents",
     "NSFileHandle",
     "NSPipe",
     "NSTask",
@@ -322,26 +367,50 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.extend(corefoundation::base::named_string_globals(
         NOTIFICATION_NAMES,
     ));
+    // `const int64_t`, read as a number.
+    out.push((
+        "_NSURLSessionTransferSizeUnknown".to_string(),
+        corefoundation::base::global_cell("_NSURLSessionTransferSizeUnknown", (-1i64) as u64),
+    ));
     // `NSZeroPoint`, `NSZeroSize` and `NSZeroRect` are **structs** in Foundation's `__DATA`,
     // not pointers to them: the guest loads the symbol's address and reads two
     // or four doubles out of it. A one-word cell would leave the rest of the
     // read off the end of the allocation.
-    out.push(("_NSZeroPoint".to_string(), zeroed::<geometry::NSPoint>()));
-    out.push(("_NSZeroSize".to_string(), zeroed::<geometry::NSSize>()));
-    out.push(("_NSZeroRect".to_string(), zeroed::<geometry::NSRect>()));
-    // The CoreGraphics spellings of the same three, which are separate symbols
-    // in a separate framework's `__DATA` even though the types are identical.
-    out.push(("_CGPointZero".to_string(), zeroed::<geometry::NSPoint>()));
-    out.push(("_CGSizeZero".to_string(), zeroed::<geometry::NSSize>()));
-    out.push(("_CGRectZero".to_string(), zeroed::<geometry::NSRect>()));
+    out.extend(
+        zeroed_globals()
+            .iter()
+            .map(|&(name, addr)| (name.to_string(), addr)),
+    );
     out
 }
 
-/// The address of a zeroed `T` that lives for the process.
+/// The zero-valued geometry globals, each allocated once for the process.
 ///
-/// Not interned: each of these names a distinct global, and a guest that writes
-/// through one - which nothing should, but the memory is writable either way -
-/// must not disturb the other.
+/// Once, because every provider that publishes them must answer the same
+/// address: a fresh allocation per call left `dlsym` and an import of the same
+/// name pointing at different copies (and leaked one per thread that asked).
+/// Not interned with each other: each names a distinct global, and a guest that
+/// writes through one - which nothing should, but the memory is writable either
+/// way - must not disturb the others.
+fn zeroed_globals() -> &'static [(&'static str, u64)] {
+    #[static_init::dynamic]
+    static GLOBALS: [(&'static str, u64); 7] = [
+        ("_NSZeroPoint", zeroed::<geometry::NSPoint>()),
+        ("_NSZeroSize", zeroed::<geometry::NSSize>()),
+        ("_NSZeroRect", zeroed::<geometry::NSRect>()),
+        // `{top, left, bottom, right}`, four doubles.
+        ("_NSEdgeInsetsZero", zeroed::<[f64; 4]>()),
+        // The CoreGraphics spellings of the same three, which are separate
+        // symbols in a separate framework's `__DATA` even though the types
+        // are identical.
+        ("_CGPointZero", zeroed::<geometry::NSPoint>()),
+        ("_CGSizeZero", zeroed::<geometry::NSSize>()),
+        ("_CGRectZero", zeroed::<geometry::NSRect>()),
+    ];
+    &*GLOBALS
+}
+
+/// The address of a zeroed `T` that lives for the process.
 fn zeroed<T>() -> u64 {
     Box::leak(vec![0u8; size_of::<T>()].into_boxed_slice()).as_ptr() as usize as u64
 }
@@ -373,15 +442,21 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSFileHandleNotificationFileHandleItem",
         "NSFileHandleNotificationFileHandleItem",
     ),
+    ("_NSGregorianCalendar", "gregorian"),
     ("_NSCalendarIdentifierGregorian", "gregorian"),
     ("_NSCalendarIdentifierISO8601", "iso8601"),
     ("_NSURLIsWritableKey", "NSURLIsWritableKey"),
     ("_NSURLIsReadableKey", "NSURLIsReadableKey"),
     ("_NSURLIsExecutableKey", "NSURLIsExecutableKey"),
-    ("_NSURLTypeIdentifierKey", "NSURLTypeIdentifierKey"),
     ("_NSArgumentDomain", "NSArgumentDomain"),
     ("_NSGlobalDomain", "NSGlobalDomain"),
+    ("_NSFileSize", "NSFileSize"),
+    ("_NSFileType", "NSFileType"),
+    ("_NSFileModificationDate", "NSFileModificationDate"),
+    ("_NSFileOwnerAccountID", "NSFileOwnerAccountID"),
+    ("_NSFileGroupOwnerAccountID", "NSFileGroupOwnerAccountID"),
     ("_NSFilePosixPermissions", "NSFilePosixPermissions"),
+    ("_NSFileImmutable", "NSFileImmutable"),
     ("_NSFileSystemFreeSize", "NSFileSystemFreeSize"),
     ("_NSFileSystemSize", "NSFileSystemSize"),
     ("_NSFileSystemNumber", "NSFileSystemNumber"),
@@ -396,13 +471,25 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSFilePathErrorKey", "NSFilePath"),
     ("_NSURLErrorKey", "NSURL"),
     ("_NSUnderlyingErrorKey", "NSUnderlyingError"),
+    (
+        "_NSMultipleUnderlyingErrorsKey",
+        "NSMultipleUnderlyingErrorsKey",
+    ),
     ("_NSURLErrorDomain", "NSURLErrorDomain"),
+    ("_NSURLErrorFailingURLErrorKey", "NSErrorFailingURLKey"),
+    (
+        "_NSURLErrorFailingURLStringErrorKey",
+        "NSErrorFailingURLStringKey",
+    ),
     ("_NSHTTPCookieDiscard", "Discard"),
     ("_NSHTTPCookieDomain", "Domain"),
     ("_NSHTTPCookieExpires", "Expires"),
     ("_NSHTTPCookieName", "Name"),
     ("_NSHTTPCookieOriginURL", "OriginURL"),
     ("_NSHTTPCookiePath", "Path"),
+    ("_NSHTTPCookieSameSiteLax", "lax"),
+    ("_NSHTTPCookieSameSitePolicy", "SameSite"),
+    ("_NSHTTPCookieSameSiteStrict", "strict"),
     ("_NSHTTPCookieSecure", "Secure"),
     ("_NSHTTPCookieValue", "Value"),
     ("_NSHTTPCookieVersion", "Version"),
@@ -410,12 +497,74 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
         "_NSURLVolumeAvailableCapacityForImportantUsageKey",
         "NSURLVolumeAvailableCapacityForImportantUsageKey",
     ),
+    // Apple moved the exception names to CoreFoundation; a guest built
+    // against a newer SDK binds them there.
+    ("_NSGenericException", "NSGenericException"),
+    ("_NSInvalidArgumentException", "NSInvalidArgumentException"),
+    (
+        "_NSInternalInconsistencyException",
+        "NSInternalInconsistencyException",
+    ),
+    // The name an unknown key's exception carries, which is not the symbol's.
+    ("_NSUndefinedKeyException", "NSUnknownKeyException"),
+    ("_NSNegateBooleanTransformerName", "NSNegateBoolean"),
+    ("_NSIsNilTransformerName", "NSIsNil"),
+    ("_NSIsNotNilTransformerName", "NSIsNotNil"),
+    ("_NSRecoveryAttempterErrorKey", "NSRecoveryAttempter"),
+    (
+        "_NSProgressEstimatedTimeRemainingKey",
+        "NSProgressEstimatedTimeRemainingKey",
+    ),
+    (
+        "_NSProgressFileOperationKindDownloading",
+        "NSProgressFileOperationKindDownloading",
+    ),
+    (
+        "_NSProgressFileOperationKindKey",
+        "NSProgressFileOperationKindKey",
+    ),
+    ("_NSProgressKindFile", "NSProgressKindFile"),
+    ("_NSProgressFileURLKey", "NSProgressFileURLKey"),
+    (
+        "_NSUserActivityTypeBrowsingWeb",
+        "NSUserActivityTypeBrowsingWeb",
+    ),
+    ("_NSUserNotificationDefaultSoundName", "DefaultSoundName"),
+    // Archiving, errors and proxies.
+    ("_NSDebugDescriptionErrorKey", "NSDebugDescription"),
+    ("_NSKeyedArchiveRootObjectKey", "root"),
+    (
+        "_kCFProxyTypeAutoConfigurationJavaScript",
+        "kCFProxyTypeAutoConfigurationJavaScript",
+    ),
+    (
+        "_kCFProxyAutoConfigurationURLKey",
+        "kCFProxyAutoConfigurationURLKey",
+    ),
+    (
+        "_kCFProxyAutoConfigurationJavaScriptKey",
+        "kCFProxyAutoConfigurationJavaScriptKey",
+    ),
+    (
+        "_kCFProxyTypeAutoConfigurationURL",
+        "kCFProxyTypeAutoConfigurationURL",
+    ),
 ];
 
 pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSProcessInfoThermalStateDidChangeNotification",
     "NSProcessInfoPowerStateDidChangeNotification",
     "NSCurrentLocaleDidChangeNotification",
+    "NSUserDefaultsDidChangeNotification",
+    thread::WILL_BECOME_MULTI_THREADED,
+    thread::DID_BECOME_SINGLE_THREADED,
+    thread::WILL_EXIT,
+    // Observed by a program that waits on its tasks and pipes. Nothing posts
+    // them yet: `NSTask` collects its child without announcing it and
+    // `NSFileHandle` has no background reads.
+    "NSTaskDidTerminateNotification",
+    "NSFileHandleReadToEndOfFileCompletionNotification",
+    "NSFileHandleConnectionAcceptedNotification",
 ];
 
 #[cfg(test)]
@@ -434,6 +583,19 @@ mod tests {
         F: FnOnce(Id, Sel) -> R,
     {
         call(receiver, objc::sel::get(name))
+    }
+
+    #[test]
+    fn a_zero_geometry_global_has_one_address() {
+        let address = |name: &str| {
+            data_symbols()
+                .into_iter()
+                .find(|(symbol, _)| symbol == name)
+                .map(|(_, address)| address)
+                .expect("published")
+        };
+        assert_eq!(address("_NSZeroRect"), address("_NSZeroRect"));
+        assert_ne!(address("_NSZeroRect"), address("_CGRectZero"));
     }
 
     fn class(name: &std::ffi::CStr) -> Id {

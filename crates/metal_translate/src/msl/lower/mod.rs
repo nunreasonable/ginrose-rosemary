@@ -6,54 +6,86 @@
 //! field, because a structure type carries Metal's buffer layout and a
 //! Vulkan function variable may not.
 
+mod argument;
 mod expr;
+mod globals;
+mod handle;
+mod inline;
 mod library;
+mod matrix;
+mod object;
+mod pointer;
+mod template;
 
 use std::collections::HashMap;
 
 use super::ast::*;
 use super::syntax_error;
-use crate::TranslateError;
 use crate::ir::{
     self, Access, AddressSpace, Block, BlockId, Builtin, EntryPoint, Function, GlobalVariable,
     Instruction, InstructionKind, Interpolation, Module, Operand, Parameter, Resource,
     ResourceKind, Sampling, Stage, StageBinding, StageInput, StageOutput, StructField, StructType,
     Terminator, Type, ValueId,
 };
+use crate::{RejectedEntry, TranslateError};
 
 type Result<T> = std::result::Result<T, TranslateError>;
 
-pub(super) fn lower(program: &Program) -> Result<Module> {
+/// Lower every entry point that can be, with the reason each other one
+/// cannot. A library none of whose entry points lowers is an error.
+pub(super) fn lower(program: &Program) -> Result<(Module, Vec<RejectedEntry>)> {
     let mut module = Module {
         functions: Vec::new(),
         entries: Vec::new(),
         globals: Vec::new(),
         static_initializers: Vec::new(),
     };
+    let mut rejected = Vec::new();
+    let mut first_error = None;
+    let mut reject = |name: &str, error: TranslateError| {
+        rejected.push(RejectedEntry {
+            name: name.to_string(),
+            reason: error.to_string(),
+        });
+        first_error.get_or_insert(error);
+    };
+    for failed in program.failed.iter().filter(|failed| failed.entry) {
+        let name = failed.name.as_deref().unwrap_or("an entry point");
+        reject(name, failed.error.clone());
+    }
     let context = Context::new(program, &mut module)?;
     for function in &program.functions {
+        // A helper is inlined where it is called.
         let Some(stage) = function.stage else {
-            // Nothing calls a function: the IR has no call, and an inlined
-            // helper is the only way one could be honoured.
-            return Err(syntax_error(
-                function.line,
-                format!(
-                    "function {} is not an entry point; helper functions are not supported",
-                    function.name
-                ),
-            ));
+            continue;
         };
-        let (lowered, entry) = Lowerer::entry(
+        let globals = module.globals.len();
+        let lowered = Lowerer::entry(
             &context,
             function,
             stage,
             module.functions.len(),
             &mut module.globals,
-        )?;
-        module.functions.push(lowered);
-        module.entries.push(entry);
+        )
+        .and_then(|(lowered, entry)| lowered.verify().map(|()| (lowered, entry)));
+        match lowered {
+            Ok((lowered, entry)) => {
+                module.functions.push(lowered);
+                module.entries.push(entry);
+            }
+            Err(error) => {
+                module.globals.truncate(globals);
+                reject(&function.name, error);
+            }
+        }
     }
-    Ok(module)
+    // A library none of whose entry points lowers - or which has none, its
+    // declarations having failed to parse - is a failed library.
+    let first_error = first_error.or_else(|| program.failed.first().map(|f| f.error.clone()));
+    match first_error {
+        Some(error) if module.entries.is_empty() => Err(error),
+        _ => Ok((module, rejected)),
+    }
 }
 
 /// What every function of the library shares: structure layouts and the
@@ -75,20 +107,7 @@ impl<'p> Context<'p> {
             let layout = context.layout_struct(index)?;
             context.layouts.push(layout);
         }
-        for global in &program.globals {
-            let initializer = context.constant(&global.init, &global.ty, global.line)?;
-            let index = module.globals.len() as u32;
-            module.globals.push(GlobalVariable {
-                name: global.name.clone(),
-                space: AddressSpace::Constant,
-                ty: context.ir(&global.ty),
-                initializer: Some(initializer),
-                function_constant: None,
-            });
-            context
-                .globals
-                .insert(global.name.clone(), (index, global.ty.clone()));
-        }
+        context.lower_globals(module)?;
         Ok(context)
     }
 
@@ -105,9 +124,35 @@ impl<'p> Context<'p> {
                 element: Box::new(self.ir(element)),
                 count: *count,
             },
+            // Only a template's own body names one, and every use there is
+            // resolved first; an unresolved one has no IR form.
+            Ty::Param(_)
+            | Ty::ArrayParam(..)
+            | Ty::VectorOf(..)
+            | Ty::MatrixOf(..)
+            | Ty::TextureOf(..)
+            | Ty::MakeUnsigned(_)
+            | Ty::Conditional(..)
+            | Ty::Class(..)
+            | Ty::Auto => Type::Void,
+            Ty::ByteBool => scalar_ir(Scalar::UCHAR),
+            // Packed lanes are an array of them in memory.
+            Ty::Packed(scalar, lanes) => Type::Array {
+                element: Box::new(scalar_ir(*scalar)),
+                count: u32::from(*lanes),
+            },
+            // A matrix is its columns, laid out as an array of them is.
+            Ty::Matrix { columns, .. } => Type::Array {
+                element: Box::new(self.ir(&ty.column().expect("a matrix"))),
+                count: u32::from(*columns),
+            },
             Ty::Struct(index) => Type::Struct(self.layouts[*index].clone()),
             Ty::Texture(texture) => Type::Texture(texture.clone()),
             Ty::Sampler => Type::Sampler,
+            Ty::Pointer(space, pointee) => Type::Pointer {
+                space: address_space(*space),
+                pointee: Box::new(self.ir(pointee)),
+            },
         }
     }
 
@@ -128,6 +173,18 @@ impl<'p> Context<'p> {
                 let (size, align) = self.size_align(element, line)?;
                 (size.next_multiple_of(align) * count, align)
             }
+            Ty::Matrix { columns, .. } => {
+                let (size, align) = self.size_align(&ty.column().expect("a matrix"), line)?;
+                (size * u32::from(*columns), align)
+            }
+            Ty::Packed(scalar, lanes) => {
+                let lane = (u32::from(scalar.bits()) / 8).max(1);
+                (lane * u32::from(*lanes), lane)
+            }
+            Ty::ByteBool => (1, 1),
+            Ty::Struct(_) if self.has_handles(ty) => {
+                return Err(syntax_error(line, handle::IN_MEMORY));
+            }
             Ty::Struct(index) => {
                 let layout = self
                     .layouts
@@ -144,19 +201,18 @@ impl<'p> Context<'p> {
         let mut offset = 0u32;
         let mut alignment = 1u32;
         let mut fields = Vec::new();
+        // Such a structure is only ever its fields (see `handle`), so it has
+        // no layout; anything needing one refuses it through `size_align`.
+        if self.has_handles(&Ty::Struct(index)) {
+            return Ok(StructType {
+                fields,
+                size: 0,
+                alignment,
+                packed: false,
+            });
+        }
         for field in &definition.fields {
-            let ty = match &field.ty {
-                // A resource member is an argument buffer, which nothing
-                // here implements; a stage struct's fields are never laid out
-                // in memory, so give them a nominal size.
-                Ty::Texture(_) | Ty::Sampler => {
-                    return Err(syntax_error(
-                        field.line,
-                        "a structure with a texture or sampler member is an argument buffer, which is not supported",
-                    ));
-                }
-                ty => ty,
-            };
+            let ty = &field.ty;
             let (size, align) = self.size_align(ty, field.line)?;
             offset = offset.next_multiple_of(align);
             fields.push(StructField {
@@ -175,10 +231,49 @@ impl<'p> Context<'p> {
         })
     }
 
+    fn zero(&self, ty: &Ty, line: usize) -> Result<Operand> {
+        let elements = match ty {
+            Ty::Scalar(scalar) => return Ok(number_operand(*scalar, Number::Int(0))),
+            Ty::ByteBool => return Ok(number_operand(Scalar::UCHAR, Number::Int(0))),
+            Ty::Vector(scalar, lanes) | Ty::Packed(scalar, lanes) => {
+                vec![number_operand(*scalar, Number::Int(0)); usize::from(*lanes)]
+            }
+            Ty::Matrix {
+                scalar,
+                columns,
+                rows,
+            } => {
+                vec![self.zero(&Ty::Vector(*scalar, *rows), line)?; usize::from(*columns)]
+            }
+            Ty::Array(element, count) => vec![self.zero(element, line)?; *count as usize],
+            Ty::Struct(index) => self.program.structs[*index]
+                .fields
+                .iter()
+                .map(|field| self.zero(&field.ty, line))
+                .collect::<Result<_>>()?,
+            _ => return Err(syntax_error(line, "this type cannot be zero-initialized")),
+        };
+        Ok(Operand::Composite {
+            ty: self.ir(ty),
+            elements,
+        })
+    }
+
     /// A constant initializer: literals, constructors of literals, and lists
     /// of either.
     fn constant(&self, expr: &Expr, ty: &Ty, line: usize) -> Result<Operand> {
         match (ty, &expr.kind) {
+            (_, ExprKind::InitList(items)) if items.is_empty() => self.zero(ty, line),
+            // `T{ a, b }` for a `T` lists what `{ a, b }` does.
+            (_, ExprKind::CompoundLiteral(named, items))
+                if named == ty && items.iter().all(|(name, _)| name.is_none()) =>
+            {
+                let list = Expr {
+                    kind: ExprKind::InitList(items.iter().map(|(_, item)| item.clone()).collect()),
+                    line,
+                };
+                self.constant(&list, ty, line)
+            }
             (Ty::Array(element, count), ExprKind::InitList(items)) => {
                 if items.len() != *count as usize {
                     return Err(syntax_error(
@@ -291,7 +386,7 @@ impl<'p> Context<'p> {
                 let Number::Int(index) = self.const_number(index)? else {
                     return None;
                 };
-                let ExprKind::InitList(items) = &global.init.kind else {
+                let ExprKind::InitList(items) = &global.init.as_ref()?.kind else {
                     return None;
                 };
                 self.const_number(items.get(usize::try_from(index).ok()?)?)?
@@ -337,6 +432,15 @@ impl<'p> Context<'p> {
 pub(super) enum Number {
     Int(i64),
     Float(f64),
+}
+
+pub(super) fn address_space(space: Space) -> AddressSpace {
+    match space {
+        Space::Constant => AddressSpace::Constant,
+        Space::Device => AddressSpace::Device,
+        Space::Thread => AddressSpace::Thread,
+        Space::Threadgroup => AddressSpace::Threadgroup,
+    }
 }
 
 pub(super) fn scalar_ir(scalar: Scalar) -> Type {
@@ -415,14 +519,41 @@ pub(super) enum LValue {
     Dynamic(Box<LValue>, Operand, Ty),
     /// A structure local, split into one place per field.
     Fields(usize, Vec<LValue>),
+    /// A type viewed in a buffer of bytes.
+    Bytes(pointer::Bytes),
+    /// A texture, sampler or pointer member of a structure, and its type:
+    /// the resource it was initialized with. See `handle`.
+    Handle(Box<Binding>, Ty),
+    /// Several handles, or structures of them, in an array.
+    Handles(Vec<LValue>, Ty),
+    /// A handle of a structure declared with no initializer, by its number
+    /// among them: whatever it was last assigned. See `handle`.
+    Slot(usize, Ty),
 }
 
 impl LValue {
+    /// The type of the value the place holds: a packed vector is read and
+    /// written as an ordinary one.
     pub fn ty(&self) -> Ty {
         match self {
-            LValue::Memory(place) => place.ty.clone(),
+            LValue::Memory(place) => place.ty.unpacked(),
             LValue::Lanes(_, _, ty) | LValue::Dynamic(_, _, ty) => ty.clone(),
             LValue::Fields(index, _) => Ty::Struct(*index),
+            LValue::Bytes(bytes) => bytes.ty.unpacked(),
+            LValue::Handle(_, ty) | LValue::Handles(_, ty) | LValue::Slot(_, ty) => ty.clone(),
+        }
+    }
+
+    /// The address space of the memory a reference to this place names;
+    /// `None` for lanes of a vector, which no reference can name.
+    fn space(&self) -> Option<AddressSpace> {
+        match self {
+            LValue::Memory(place) => Some(place.space),
+            LValue::Bytes(bytes) => Some(bytes.space),
+            LValue::Fields(..) | LValue::Handle(..) | LValue::Handles(..) | LValue::Slot(..) => {
+                Some(AddressSpace::Thread)
+            }
+            LValue::Lanes(..) | LValue::Dynamic(..) => None,
         }
     }
 }
@@ -433,8 +564,18 @@ pub(super) enum Binding {
     LValue(LValue),
     /// A read-only value: a texture, a sampler or a built-in input.
     Value(Value),
-    /// A buffer pointer, which only indexing turns into a place.
-    Pointer(Place),
+    /// A pointer, which indexing or `*` turns into a place.
+    Pointer(pointer::Pointer),
+    /// A pointer to the argument record at the bound buffer offset.
+    ArgumentPointer(LValue),
+}
+
+/// What `break` leaves.
+#[derive(Clone, Debug)]
+enum BreakTarget {
+    /// A loop, through its check block and its `break` flag.
+    Loop(BlockId, Place),
+    Switch(BlockId),
 }
 
 pub(super) struct Lowerer<'c, 'p> {
@@ -448,9 +589,8 @@ pub(super) struct Lowerer<'c, 'p> {
     /// `thread` variables, declared in the entry block.
     locals: Vec<Instruction>,
     scopes: Vec<HashMap<String, Binding>>,
-    /// The continue and break targets of each enclosing loop.
-    /// Each enclosing loop's check block and its `break` flag.
-    loops: Vec<(BlockId, Place)>,
+    /// What each enclosing loop or `switch` is left by.
+    loops: Vec<BreakTarget>,
     /// The source return type and how each returned field reaches the IR
     /// result.
     returns: Returns,
@@ -459,6 +599,14 @@ pub(super) struct Lowerer<'c, 'p> {
     /// globals numbered from `globals_base`.
     globals: Vec<GlobalVariable>,
     globals_base: u32,
+    /// The functions being inlined, innermost last.
+    frames: Vec<inline::Frame<'p>>,
+    /// The objects the full expression being lowered has still to destroy.
+    temporaries: Vec<object::Temporary<'p>>,
+    /// What each [`LValue::Slot`] holds.
+    slots: Vec<handle::Slot>,
+    /// How many conditional statements and operands enclose this point.
+    depth: usize,
 }
 
 /// How a `return` builds the entry point's result.
@@ -497,6 +645,10 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             result: Type::Void,
             globals: Vec::new(),
             globals_base: 0,
+            frames: Vec::new(),
+            temporaries: Vec::new(),
+            slots: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -593,6 +745,77 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         }
     }
 
+    /// A local of `ty`, initialized from `init` as a declaration does.
+    pub(super) fn initialized_local(
+        &mut self,
+        ty: &Ty,
+        init: Option<&Expr>,
+        line: usize,
+    ) -> Result<LValue> {
+        let lvalue = self.local_lvalue(ty);
+        if let Some(init) = init {
+            match (&init.kind, ty) {
+                (ExprKind::InitList(items), Ty::Scalar(_) | Ty::Vector(..) | Ty::Matrix { .. })
+                    if items.is_empty() =>
+                {
+                    let value = Value {
+                        op: self.context.zero(ty, line)?,
+                        ty: ty.clone(),
+                    };
+                    self.store(&lvalue, value, line)?;
+                }
+                (ExprKind::InitList(items), Ty::Array(element, count)) => {
+                    if items.len() > *count as usize {
+                        return Err(syntax_error(line, "too many initializers"));
+                    }
+                    // Elements the list leaves out are zero, as C++
+                    // value-initializes them.
+                    for index in 0..*count as usize {
+                        let value = match items.get(index) {
+                            Some(item) => {
+                                let value = self.rvalue(item)?;
+                                self.convert(value, element, item.line)?
+                            }
+                            None => Value {
+                                op: self.context.zero(element, line)?,
+                                ty: (**element).clone(),
+                            },
+                        };
+                        let LValue::Memory(place) = &lvalue else {
+                            unreachable!("an array local is one variable");
+                        };
+                        let mut element_place = place.clone();
+                        if element_place.indices.is_empty() {
+                            element_place.indices.push(Operand::u32(0));
+                        }
+                        element_place.indices.push(Operand::u32(index as u32));
+                        element_place.ty = (**element).clone();
+                        self.store(&LValue::Memory(element_place), value, line)?;
+                    }
+                }
+                // `S s = { a, b };` is `(S){ a, b }`: the fields in
+                // declaration order.
+                (ExprKind::InitList(items), Ty::Struct(_)) => {
+                    let literal = Expr {
+                        kind: ExprKind::CompoundLiteral(
+                            ty.clone(),
+                            items.iter().map(|item| (None, item.clone())).collect(),
+                        ),
+                        line: init.line,
+                    };
+                    let value = self.rvalue(&literal)?;
+                    self.store(&lvalue, value, line)?;
+                }
+                _ => {
+                    let value = self.rvalue(init)?;
+                    let value = self.convert(value, ty, line)?;
+                    self.store(&lvalue, value, line)?;
+                }
+            }
+        }
+        Ok(lvalue)
+    }
+
     pub fn bind(&mut self, name: &str, binding: Binding) {
         self.scopes
             .last_mut()
@@ -605,6 +828,12 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             if let Some(binding) = scope.get(name) {
                 return Some(binding.clone());
             }
+        }
+        if let Some(&(value, scalar)) = self.context.program.enumerators.get(name) {
+            return Some(Binding::Value(Value {
+                op: number_operand(scalar, Number::Int(value as i64)),
+                ty: Ty::Scalar(scalar),
+            }));
         }
         let (index, ty) = self.context.globals.get(name)?;
         Some(Binding::LValue(LValue::Memory(Place {
@@ -666,7 +895,19 @@ impl<'c, 'p> Lowerer<'c, 'p> {
 
     fn statement(&mut self, statement: &Stmt) -> Result<()> {
         match statement {
+            Stmt::Decl { .. }
+            | Stmt::Auto { .. }
+            | Stmt::Pointer { .. }
+            | Stmt::Reference { .. }
+            | Stmt::Expr(_) => self.full(|this| this.lower_statement(statement)),
+            _ => self.lower_statement(statement),
+        }
+    }
+
+    fn lower_statement(&mut self, statement: &Stmt) -> Result<()> {
+        match statement {
             Stmt::Threadgroup { ty, name, line } => {
+                let ty = &self.resolve(ty, *line)?;
                 if self.stage != Stage::Kernel {
                     return Err(syntax_error(
                         *line,
@@ -710,6 +951,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 init,
                 line,
             } => {
+                let ty = &self.resolve(ty, *line)?;
                 if matches!(ty, Ty::Texture(_) | Ty::Sampler) {
                     // `constexpr sampler s(...)` is a sampler the shader
                     // describes itself, which needs an immutable sampler.
@@ -718,47 +960,85 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         "a texture or sampler local is not supported",
                     ));
                 }
-                let lvalue = self.local_lvalue(ty);
-                if let Some(init) = init {
-                    match (&init.kind, ty) {
-                        (ExprKind::InitList(items), Ty::Array(element, _)) => {
-                            for (index, item) in items.iter().enumerate() {
-                                let value = self.rvalue(item)?;
-                                let value = self.convert(value, element, item.line)?;
-                                let LValue::Memory(place) = &lvalue else {
-                                    unreachable!("an array local is one variable");
-                                };
-                                let mut element_place = place.clone();
-                                if element_place.indices.is_empty() {
-                                    element_place.indices.push(Operand::u32(0));
-                                }
-                                element_place.indices.push(Operand::u32(index as u32));
-                                element_place.ty = (**element).clone();
-                                self.store(&LValue::Memory(element_place), value, item.line)?;
-                            }
-                        }
-                        // `S s = { a, b };` is `(S){ a, b }`: the fields in
-                        // declaration order.
-                        (ExprKind::InitList(items), Ty::Struct(_)) => {
-                            let literal = Expr {
-                                kind: ExprKind::CompoundLiteral(
-                                    ty.clone(),
-                                    items.iter().map(|item| (None, item.clone())).collect(),
-                                ),
-                                line: init.line,
-                            };
-                            let value = self.rvalue(&literal)?;
-                            self.store(&lvalue, value, *line)?;
-                        }
-                        _ => {
-                            let value = self.rvalue(init)?;
-                            let value = self.convert(value, ty, *line)?;
-                            self.store(&lvalue, value, *line)?;
-                        }
+                let lvalue = match ty {
+                    Ty::Struct(index) if self.context.has_handles(ty) => match init {
+                        Some(init) => self.handle_struct(*index, init)?,
+                        None => self.unset_handles(ty),
+                    },
+                    _ if self.context.has_handles(ty) => {
+                        return Err(syntax_error(
+                            *line,
+                            "an array of textures, samplers or pointers is not supported",
+                        ));
+                    }
+                    _ => self.initialized_local(ty, init.as_ref(), *line)?,
+                };
+                self.bind(name, Binding::LValue(lvalue));
+            }
+            Stmt::Auto { name, init, line } => {
+                let value = self.rvalue(init)?;
+                if matches!(value.ty, Ty::Void | Ty::Texture(_) | Ty::Sampler) {
+                    return Err(syntax_error(
+                        *line,
+                        format!(
+                            "auto {name} is initialized with {}",
+                            expr::describe(&value.ty)
+                        ),
+                    ));
+                }
+                let lvalue = self.local_lvalue(&value.ty);
+                self.store(&lvalue, value, *line)?;
+                self.bind(name, Binding::LValue(lvalue));
+            }
+            Stmt::Pointer { ty, name, init } => {
+                let ty = self.resolve(ty, init.line)?;
+                let pointer = self.typed_pointer(init, &ty)?;
+                self.bind(name, Binding::Pointer(pointer));
+            }
+            Stmt::Reference {
+                space,
+                ty,
+                name,
+                init,
+                line,
+            } => {
+                let lvalue = self.lvalue(init)?.ok_or_else(|| {
+                    syntax_error(*line, format!("{name} is bound to something not in memory"))
+                })?;
+                let Some(actual) = lvalue.space() else {
+                    return Err(syntax_error(
+                        *line,
+                        format!("{name} is bound to a lane of a vector"),
+                    ));
+                };
+                if let Some(space) = space
+                    && address_space(*space) != actual
+                {
+                    return Err(syntax_error(
+                        *line,
+                        format!("{name} is bound to memory in another address space"),
+                    ));
+                }
+                if let Some(ty) = ty {
+                    let ty = self.resolve(ty, *line)?;
+                    if ty != Ty::Auto && ty.unpacked() != lvalue.ty() {
+                        return Err(syntax_error(
+                            *line,
+                            format!(
+                                "{name} is a reference to {}, bound to {}",
+                                expr::describe(&ty),
+                                expr::describe(&lvalue.ty())
+                            ),
+                        ));
                     }
                 }
                 self.bind(name, Binding::LValue(lvalue));
             }
+            Stmt::Switch {
+                selector,
+                cases,
+                line,
+            } => self.switch(selector, cases, *line)?,
             Stmt::Expr(expr) => {
                 self.effect(expr)?;
             }
@@ -768,7 +1048,8 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 then,
                 otherwise,
             } => {
-                let condition = self.condition(condition)?;
+                let line = condition.line;
+                let condition = self.full(|this| this.condition(condition))?;
                 let then_block = self.new_block("then");
                 let merge = self.new_block("endif");
                 let else_block = match otherwise {
@@ -781,11 +1062,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     false_block: else_block,
                 });
                 self.switch_to(then_block);
-                self.statements(then)?;
+                self.conditional(line, |this| this.statements(then))?;
                 self.terminate(Terminator::Branch(merge));
                 if let Some(otherwise) = otherwise {
                     self.switch_to(else_block);
-                    self.statements(otherwise)?;
+                    self.conditional(line, |this| this.statements(otherwise))?;
                     self.terminate(Terminator::Branch(merge));
                 }
                 self.switch_to(merge);
@@ -797,7 +1078,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let flag = self.loop_flag();
                 self.terminate(Terminator::Branch(header));
                 self.switch_to(header);
-                let condition = self.condition(condition)?;
+                let condition = self.full(|this| this.condition(condition))?;
                 self.terminate(Terminator::CondBranch {
                     condition,
                     true_block: body_block,
@@ -816,7 +1097,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.switch_to(body_block);
                 self.loop_body(body, flag, latch, exit)?;
                 self.switch_to(latch);
-                let condition = self.condition(condition)?;
+                let condition = self.full(|this| this.condition(condition))?;
                 self.terminate(Terminator::CondBranch {
                     condition,
                     true_block: body_block,
@@ -843,7 +1124,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.switch_to(header);
                 match condition {
                     Some(condition) => {
-                        let condition = self.condition(condition)?;
+                        let condition = self.full(|this| this.condition(condition))?;
                         self.terminate(Terminator::CondBranch {
                             condition,
                             true_block: body_block,
@@ -856,37 +1137,45 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 self.loop_body(body, flag, latch, exit)?;
                 self.switch_to(latch);
                 if let Some(step) = step {
-                    self.effect(step)?;
+                    self.conditional(step.line, |this| this.full(|this| this.effect(step)))?;
                 }
                 self.terminate(Terminator::Branch(header));
                 self.switch_to(exit);
                 self.scopes.pop();
             }
             Stmt::Break(line) => {
-                let (check, flag) = self
-                    .loops
-                    .last()
-                    .cloned()
-                    .ok_or_else(|| syntax_error(*line, "break outside a loop"))?;
-                let truth = Value {
-                    op: Operand::Bool(true),
-                    ty: Ty::Scalar(Scalar::Bool),
-                };
-                self.store(&LValue::Memory(flag), truth, *line)?;
-                self.terminate(Terminator::Branch(check));
+                match self.loops.last().cloned() {
+                    Some(BreakTarget::Loop(check, flag)) => {
+                        let truth = Value {
+                            op: Operand::Bool(true),
+                            ty: Ty::Scalar(Scalar::Bool),
+                        };
+                        self.store(&LValue::Memory(flag), truth, *line)?;
+                        self.terminate(Terminator::Branch(check));
+                    }
+                    Some(BreakTarget::Switch(exit)) => self.terminate(Terminator::Branch(exit)),
+                    None => return Err(syntax_error(*line, "break outside a loop or switch")),
+                }
                 self.after_jump();
             }
             Stmt::Continue(line) => {
-                let (check, _) = self
+                let check = self
                     .loops
-                    .last()
-                    .cloned()
+                    .iter()
+                    .rev()
+                    .find_map(|target| match target {
+                        BreakTarget::Loop(check, _) => Some(*check),
+                        BreakTarget::Switch(_) => None,
+                    })
                     .ok_or_else(|| syntax_error(*line, "continue outside a loop"))?;
                 self.terminate(Terminator::Branch(check));
                 self.after_jump();
             }
             Stmt::Return(value, line) => {
-                let result = self.return_value(value.as_ref(), *line)?;
+                if self.inline_return(value.as_ref(), *line)?.is_some() {
+                    return Ok(());
+                }
+                let result = self.full(|this| this.return_value(value.as_ref(), *line))?;
                 self.terminate(Terminator::Return(result));
                 self.after_jump();
             }
@@ -918,8 +1207,9 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         exit: BlockId,
     ) -> Result<()> {
         let check = self.new_block("loopcheck");
-        self.loops.push((check, flag.clone()));
-        self.statements(body)?;
+        self.loops.push(BreakTarget::Loop(check, flag.clone()));
+        // Every statement of a body is lowered once however often it runs.
+        self.conditional(0, |this| this.statements(body))?;
         self.loops.pop();
         self.terminate(Terminator::Branch(check));
         self.switch_to(check);
@@ -929,6 +1219,56 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             true_block: exit,
             false_block: next,
         });
+        Ok(())
+    }
+
+    /// A `switch`: each label tested in turn, then the cases in order, each
+    /// falling through to the next.
+    fn switch(&mut self, selector: &Expr, cases: &[Case], line: usize) -> Result<()> {
+        let selector = self.full(|this| this.rvalue(selector))?;
+        if !matches!(selector.ty, Ty::Scalar(Scalar::Int { .. })) {
+            return Err(syntax_error(line, "a switch on something not an integer"));
+        }
+        let bodies: Vec<BlockId> = cases.iter().map(|_| self.new_block("case")).collect();
+        let exit = self.new_block("endswitch");
+        let mut otherwise = exit;
+        for (case, &body) in cases.iter().zip(&bodies) {
+            let Some(label) = &case.label else {
+                otherwise = body;
+                continue;
+            };
+            let label = self.rvalue(label)?;
+            let matched = self.arithmetic("==", selector.clone(), label, line)?;
+            let next = self.new_block("casetest");
+            self.terminate(Terminator::CondBranch {
+                condition: matched.op,
+                true_block: body,
+                false_block: next,
+            });
+            self.switch_to(next);
+        }
+        self.terminate(Terminator::Branch(otherwise));
+        // The whole body is one scope, as in C++.
+        self.scopes.push(HashMap::new());
+        self.loops.push(BreakTarget::Switch(exit));
+        let mut lowered = Ok(());
+        for (index, case) in cases.iter().enumerate() {
+            self.switch_to(bodies[index]);
+            lowered = self.conditional(line, |this| {
+                case.body
+                    .iter()
+                    .try_for_each(|statement| this.statement(statement))
+            });
+            if lowered.is_err() {
+                break;
+            }
+            let next = bodies.get(index + 1).copied().unwrap_or(exit);
+            self.terminate(Terminator::Branch(next));
+        }
+        self.loops.pop();
+        self.scopes.pop();
+        lowered?;
+        self.switch_to(exit);
         Ok(())
     }
 
@@ -973,12 +1313,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
 
     /// Each field of a structure-typed expression, in order.
     pub fn struct_fields(&mut self, expr: &Expr, index: usize, line: usize) -> Result<Vec<Value>> {
-        if let Some(lvalue) = self.lvalue(expr)? {
-            if let LValue::Fields(found, fields) = &lvalue
-                && *found == index
-            {
-                return fields.iter().map(|field| self.load(field, line)).collect();
-            }
+        if let Some(lvalue) = self.lvalue(expr)?
+            && let LValue::Fields(found, fields) = &lvalue
+            && *found == index
+        {
+            return fields.iter().map(|field| self.load(field, line)).collect();
         }
         let value = self.rvalue(expr)?;
         if value.ty != Ty::Struct(index) {
@@ -993,15 +1332,18 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         Ok(fields
             .iter()
             .enumerate()
-            .map(|(position, field)| Value {
-                op: self.emit(
+            .map(|(position, field)| {
+                let op = self.emit(
                     self.context.ir(&field.ty),
                     InstructionKind::CompositeExtract {
                         composite: value.op.clone(),
                         index: position as u32,
                     },
-                ),
-                ty: field.ty.clone(),
+                );
+                self.unpack(Value {
+                    op,
+                    ty: field.ty.clone(),
+                })
             })
             .collect())
     }
@@ -1017,7 +1359,22 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         let mut lowerer = Lowerer::new(context, stage);
         lowerer.globals_base = globals.len() as u32;
         let mut parameters = Vec::new();
+        let max_total_threads = match &function.max_total_threads {
+            Some(limit) => match context.const_index(limit)? {
+                0 => {
+                    return Err(syntax_error(
+                        limit.line,
+                        "max_total_threads_per_threadgroup must be at least one",
+                    ));
+                }
+                limit => Some(limit),
+            },
+            None => None,
+        };
         let mut entry = EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: function.early_fragment_tests,
+            max_total_threads,
             function: index,
             stage,
             resources: Vec::new(),
@@ -1028,7 +1385,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
         // links a vertex function's to a fragment function's by name.
         let mut next_location = 0u32;
         for param in &function.params {
-            lowerer.parameter(param, &mut parameters, &mut entry, &mut next_location)?;
+            let gate = lowerer.gate(&param.attributes)?;
+            let mut param = param.clone();
+            param.attributes.retain(|a| a.name != "function_constant");
+            let (resources, inputs) = (entry.resources.len(), entry.inputs.len());
+            lowerer.parameter(&param, &mut parameters, &mut entry, &mut next_location)?;
+            for resource in &mut entry.resources[resources..] {
+                resource.gate = gate;
+            }
+            for input in &mut entry.inputs[inputs..] {
+                input.gate = gate;
+            }
         }
         lowerer.returns(function, &mut entry)?;
         lowerer.statements(&function.body)?;
@@ -1087,8 +1454,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     return Err(syntax_error(line, "a buffer passed by value"));
                 }
                 let space = match param.space {
-                    Some(Space::Constant) => AddressSpace::Constant,
-                    Some(Space::Device) => AddressSpace::Device,
+                    Some(space @ (Space::Constant | Space::Device)) => address_space(space),
                     _ => {
                         return Err(syntax_error(
                             line,
@@ -1096,12 +1462,22 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         ));
                     }
                 };
+                let element = param.ty.in_memory();
+                if self.context.has_handles(&element) {
+                    return self.argument_buffer(param, index, parameters, entry);
+                }
+                let pointee = match element {
+                    // A `void` buffer is bytes, reached through a cast.
+                    Ty::Void => scalar_ir(Scalar::UCHAR),
+                    _ => self.context.ir(&element),
+                };
                 let ty = Type::Pointer {
                     space,
-                    pointee: Box::new(self.context.ir(&param.ty)),
+                    pointee: Box::new(pointee),
                 };
                 let (argument, root) = self.add_parameter(parameters, &param.name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind: ResourceKind::Buffer,
                     index,
@@ -1116,19 +1492,20 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ty,
                     name: Some(param.name.clone()),
                     inline_sampler: None,
+                    argument_offset: None,
                 });
                 let place = Place {
                     root,
                     space,
                     indices: Vec::new(),
-                    ty: param.ty.clone(),
+                    ty: element,
                 };
                 let binding = match param.indirection {
                     Indirection::Reference => Binding::LValue(LValue::Memory(Place {
                         indices: vec![Operand::u32(0)],
                         ..place
                     })),
-                    _ => Binding::Pointer(place),
+                    _ => Binding::Pointer(pointer::Pointer::Elements(place)),
                 };
                 self.bind(&param.name, binding);
             }
@@ -1145,6 +1522,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let ty = self.context.ir(&param.ty);
                 let (argument, op) = self.add_parameter(parameters, &param.name, ty.clone());
                 entry.resources.push(Resource {
+                    gate: None,
                     argument,
                     kind: ResourceKind::Sampler,
                     index,
@@ -1153,6 +1531,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     ty,
                     name: Some(param.name.clone()),
                     inline_sampler: Some(sampler),
+                    argument_offset: None,
                 });
                 self.bind(
                     &param.name,
@@ -1164,7 +1543,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             }
             "texture" | "sampler" => {
                 let index = self.context.const_index(single(attribute)?)?;
-                let (kind, access) = match (&param.ty, attribute.name.as_str()) {
+                let (element, count) = match &param.ty {
+                    Ty::Array(element, count) => (&**element, Some(*count)),
+                    ty => (ty, None),
+                };
+                let (kind, access) = match (element, attribute.name.as_str()) {
                     (Ty::Texture(texture), "texture") => (ResourceKind::Texture, texture.access),
                     (Ty::Sampler, "sampler") => (ResourceKind::Sampler, Access::Read),
                     _ => return Err(syntax_error(line, "a resource attribute on the wrong type")),
@@ -1175,25 +1558,46 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         "a texture or sampler passed by reference",
                     ));
                 }
-                let ty = self.context.ir(&param.ty);
-                let (argument, op) = self.add_parameter(parameters, &param.name, ty.clone());
-                entry.resources.push(Resource {
-                    argument,
-                    kind,
-                    index,
-                    count: 1,
-                    access,
-                    ty,
-                    name: Some(param.name.clone()),
-                    inline_sampler: None,
-                });
-                self.bind(
-                    &param.name,
-                    Binding::Value(Value {
+                let ty = self.context.ir(element);
+                let mut values = Vec::new();
+                // An array takes consecutive indices, one for each element.
+                for position in 0..count.unwrap_or(1) {
+                    let name = match count {
+                        Some(_) => format!("{}[{position}]", param.name),
+                        None => param.name.clone(),
+                    };
+                    let index = index
+                        .checked_add(position)
+                        .ok_or_else(|| syntax_error(line, "a resource index out of range"))?;
+                    let (argument, op) = self.add_parameter(parameters, &name, ty.clone());
+                    entry.resources.push(Resource {
+                        gate: None,
+                        argument,
+                        kind,
+                        index,
+                        count: 1,
+                        access,
+                        ty: ty.clone(),
+                        name: Some(name),
+                        inline_sampler: None,
+                        argument_offset: None,
+                    });
+                    values.push(Binding::Value(Value {
                         op,
-                        ty: param.ty.clone(),
-                    }),
-                );
+                        ty: element.clone(),
+                    }));
+                }
+                let binding = match count {
+                    Some(_) => Binding::LValue(LValue::Handles(
+                        values
+                            .into_iter()
+                            .map(|value| LValue::Handle(Box::new(value), element.clone()))
+                            .collect(),
+                        param.ty.clone(),
+                    )),
+                    None => values.pop().expect("one resource"),
+                };
+                self.bind(&param.name, binding);
             }
             "stage_in" => {
                 let Ty::Struct(index) = param.ty else {
@@ -1210,6 +1614,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                     let (argument, op) =
                         self.add_parameter(parameters, &field.name, self.context.ir(&interface));
                     entry.inputs.push(StageInput {
+                        gate: None,
                         argument,
                         binding: input.0,
                         name: Some(input.1),
@@ -1232,6 +1637,7 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                 let (argument, op) =
                     self.add_parameter(parameters, &param.name, self.context.ir(&natural));
                 entry.inputs.push(StageInput {
+                    gate: None,
                     argument,
                     binding: StageBinding::Builtin(builtin),
                     name: Some(param.name.clone()),
@@ -1367,6 +1773,11 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         field: Some(position as u32),
                         binding,
                         name: Some(name),
+                        invariant: field
+                            .attributes
+                            .iter()
+                            .any(|attribute| attribute.name == "invariant"),
+                        gate: self.gate(&field.attributes)?,
                     });
                     let ty = interface_ty(&field.ty, field.line)?;
                     layout.push(StructField {
@@ -1391,12 +1802,17 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             (ty @ (Ty::Scalar(_) | Ty::Vector(..)), Stage::Vertex | Stage::Fragment) => {
                 let binding = match self.stage {
                     Stage::Vertex => StageBinding::Builtin(Builtin::Position),
-                    _ => StageBinding::RenderTarget { index: 0 },
+                    _ => StageBinding::RenderTarget {
+                        index: 0,
+                        source: 0,
+                    },
                 };
                 entry.outputs.push(StageOutput {
                     field: None,
                     binding,
                     name: None,
+                    invariant: false,
+                    gate: None,
                 });
                 let interface = interface_ty(ty, line)?;
                 self.result = self.context.ir(&interface);
@@ -1408,6 +1824,42 @@ impl<'c, 'p> Lowerer<'c, 'p> {
             _ => return Err(syntax_error(line, "unsupported entry point return type")),
         }
         Ok(())
+    }
+
+    /// `[[function_constant(name)]]`: the constant an argument or output
+    /// exists under.
+    fn gate(&self, attributes: &[Attribute]) -> Result<Option<u32>> {
+        let Some(attribute) = attributes.iter().find(|a| a.name == "function_constant") else {
+            return Ok(None);
+        };
+        let gate = match &single(attribute)?.kind {
+            ExprKind::Ident(name) => self.context.globals.get(name),
+            _ => None,
+        };
+        match gate {
+            Some((index, Ty::Scalar(Scalar::Bool))) => Ok(Some(*index)),
+            _ => Err(syntax_error(
+                attribute.line,
+                "function_constant() on an argument or output needs the name of a bool constant",
+            )),
+        }
+    }
+
+    /// `[[index(n)]]`: which source of its attachment's blending an output is.
+    fn blend_source(&self, field: &Field) -> Result<u32> {
+        let Some(attribute) = field.attributes.iter().find(|a| a.name == "index") else {
+            return Ok(0);
+        };
+        match attribute.args.as_slice() {
+            [index] => match self.context.const_index(index)? {
+                source @ (0 | 1) => Ok(source),
+                _ => Err(syntax_error(
+                    attribute.line,
+                    "a blend source other than 0 and 1",
+                )),
+            },
+            _ => Err(syntax_error(attribute.line, "index() needs an index")),
+        }
     }
 
     fn stage_output(
@@ -1426,9 +1878,14 @@ impl<'c, 'p> Lowerer<'c, 'p> {
                         index: self.context.const_index(attribute.args.first().ok_or_else(
                             || syntax_error(attribute.line, "color() needs an index"),
                         )?)?,
+                        source: self.blend_source(field)?,
                     },
                     field.name.clone(),
                 ),
+                // Read with the `color` it qualifies.
+                ("index", Stage::Fragment) => continue,
+                // Read as the output's gate.
+                ("function_constant", _) => continue,
                 // Fragment interpolation qualifiers matter on the input side.
                 (
                     "flat"
@@ -1519,6 +1976,7 @@ fn builtin_named(name: &str, stage: Stage) -> Option<Builtin> {
         ("base_instance", Stage::Vertex) => Builtin::BaseInstance,
         ("render_target_array_index", _) => Builtin::RenderTargetArrayIndex,
         ("viewport_array_index", _) => Builtin::ViewportArrayIndex,
+        ("stencil", Stage::Fragment) => Builtin::Stencil,
         ("front_facing", Stage::Fragment) => Builtin::FrontFacing,
         ("point_coord", Stage::Fragment) => Builtin::PointCoord,
         ("sample_id", Stage::Fragment) => Builtin::SampleId,

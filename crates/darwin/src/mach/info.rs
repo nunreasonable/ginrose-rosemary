@@ -107,9 +107,7 @@ struct TaskThreadTimesInfo {
 ///
 /// The footprint is the field callers actually want and it is at offset 144,
 /// so every member before it has to be present and in the right place even
-/// though most of them stay zero. The structure continues past this point in
-/// the real header; a caller with room for more gets zeroes, which is the same
-/// answer as "this host does not count that".
+/// though most of them stay zero. Only the returned prefix is written.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy, Default)]
 struct TaskVmInfo {
@@ -135,7 +133,13 @@ struct TaskVmInfo {
     phys_footprint: u64,
 }
 
+/// `TASK_VM_INFO_REV0_COUNT`: the structure before `phys_footprint` was added.
+const TASK_VM_INFO_REV0_COUNT: u32 = 36;
+/// `TASK_VM_INFO_REV1_COUNT`: the structure as far as [`TaskVmInfo`] goes.
+const TASK_VM_INFO_REV1_COUNT: u32 = 38;
+
 const _: () = {
+    assert!(size_of::<TaskVmInfo>() == TASK_VM_INFO_REV1_COUNT as usize * size_of::<u32>());
     assert!(size_of::<TaskBasicInfo64>() == 40);
     assert!(size_of::<MachTaskBasicInfo>() == 48);
     assert!(size_of::<TaskThreadTimesInfo>() == 16);
@@ -145,9 +149,7 @@ const _: () = {
     assert!(std::mem::offset_of!(TaskVmInfo, phys_footprint) == 144);
 };
 
-pub(super) fn page_size() -> u64 {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
-}
+use starnix::system::page_size;
 
 /// `vm_size_t vm_page_size`, `vm_size_t vm_page_mask` and `int vm_page_shift` -
 /// the three data symbols `<mach/vm_param.h>` publishes beside
@@ -171,10 +173,14 @@ pub fn publish_page_size() {
 ///
 /// This process's CPU time comes from `getrusage`, which is exact where the
 /// host's per-process accounting rounds to a clock tick.
-fn measure(task: Name) -> Option<Usage> {
+fn measure(task: Name, flavor: i32) -> Option<Usage> {
     let pid = space::task_pid(task)?;
-    let mut usage = crate::process::usage(pid)?;
-    if pid == starnix::process::me() {
+    let me = pid == crate::process::host_self();
+    let mut usage = match me && sizes_only(flavor) {
+        true => own_sizes(matches!(flavor, TASK_VM_INFO | TASK_VM_INFO_PURGEABLE))?,
+        false => crate::process::usage(pid)?,
+    };
+    if me {
         let mut rusage = std::mem::MaybeUninit::<libc::rusage>::uninit();
         // SAFETY: `getrusage` fills the `rusage` it is given and nothing else.
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, rusage.as_mut_ptr()) } == 0 {
@@ -188,14 +194,37 @@ fn measure(task: Name) -> Option<Usage> {
     Some(usage)
 }
 
-/// Resident memory the task does not share with another, which is the
-/// closest thing here to Mach's `phys_footprint`.
+/// Whether a flavour reports nothing but sizes and CPU times.
 ///
-/// macOS charges a process for its private pages and not for shared or
-/// file-backed ones, and an engine budgets against that figure: reporting the
-/// whole resident size instead tells it that it is out of memory.
-fn private_memory(usage: &Usage) -> u64 {
-    usage.resident_size.saturating_sub(usage.shared_size)
+/// Engines poll these every few frames for their memory budget, so for this
+/// process they skip the rest of [`Usage`]: on Linux its thread counts read
+/// every thread's `stat`, about 3 ms in a process with a hundred threads.
+fn sizes_only(flavor: i32) -> bool {
+    matches!(
+        flavor,
+        TASK_BASIC_INFO_64 | MACH_TASK_BASIC_INFO | TASK_VM_INFO | TASK_VM_INFO_PURGEABLE
+    )
+}
+
+/// This process's sizes, and its region count if asked for. Only the fields
+/// the flavours of [`sizes_only`] read are filled; the times come after.
+fn own_sizes(regions: bool) -> Option<Usage> {
+    let footprint = starnix::process::footprint(crate::process::host_self())?;
+    Some(Usage {
+        virtual_size: footprint.virtual_size,
+        resident_size: footprint.resident_size,
+        resident_peak: footprint.resident_peak,
+        phys_footprint: footprint.phys_footprint,
+        regions: if regions { region_count() } else { 0 },
+        ..Usage::default()
+    })
+}
+
+/// How many mappings this process has
+fn region_count() -> u32 {
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
+
+    starnix::process::region_count(starnix::process::me()).unwrap_or(0)
 }
 
 /// Copy `value` into the caller's buffer and say how many words it holds.
@@ -243,7 +272,7 @@ pub unsafe extern "C" fn task_info(
     // A name that is not a task, or a task that has gone: answering about the
     // wrong task with a straight face is the failure this crate refuses
     // everywhere else.
-    let Some(usage) = measure(task) else {
+    let Some(usage) = measure(task, flavor) else {
         return KERN_INVALID_ARGUMENT;
     };
     let user_time = TimeValue::from_ns(usage.user_ns);
@@ -325,27 +354,34 @@ pub unsafe extern "C" fn task_info(
             )
         },
         TASK_VM_INFO | TASK_VM_INFO_PURGEABLE => {
-            let available = unsafe { *count } as usize * size_of::<u32>();
-            if available < size_of::<TaskVmInfo>() {
-                return KERN_INVALID_ARGUMENT;
-            }
-            // Anything past this structure is zeroed rather than left as the
-            // caller found it. A buffer the caller never cleared is the
-            // `machdep.cpu.brand_string` trap: the guest reads its own stack
-            // back as a measurement and the failure surfaces elsewhere.
-            // SAFETY: the caller states the buffer holds `available` bytes.
-            unsafe { std::ptr::write_bytes(out.cast::<u8>(), 0, available) };
+            // SAFETY: the caller states `count` is readable.
+            let asked = unsafe { *count };
+            // The structure grew over time, and a caller built against an older
+            // header is answered with as much of it as that header had.
+            let words = match asked {
+                ..TASK_VM_INFO_REV0_COUNT => return KERN_INVALID_ARGUMENT,
+                TASK_VM_INFO_REV0_COUNT..TASK_VM_INFO_REV1_COUNT => TASK_VM_INFO_REV0_COUNT,
+                TASK_VM_INFO_REV1_COUNT.. => TASK_VM_INFO_REV1_COUNT,
+            };
             let info = TaskVmInfo {
                 virtual_size,
                 region_count: usage.regions as i32,
                 page_size: page_size() as i32,
                 resident_size,
                 resident_size_peak: usage.resident_peak.max(resident_size),
-                phys_footprint: private_memory(&usage),
+                phys_footprint: usage.phys_footprint,
                 ..TaskVmInfo::default()
             };
-            // SAFETY: as above, and the buffer is at least this long.
-            unsafe { out.cast::<TaskVmInfo>().write_unaligned(info) };
+            // SAFETY: `words` is no more than the buffer holds or `info` is long,
+            // and `count` is writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&raw const info).cast::<u8>(),
+                    out.cast::<u8>(),
+                    words as usize * size_of::<u32>(),
+                );
+                *count = words;
+            }
             KERN_SUCCESS
         }
         _ => KERN_INVALID_ARGUMENT,
@@ -466,7 +502,7 @@ fn vm_pages() -> VmStatistics64 {
     let memory = starnix::system::memory();
     // The host counts bytes and Mach counts pages, so a machine whose page
     // size is not 4 KiB converts rather than assuming.
-    let pages = |bytes: u64| (bytes / page_size().max(1)) as u32;
+    let pages = |bytes: u64| (bytes / page_size()) as u32;
     VmStatistics64 {
         free_count: pages(memory.free),
         active_count: pages(memory.active),
@@ -525,6 +561,76 @@ pub unsafe extern "C" fn host_statistics(
         }
         HOST_CPU_LOAD_INFO => unsafe { publish(cpu_ticks(), out, count) },
         _ => KERN_INVALID_ARGUMENT,
+    }
+}
+
+/// `PROCESSOR_BASIC_INFO` and `PROCESSOR_CPU_LOAD_INFO`.
+const PROCESSOR_BASIC_INFO: i32 = 1;
+const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
+
+/// `kern_return_t host_processor_info(host_t, processor_flavor_t, natural_t *,
+/// processor_info_array_t *, mach_msg_type_number_t *)`
+///
+/// # Safety
+///
+/// The three out-parameters are writable.
+pub unsafe extern "C" fn host_processor_info(
+    host: Name,
+    flavor: i32,
+    processors: *mut u32,
+    out: *mut u64,
+    count: *mut u32,
+) -> i32 {
+    if processors.is_null() || out.is_null() || count.is_null() || host != HOST_SELF {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let mut words: Vec<u32> = Vec::new();
+    let found = match flavor {
+        PROCESSOR_BASIC_INFO => {
+            let arch = crate::sysctl::guest_arch();
+            let cpus = crate::sysctl::ncpu() as i32;
+            for slot_num in 0..cpus {
+                // `processor_basic_info_data_t`.
+                let (running, is_master) = (1, i32::from(slot_num == 0));
+                words.extend(
+                    [
+                        arch.cpu_type(),
+                        arch.cpu_subtype(),
+                        running,
+                        slot_num,
+                        is_master,
+                    ]
+                    .map(|word| word as u32),
+                );
+            }
+            cpus as u32
+        }
+        PROCESSOR_CPU_LOAD_INFO => {
+            let Some(each) = starnix::system::cpu_ticks_each() else {
+                return KERN_FAILURE;
+            };
+            for ticks in &each {
+                // `CPU_STATE_USER`, `SYSTEM`, `IDLE`, `NICE`.
+                words.extend(
+                    [ticks.user, ticks.system, ticks.idle, ticks.nice].map(|ticks| ticks as u32),
+                );
+            }
+            each.len() as u32
+        }
+        _ => return KERN_INVALID_ARGUMENT,
+    };
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    match super::ool::place(&bytes) {
+        Ok(address) => {
+            // SAFETY: the caller's out-parameters.
+            unsafe {
+                processors.write(found);
+                out.write(address);
+                count.write(words.len() as u32);
+            }
+            KERN_SUCCESS
+        }
+        Err(code) => code,
     }
 }
 
@@ -620,12 +726,8 @@ const _: () = {
 fn host_basic_info() -> HostBasicInfo {
     let arch = crate::sysctl::guest_arch();
     let logical = crate::sysctl::ncpu() as i32;
-    // SAFETY: `sysconf` reads a count and touches no memory of ours.
-    let configured = (unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as i32).max(logical);
-    // A host that cannot tell cores from SMT threads answers what a machine
-    // without SMT would.
-    let physical =
-        starnix::system::physical_cores().map_or(logical, |cores| (cores as i32).min(logical));
+    let configured = crate::sysctl::configured_cpus() as i32;
+    let physical = crate::sysctl::physical_cpus() as i32;
     let max_mem = crate::sysctl::memsize();
     HostBasicInfo {
         max_cpus: configured,
@@ -777,16 +879,51 @@ mod tests {
             )
         };
         assert_eq!(rc, KERN_SUCCESS);
-        let footprint = word(&info, 144);
-        assert!(footprint > 0, "some memory is this process's own");
-        assert!(
-            footprint <= word(&info, 16),
-            "and no more than the resident"
-        );
+        assert_eq!(count, TASK_VM_INFO_REV1_COUNT, "the words it filled");
+        assert!(word(&info, 144) > 0, "some memory is this process's own");
         assert_eq!(
             u32::from_le_bytes(info[12..16].try_into().expect("four bytes")) as u64,
             page_size()
         );
+    }
+
+    #[test]
+    fn the_vm_flavour_leaves_words_beyond_the_returned_revision_untouched() {
+        const UNTOUCHED: u8 = 0xa5;
+        for (asked, answered) in [
+            (35, None),
+            (36, Some(36)),
+            (37, Some(36)),
+            (38, Some(38)),
+            (39, Some(38)),
+        ] {
+            let mut info = [UNTOUCHED; 256];
+            let mut count = asked;
+            // SAFETY: a buffer longer than the count says, and a live count.
+            let rc = unsafe {
+                task_info(
+                    TASK_SELF,
+                    TASK_VM_INFO,
+                    info.as_mut_ptr().cast(),
+                    &raw mut count,
+                )
+            };
+            let end = match answered {
+                Some(words) => {
+                    assert_eq!((rc, count), (KERN_SUCCESS, words), "asked {asked}");
+                    assert!(word(&info, 16) > 0, "resident memory, asked {asked}");
+                    words as usize * size_of::<u32>()
+                }
+                None => {
+                    assert_eq!((rc, count), (KERN_INVALID_ARGUMENT, asked));
+                    0
+                }
+            };
+            assert!(
+                info[end..].iter().all(|&byte| byte == UNTOUCHED),
+                "asked {asked}"
+            );
+        }
     }
 
     #[test]
@@ -808,6 +945,11 @@ mod tests {
     /// The four fields a caller works "available memory" out of, read at the
     /// offsets it reads them at rather than through this file's own structure.
     #[test]
+    #[cfg_attr(
+        target_os = "freebsd",
+        ignore = "FreeBSD keeps no machine-wide count of file-backed pages"
+    )]
+    #[cfg_attr(windows, ignore = "Wine does not say how much is file-backed")]
     fn the_wide_vm_statistics_answer_what_available_memory_is_computed_from() {
         let mut info = [0u8; size_of::<VmStatistics64>()];
         let mut count = (info.len() / 4) as u32;

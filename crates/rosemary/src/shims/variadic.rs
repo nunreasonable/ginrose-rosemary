@@ -68,7 +68,134 @@ pub fn install() {
         originals.push((key, previous as u64));
     }
     let _ = ORIGINALS.set(originals);
+    install_va_list_formatters();
+    install_predicate();
+    // SAFETY: the class method takes five strings followed by format arguments.
+    unsafe {
+        let class = host::objc_lookUpClass(c"NSAlert".as_ptr());
+        if !class.is_null() {
+            host::class_addMethod(
+                host::object_getClass(class),
+                host::sel_registerName(c"alertWithMessageText:defaultButton:alternateButton:otherButton:informativeTextWithFormat:".as_ptr()),
+                alert_with_message as Imp,
+                c"@56@0:8@16@24@32@40@48".as_ptr(),
+            );
+        }
+    }
     install_object_lists();
+}
+
+unsafe extern "C" fn alert_with_message(
+    class: objc::object::Id,
+    _sel: Sel,
+    message: objc::object::Id,
+    default: objc::object::Id,
+    alternate: objc::object::Id,
+    other: objc::object::Id,
+    format: u64,
+    args: ...
+) -> objc::object::Id {
+    // Darwin arm64 va_list is a stack pointer. SysV AMD64 uses an array of one record.
+    #[cfg(target_arch = "aarch64")]
+    let tail = unsafe { std::mem::transmute_copy::<_, u64>(&args) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let tail = std::ptr::from_ref(&args) as u64;
+    let text = if format == 0 {
+        Vec::new()
+    } else {
+        super::nslog::native::render_tail("alertWithMessageText:", format, tail)
+            .unwrap_or_else(|| objc::fail!("NSAlert: unreadable informative text format"))
+    };
+    let informative = foundation::string::from_str(&String::from_utf8_lossy(&text));
+    // SAFETY: this method is installed on NSAlert and takes NSString arguments.
+    let result = unsafe {
+        appkit::alert::with_message(class, message, [default, alternate, other], informative)
+    };
+    objc::arc::release(informative);
+    result
+}
+
+/// Add `-[NSString initWithFormat:arguments:]` and its `locale:` spelling,
+/// which take a `va_list` and so need no trampoline to capture one.
+fn install_va_list_formatters() {
+    // SAFETY: NUL-terminated literals; every pointer is checked before use.
+    unsafe {
+        let class = host::objc_lookUpClass(c"NSString".as_ptr());
+        if class.is_null() {
+            return;
+        }
+        host::class_addMethod(
+            class,
+            host::sel_registerName(c"initWithFormat:arguments:".as_ptr()),
+            init_with_format_arguments as Imp,
+            c"@32@0:8@16^v24".as_ptr(),
+        );
+        host::class_addMethod(
+            class,
+            host::sel_registerName(c"initWithFormat:locale:arguments:".as_ptr()),
+            init_with_format_locale_arguments as Imp,
+            c"@40@0:8@16@24^v32".as_ptr(),
+        );
+    }
+}
+
+/// `-initWithFormat:arguments:`: the format rendered against `arguments`, then
+/// handed to `-initWithFormat:` so the receiver is initialised in one place.
+unsafe extern "C" fn init_with_format_arguments(
+    receiver: u64,
+    _sel: Sel,
+    format: u64,
+    arguments: u64,
+) -> u64 {
+    // SAFETY: a NUL-terminated literal.
+    let init = unsafe { host::sel_registerName(c"initWithFormat:".as_ptr()) };
+    let Some(original) = original(init) else {
+        objc::fail!("-initWithFormat:arguments: was sent before -initWithFormat: was recorded");
+    };
+    let rendered =
+        super::nslog::native::render_escaped("initWithFormat:arguments:", format, arguments)
+            .unwrap_or(format);
+    // SAFETY: the `IMP` `-initWithFormat:` had, which is `id (id, SEL, NSString *)`.
+    unsafe {
+        let f: unsafe extern "C" fn(u64, Sel, u64) -> u64 = core::mem::transmute(original);
+        f(receiver, init, rendered)
+    }
+}
+
+// FIXME (ACCURACY): the locale is not consulted, as `CFStringCreateWithFormat`
+// here does not consult one either.
+unsafe extern "C" fn init_with_format_locale_arguments(
+    receiver: u64,
+    sel: Sel,
+    format: u64,
+    _locale: u64,
+    arguments: u64,
+) -> u64 {
+    // SAFETY: the same receiver, format and `va_list`.
+    unsafe { init_with_format_arguments(receiver, sel, format, arguments) }
+}
+
+/// `+predicateWithFormat:`'s selector, which [`service`] answers itself.
+static PREDICATE: OnceLock<u64> = OnceLock::new();
+
+/// Add `+[NSPredicate predicateWithFormat:]` in front of [`service`]: the
+/// arguments its conversions name are read off the tail and parsed with it.
+fn install_predicate() {
+    // SAFETY: NUL-terminated strings; every pointer is checked before use.
+    unsafe {
+        let class = host::objc_lookUpClass(c"NSPredicate".as_ptr());
+        if class.is_null() {
+            return;
+        }
+        let sel = host::sel_registerName(c"predicateWithFormat:".as_ptr());
+        host::class_addMethod(
+            host::object_getClass(class),
+            sel,
+            trampoline as Imp,
+            c"@24@0:8@16".as_ptr(),
+        );
+        let _ = PREDICATE.set(sel as u64);
+    }
 }
 
 /// The implementation `sel` had before [`install`].
@@ -87,6 +214,18 @@ fn original(sel: Sel) -> Option<Imp> {
 /// `tail` is a `va_list` on x86-64 and the address of the first stack argument
 /// on AArch64, which is what Darwin's `va_list` is there.
 unsafe extern "C" fn service(receiver: u64, sel: Sel, format: u64, tail: u64) -> u64 {
+    if Some(sel as u64) == PREDICATE.get().copied() {
+        // SAFETY: `+predicateWithFormat:`'s format is an `NSString`.
+        let text = unsafe { foundation::string::bytes(format as usize as objc::object::Id) };
+        let text = String::from_utf8_lossy(&text);
+        let kinds = foundation::predicate::conversions(&text);
+        let Some(arguments) =
+            super::nslog::native::tail_arguments("predicateWithFormat:", tail, &kinds)
+        else {
+            objc::fail!("+[NSPredicate predicateWithFormat:]: unreadable arguments for {text:?}");
+        };
+        return foundation::predicate::with_arguments(&text, &arguments) as usize as u64;
+    }
     let Some(original) = original(sel) else {
         objc::fail!("a format method was serviced before its implementation was recorded");
     };
@@ -193,6 +332,20 @@ const OBJECT_LISTS: &[(&str, &str, &str, bool, bool)] = &[
         true,
         true,
     ),
+    (
+        "NSSet",
+        "setWithObjects:",
+        "setWithObjects:count:",
+        false,
+        false,
+    ),
+    (
+        "NSSet",
+        "initWithObjects:",
+        "initWithObjects:count:",
+        false,
+        true,
+    ),
 ];
 
 /// `(variadic selector, counted selector, pairs)` for each installed list.
@@ -247,7 +400,9 @@ fn install_object_lists() {
 /// object. Darwin's AArch64 ABI puts every variadic argument on the stack.
 #[cfg(target_arch = "aarch64")]
 const TAIL_REGISTERS: usize = 0;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(windows)]
+const TAIL_REGISTERS: usize = 1;
+#[cfg(not(any(target_arch = "aarch64", windows)))]
 const TAIL_REGISTERS: usize = 3;
 
 /// Collect the list up to its nil and send the counted method.
@@ -267,14 +422,14 @@ unsafe extern "C" fn list_service(
     else {
         objc::fail!("an object list was serviced before its counted method was recorded");
     };
-    let mut at = 0;
+    let mut at: usize = 0;
     let mut next = || {
         // SAFETY: the caller passed a nil-terminated list, and this stops
         // reading at the nil.
         let value = unsafe {
-            match at < TAIL_REGISTERS {
-                true => *registers.add(at),
-                false => *stack.add(at - TAIL_REGISTERS),
+            match at.checked_sub(TAIL_REGISTERS) {
+                None => *registers.add(at),
+                Some(slot) => *stack.add(slot),
             }
         };
         at += 1;
@@ -328,7 +483,25 @@ unsafe extern "C" fn list_trampoline() {
     )
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(windows)]
+#[unsafe(naked)]
+unsafe extern "C" fn list_trampoline() {
+    core::arch::naked_asm!(
+        // r9's place in the caller's home area is next to the stack's arguments.
+        "mov  [rsp + 32], r9",
+        "lea  r9, [rsp + 32]",
+        "lea  rax, [rsp + 40]",
+        // The service's fifth argument, above a home area of its own.
+        "sub  rsp, 40",
+        "mov  [rsp + 32], rax",
+        "call {service}",
+        "add  rsp, 40",
+        "ret",
+        service = sym list_service,
+    )
+}
+
+#[cfg(not(any(target_arch = "aarch64", windows)))]
 #[unsafe(naked)]
 unsafe extern "C" fn list_trampoline() {
     core::arch::naked_asm!(
@@ -350,8 +523,6 @@ unsafe extern "C" fn list_trampoline() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// Five objects put the tail past the three saved registers and onto the
     /// stack, which is the half of the walk a short list never reaches.
     ///
@@ -360,6 +531,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_nil_terminated_list_reaches_the_counted_method() {
+        use super::*;
         foundation::bootstrap();
         install();
         let objects: Vec<u64> = ["a", "b", "c", "d", "e"]

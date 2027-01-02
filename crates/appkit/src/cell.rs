@@ -33,9 +33,11 @@ const KINDS: &[(&std::ffi::CStr, &std::ffi::CStr)] = &[
     (c"NSPopUpButton", c"NSPopUpButtonCell"),
     (c"NSButton", c"NSButtonCell"),
     (c"NSSearchField", c"NSSearchFieldCell"),
+    (c"NSComboBox", c"NSComboBoxCell"),
     (c"NSTextField", c"NSTextFieldCell"),
     (c"NSSegmentedControl", c"NSSegmentedCell"),
     (c"NSImageView", c"NSImageCell"),
+    (c"NSSlider", c"NSSliderCell"),
     (c"NSControl", c"NSActionCell"),
 ];
 
@@ -46,6 +48,10 @@ const FORWARDED: &[&str] = &[
     "setTag:",
     "stringValue",
     "setStringValue:",
+    "placeholderString",
+    "setPlaceholderString:",
+    "showsBorderOnlyWhileMouseInside",
+    "setShowsBorderOnlyWhileMouseInside:",
     "objectValue",
     "setObjectValue:",
     "intValue",
@@ -74,6 +80,8 @@ const FORWARDED: &[&str] = &[
     "setDrawsBackground:",
     "isBordered",
     "setBordered:",
+    "isBezeled",
+    "setBezeled:",
     "isEnabled",
     "setEnabled:",
     "isEditable",
@@ -82,6 +90,8 @@ const FORWARDED: &[&str] = &[
     "setSelectable:",
     "lineBreakMode",
     "setLineBreakMode:",
+    "wraps",
+    "setWraps:",
     "state",
     "setState:",
     "image",
@@ -125,6 +135,8 @@ const FORWARDED: &[&str] = &[
     "setImagePosition:",
     "imageScaling",
     "setImageScaling:",
+    "userInterfaceLayoutDirection",
+    "setUserInterfaceLayoutDirection:",
     "allowsMixedState",
     "setAllowsMixedState:",
     "nextState",
@@ -168,6 +180,17 @@ const FORWARDED: &[&str] = &[
     "setAutoenablesItems:",
     "autoenablesItems",
     "synchronizeTitleAndSelectedItem",
+    // `NSSliderCell`'s range and tick marks, which its slider keeps.
+    "minValue",
+    "setMinValue:",
+    "maxValue",
+    "setMaxValue:",
+    "numberOfTickMarks",
+    "setNumberOfTickMarks:",
+    "tickMarkPosition",
+    "setTickMarkPosition:",
+    "isVertical",
+    "setVertical:",
 ];
 
 fn cells() -> &'static Mutex<HashMap<usize, usize>> {
@@ -188,6 +211,31 @@ fn kind_of(control: Id) -> &'static objc::class::Class {
         })
         .map_or(c"NSActionCell", |(_, cell)| *cell);
     objc::class::lookup(class_name).expect("declared in crate::classes")
+}
+
+/// A nib may provide a subclass with its own drawing and tracking methods.
+pub(crate) fn install_custom_cell(control: Id, name: &str) {
+    if !is_a(control, c"NSControl") {
+        return;
+    }
+    let Some(class) = std::ffi::CString::new(name)
+        .ok()
+        .and_then(|n| objc::class::lookup(&n))
+    else {
+        return;
+    };
+    let base = kind_of(control);
+    if std::ptr::eq(class, base) || !class.chain().any(|c| std::ptr::eq(c, base)) {
+        return;
+    }
+    let cell = objc::object::create_instance(class, 0);
+    // SAFETY: the archived subclass inherits the control's cell layout.
+    unsafe { (*(cell as *mut Cell)).control = control };
+    forget(control);
+    cells()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(control as usize, cell as usize);
 }
 
 /// The control's cell, made on first use and owned by the control.
@@ -319,8 +367,7 @@ unsafe extern "C" fn init_image_cell(receiver: Id, _sel: Sel, image: Id) -> Id {
 unsafe fn send_object(receiver: Id, selector: &str, value: Id) {
     // SAFETY: the caller's obligation.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector), value);
+        objc::msg_send!(receiver, objc::sel::get(selector), value => Id; ());
     }
 }
 
@@ -345,13 +392,223 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     objc::arc::finalize(receiver);
 }
 
+/// `-copyWithZone:`: a cell of the same class with a control of its own,
+/// given the original's configuration, so that a program can measure a
+/// different string with it without touching the original's control.
+unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut std::ffi::c_void) -> Id {
+    // SAFETY: an object this runtime allocated.
+    let Some(class) = (unsafe { objc::object::class_of(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    let copy = back_with_control(objc::object::create_instance(class, 0));
+    // SAFETY: an instance of a class laid out as `Cell`.
+    let (from, to) = unsafe {
+        (
+            (*(receiver as *const Cell)).control,
+            (*(copy as *const Cell)).control,
+        )
+    };
+    if !from.is_null() && !to.is_null() && from != to {
+        copy_configuration(from, to);
+    }
+    let own: Vec<(Slot, usize)> = state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|((owner, slot), _)| *owner == receiver as usize && *slot != Slot::MenuItem)
+        .map(|((_, slot), value)| (*slot, *value))
+        .collect();
+    for (slot, value) in own {
+        set(copy, slot, value);
+    }
+    copy
+}
+
+/// Copy what a cell shows from one control to another of the same kind:
+/// each getter and setter pair both controls answer.
+fn copy_configuration(from: Id, to: Id) {
+    // The button type first: it sets the defaults the rest override.
+    const WORDS: &[(&str, &str)] = &[
+        ("buttonType", "setButtonType:"),
+        ("highlightsBy", "setHighlightsBy:"),
+        ("showsStateBy", "setShowsStateBy:"),
+        ("imagePosition", "setImagePosition:"),
+        ("bezelStyle", "setBezelStyle:"),
+        ("alignment", "setAlignment:"),
+        (
+            "userInterfaceLayoutDirection",
+            "setUserInterfaceLayoutDirection:",
+        ),
+        ("lineBreakMode", "setLineBreakMode:"),
+        ("maximumNumberOfLines", "setMaximumNumberOfLines:"),
+        ("controlSize", "setControlSize:"),
+        ("state", "setState:"),
+        ("tag", "setTag:"),
+        ("action", "setAction:"),
+    ];
+    const OBJECTS: &[(&str, &str)] = &[
+        ("font", "setFont:"),
+        ("textColor", "setTextColor:"),
+        ("backgroundColor", "setBackgroundColor:"),
+        ("title", "setTitle:"),
+        ("alternateTitle", "setAlternateTitle:"),
+        ("image", "setImage:"),
+        ("alternateImage", "setAlternateImage:"),
+        ("formatter", "setFormatter:"),
+        ("target", "setTarget:"),
+        ("stringValue", "setStringValue:"),
+    ];
+    const FLAGS: &[(&str, &str)] = &[
+        ("drawsBackground", "setDrawsBackground:"),
+        ("isBordered", "setBordered:"),
+        ("isBezeled", "setBezeled:"),
+        ("usesSingleLineMode", "setUsesSingleLineMode:"),
+        ("isEditable", "setEditable:"),
+        ("isSelectable", "setSelectable:"),
+        ("isEnabled", "setEnabled:"),
+        ("allowsMixedState", "setAllowsMixedState:"),
+    ];
+    let both = |getter: &str, setter: &str| responds(from, getter) && responds(to, setter);
+    // SAFETY: each pair is a getter and setter of the same word-sized or
+    // object type, sent to two controls of the same kind.
+    unsafe {
+        for (getter, setter) in WORDS.iter().chain(OBJECTS) {
+            if both(getter, setter) {
+                let get: unsafe extern "C" fn(Id, Sel) -> usize =
+                    std::mem::transmute(objc::msg::entry());
+                let set: unsafe extern "C" fn(Id, Sel, usize) =
+                    std::mem::transmute(objc::msg::entry());
+                set(
+                    to,
+                    objc::sel::get(setter),
+                    get(from, objc::sel::get(getter)),
+                );
+            }
+        }
+        for (getter, setter) in FLAGS {
+            if both(getter, setter) {
+                let get: unsafe extern "C" fn(Id, Sel) -> u8 =
+                    std::mem::transmute(objc::msg::entry());
+                let set: unsafe extern "C" fn(Id, Sel, u8) =
+                    std::mem::transmute(objc::msg::entry());
+                set(
+                    to,
+                    objc::sel::get(setter),
+                    get(from, objc::sel::get(getter)),
+                );
+            }
+        }
+    }
+}
+
+/// `-cellSizeForBounds:`: what the control needs, a wrapping text field's
+/// text broken to the width of `bounds`.
+unsafe extern "C" fn cell_size_for_bounds(
+    receiver: Id,
+    _sel: Sel,
+    bounds: foundation::geometry::NSRect,
+) -> foundation::geometry::NSSize {
+    // SAFETY: an instance of a class laid out as `Cell`.
+    let control = unsafe { (*(receiver as *const Cell)).control };
+    if control.is_null() {
+        return foundation::geometry::NSSize::default();
+    }
+    if let Some(size) = crate::label::cell_size(control, bounds) {
+        return size;
+    }
+    // SAFETY: `-intrinsicContentSize` is `NSSize (id, SEL)` on every view.
+    let size = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
+            std::mem::transmute(objc::msg::entry_returning::<foundation::geometry::NSSize>());
+        f(control, objc::sel::get("intrinsicContentSize"))
+    };
+    foundation::geometry::NSSize {
+        width: size.width.max(0.0),
+        height: size.height.max(0.0),
+    }
+}
+
+/// `-expansionFrameWithFrame:inView:`: where the whole of a cell's contents
+/// would show when `frame` cuts them off, or the zero rect when they fit.
+unsafe extern "C" fn expansion_frame_with_frame(
+    receiver: Id,
+    sel: Sel,
+    frame: foundation::geometry::NSRect,
+    _view: Id,
+) -> foundation::geometry::NSRect {
+    // SAFETY: an instance of a class laid out as `Cell`.
+    let control = unsafe { (*(receiver as *const Cell)).control };
+    let wanted = match control.is_null() {
+        true => None,
+        false => crate::label::full_size(control, frame.size.width),
+    }
+    // SAFETY: the same receiver.
+    .unwrap_or_else(|| unsafe { cell_size(receiver, sel) });
+    if wanted.width <= frame.size.width && wanted.height <= frame.size.height {
+        return foundation::geometry::NSRect::default();
+    }
+    foundation::geometry::NSRect {
+        origin: frame.origin,
+        size: foundation::geometry::NSSize {
+            width: wanted.width.max(frame.size.width),
+            height: wanted.height.max(frame.size.height),
+        },
+    }
+}
+
+unsafe extern "C" fn cell_size(receiver: Id, sel: Sel) -> foundation::geometry::NSSize {
+    let unbounded = foundation::geometry::NSRect {
+        origin: Default::default(),
+        size: foundation::geometry::NSSize {
+            width: f64::MAX,
+            height: f64::MAX,
+        },
+    };
+    // SAFETY: the same receiver.
+    unsafe { cell_size_for_bounds(receiver, sel, unbounded) }
+}
+
+/// How far `NSCell` insets its drawing for a border or a bezel; a bordered
+/// cell takes the border's inset even when it is also bezeled.
+const BORDERED_INSET: f64 = 2.0;
+const BEZELED_INSET: f64 = 3.0;
+
+/// `-[NSCell drawingRectForBounds:]`.
+unsafe extern "C" fn drawing_rect_for_bounds(
+    receiver: Id,
+    _sel: Sel,
+    bounds: foundation::geometry::NSRect,
+) -> foundation::geometry::NSRect {
+    let inset = if ask(receiver, "isBordered", 0) as u8 != 0 {
+        BORDERED_INSET
+    } else if ask(receiver, "isBezeled", 0) as u8 != 0 {
+        BEZELED_INSET
+    } else {
+        return bounds;
+    };
+    // SAFETY: a pure function of its arguments.
+    unsafe { crate::geometry::NSInsetRect(bounds, inset, inset) }
+}
+
 unsafe extern "C" fn cell(receiver: Id, _sel: Sel) -> Id {
     cell_of(receiver)
 }
 
 unsafe extern "C" fn control_view(receiver: Id, _sel: Sel) -> Id {
+    control_of(receiver)
+}
+
+/// Whether a cell was made by a program on its own, backed by a control
+/// only this crate sees.
+pub(crate) fn is_standalone(cell: Id) -> bool {
     // SAFETY: a cell this module made.
-    unsafe { (*(receiver as *const Cell)).control }
+    unsafe { (*(cell as *const Cell)).owns_control != 0 }
+}
+
+/// The control a cell keeps its state in.
+pub(crate) fn control_of(cell: Id) -> Id {
+    // SAFETY: a cell this module made.
+    unsafe { (*(cell as *const Cell)).control }
 }
 
 /// `-accessibilitySetOverrideValue:forAttribute:`, an `NSObject` category.
@@ -394,17 +651,24 @@ enum Slot {
     Editable,
     ArrowPosition,
     UsesItemFromMenu,
+    PreferredEdge,
+    /// Stored inverted, so a fresh pop-up cell alters its selected item's state.
+    KeepsSelectedItemState,
     /// Retained.
     MenuItem,
 }
 
 fn get(cell: Id, slot: Slot) -> usize {
+    get_or(cell, slot, 0)
+}
+
+fn get_or(cell: Id, slot: Slot, default: usize) -> usize {
     state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(cell as usize, slot))
         .copied()
-        .unwrap_or(0)
+        .unwrap_or(default)
 }
 
 fn set(cell: Id, slot: Slot, value: usize) {
@@ -455,6 +719,29 @@ macro_rules! cell_flags {
             set(receiver, $slot, usize::from(value != 0));
         }
     )*};
+}
+
+/// `NSRectEdge`'s `NSMinYEdge`, a fresh pop-up cell's preferred edge.
+const NS_MIN_Y_EDGE: usize = 1;
+
+unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
+    get_or(receiver, Slot::PreferredEdge, NS_MIN_Y_EDGE)
+}
+
+unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
+    set(receiver, Slot::PreferredEdge, edge);
+}
+
+unsafe extern "C" fn alters_state_of_selected_item(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(get(receiver, Slot::KeepsSelectedItemState) == 0)
+}
+
+unsafe extern "C" fn set_alters_state_of_selected_item(receiver: Id, _sel: Sel, value: u8) {
+    set(
+        receiver,
+        Slot::KeepsSelectedItemState,
+        usize::from(value == 0),
+    );
 }
 
 cell_flags! {
@@ -516,7 +803,7 @@ fn is_a(object: Id, class: &std::ffi::CStr) -> bool {
 
 /// The current graphics context's `CGContext`, and whether its user space
 /// grows downward.
-fn current_port() -> Option<(corefoundation::base::CFTypeRef, bool)> {
+pub(crate) fn current_port() -> Option<(corefoundation::base::CFTypeRef, bool)> {
     let class = objc::class::lookup(c"NSGraphicsContext")?;
     let context = ask(class as *const _ as Id, "currentContext", 0) as Id;
     if context.is_null() {
@@ -539,6 +826,7 @@ enum Drawn {
     Combo,
     Search,
     Field,
+    Stepper,
 }
 
 fn drawn_as(cell: Id) -> Option<Drawn> {
@@ -552,6 +840,9 @@ fn drawn_as(cell: Id) -> Option<Drawn> {
     }
     if is_a(cell, c"NSComboBoxCell") {
         return Some(Drawn::Combo);
+    }
+    if is_a(cell, c"NSStepperCell") {
+        return Some(Drawn::Stepper);
     }
     if is_a(cell, c"NSTextFieldCell") {
         return (ask(cell, "isBezeled", 0) as u8 != 0).then_some(Drawn::Field);
@@ -606,6 +897,21 @@ unsafe extern "C" fn draw_interior_with_frame(
     draw_cell(receiver, frame, true);
 }
 
+/// `-[NSButtonCell drawBezelWithFrame:inView:]` into the current graphics
+/// context: a bordered button's bezel, without its title or image. False when
+/// there is no current context to draw into.
+pub(crate) fn draw_bezel(cell: Id, frame: foundation::geometry::NSRect) -> bool {
+    let Some(port) = current_port() else {
+        return false;
+    };
+    if let Some(drawn @ (Drawn::Push | Drawn::Bevel | Drawn::Round | Drawn::Popup { .. })) =
+        drawn_as(cell)
+    {
+        paint(cell, drawn, frame, port);
+    }
+    true
+}
+
 fn draw_cell(cell: Id, frame: foundation::geometry::NSRect, interior: bool) {
     let Some(drawn) = drawn_as(cell) else {
         return;
@@ -613,16 +919,29 @@ fn draw_cell(cell: Id, frame: foundation::geometry::NSRect, interior: bool) {
     if interior && !matches!(drawn, Drawn::Check | Drawn::Radio | Drawn::Disclosure) {
         return;
     }
-    let Some((port, flipped)) = current_port() else {
-        return;
-    };
+    if let Some(port) = current_port() {
+        paint(cell, drawn, frame, port);
+    }
+}
+
+fn paint(
+    cell: Id,
+    drawn: Drawn,
+    frame: foundation::geometry::NSRect,
+    (port, flipped): (corefoundation::base::CFTypeRef, bool),
+) {
     let Some(p) = crate::aqua::Painter::new(port, frame, flipped) else {
         return;
     };
     let size = crate::aqua::Size::from_control_size(get(cell, Slot::ControlSize));
     let key = ask(cell, "keyEquivalent", 0) as Id;
+    // A combo box's arrow is its own button cell, which takes the highlight.
+    let highlighted = match drawn {
+        Drawn::Combo => objc::arc::associated(cell, combo_button_key()),
+        _ => cell,
+    };
     let look = crate::aqua::Look {
-        pressed: ask(cell, "isHighlighted", 0) as u8 != 0,
+        pressed: !highlighted.is_null() && ask(highlighted, "isHighlighted", 0) as u8 != 0,
         disabled: ask(cell, "isEnabled", 1) as u8 == 0,
         focused: get(cell, Slot::ShowsFirstResponder) != 0,
         // SAFETY: a string or nil.
@@ -635,7 +954,18 @@ fn draw_cell(cell: Id, frame: foundation::geometry::NSRect, interior: bool) {
     };
     use crate::aqua;
     match drawn {
-        Drawn::Push => aqua::push_button(&p, frame, size, look),
+        Drawn::Push => {
+            // A push-on-push-off button that is on shows its state the way the
+            // default button looks: in the accent colour.
+            use crate::controls::cell_mask::{CHANGE_BACKGROUND, CHANGE_GRAY};
+            let shows_on = value == aqua::Value::On
+                && ask(cell, "showsStateBy", 0) & (CHANGE_BACKGROUND | CHANGE_GRAY) != 0;
+            let look = aqua::Look {
+                default: look.default || shows_on,
+                ..look
+            };
+            aqua::push_button(&p, frame, size, look)
+        }
         Drawn::Bevel => aqua::bevel_button(&p, frame, look),
         Drawn::Round => aqua::round_button(&p, frame, look),
         Drawn::Check => aqua::check_box(&p, frame, size, value, look),
@@ -646,9 +976,39 @@ fn draw_cell(cell: Id, frame: foundation::geometry::NSRect, interior: bool) {
         }
         Drawn::Popup { pulls_down } => aqua::popup_button(&p, frame, size, look, pulls_down),
         Drawn::Combo => aqua::combo_box(&p, frame, size, look),
-        Drawn::Search => aqua::round_field(&p, frame, look.focused),
-        Drawn::Field => aqua::text_field(&p, frame, look.focused),
+        Drawn::Search => aqua::search_field(&p, frame, look.focused),
+        Drawn::Field => {
+            aqua::text_field_fill(&p, frame);
+            aqua::text_field(&p, frame, look.focused)
+        }
+        Drawn::Stepper => aqua::inc_dec(&p, frame, size, look, None),
     }
+}
+
+fn combo_button_key() -> *const std::ffi::c_void {
+    static KEY: u8 = 0;
+    (&raw const KEY).cast()
+}
+
+/// `-[NSComboBoxCell _buttonCell]`: the private arrow button, made on first
+/// request. Qt's style reaches it through key-value coding to draw a pressed
+/// combo box.
+unsafe extern "C" fn combo_button_cell(receiver: Id, _sel: Sel) -> Id {
+    let existing = objc::arc::associated(receiver, combo_button_key());
+    if !existing.is_null() {
+        return existing;
+    }
+    let class = objc::class::lookup(c"NSButtonCell").expect("declared before its methods");
+    // SAFETY: a fresh cell, initialised as `-init` would.
+    let button = unsafe {
+        init(
+            objc::object::create_instance(class, 0),
+            objc::sel::get("init"),
+        )
+    };
+    objc::arc::set_associated_with_policy(receiver, combo_button_key(), button, 1);
+    objc::arc::release(button);
+    button
 }
 
 /// `-[NSPopUpButtonCell initTextCell:pullsDown:]`
@@ -670,6 +1030,26 @@ unsafe extern "C" fn init_text_cell_pulls_down(
     cell
 }
 
+/// `-drawFocusRingMaskWithFrame:inView:`: nothing, and
+/// `-focusRingMaskBoundsForFrame:inView:`: an empty rectangle - what AppKit's
+/// cells answer, so a caller's focus ring around the mask draws nothing.
+unsafe extern "C" fn draw_focus_ring_mask(
+    _receiver: Id,
+    _sel: Sel,
+    _frame: foundation::geometry::NSRect,
+    _view: Id,
+) {
+}
+
+unsafe extern "C" fn focus_ring_mask_bounds(
+    _receiver: Id,
+    _sel: Sel,
+    _frame: foundation::geometry::NSRect,
+    _view: Id,
+) -> foundation::geometry::NSRect {
+    foundation::geometry::NSRect::default()
+}
+
 pub(crate) fn install() {
     let control = objc::class::lookup(c"NSControl").expect("declared before its methods");
     methods!(control, {
@@ -685,6 +1065,12 @@ pub(crate) fn install() {
         "initTextCell:" => init_text_cell, c"@24@0:8@16";
         "initImageCell:" => init_image_cell, c"@24@0:8@16";
         "dealloc" => dealloc, c"v16@0:8";
+        "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
+        "cellSizeForBounds:" => cell_size_for_bounds,
+            c"{CGSize=dd}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "cellSize" => cell_size, c"{CGSize=dd}16@0:8";
+        "expansionFrameWithFrame:inView:" => expansion_frame_with_frame,
+        c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "controlSize" => control_size, c"Q16@0:8";
         "setControlSize:" => set_control_size, c"v24@0:8Q16";
         "bezelStyle" => bezel_style, c"Q16@0:8";
@@ -709,6 +1095,19 @@ pub(crate) fn install() {
         "setDoubleValue:" => set_double_value, c"v24@0:8d16";
         "drawWithFrame:inView:" => draw_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "drawInteriorWithFrame:inView:" => draw_interior_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "drawFocusRingMaskWithFrame:inView:" => draw_focus_ring_mask,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "focusRingMaskBoundsForFrame:inView:" => focus_ring_mask_bounds,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+    });
+    let slider = objc::class::lookup(c"NSSliderCell").unwrap();
+    methods!(slider, {
+        "defaultValue" => crate::props::get_double, c"d16@0:8";
+        "setDefaultValue:" => crate::props::set_double, c"v24@0:8d16";
+    });
+    let combo_cell = objc::class::lookup(c"NSComboBoxCell").expect("declared before its methods");
+    methods!(combo_cell, {
+        "_buttonCell" => combo_button_cell, c"@16@0:8";
     });
     let popup_cell =
         objc::class::lookup(c"NSPopUpButtonCell").expect("declared before its methods");
@@ -718,6 +1117,17 @@ pub(crate) fn install() {
         "setArrowPosition:" => set_arrow_position, c"v24@0:8Q16";
         "usesItemFromMenu" => uses_item_from_menu, c"c16@0:8";
         "setUsesItemFromMenu:" => set_uses_item_from_menu, c"v20@0:8c16";
+        "preferredEdge" => preferred_edge, c"Q16@0:8";
+        "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
+        "altersStateOfSelectedItem" => alters_state_of_selected_item, c"c16@0:8";
+        "setAltersStateOfSelectedItem:" => set_alters_state_of_selected_item, c"v20@0:8c16";
+    });
+    // On NSStepperCell rather than NSCell: NSButtonCell and NSImageCell
+    // override it in AppKit, and must not inherit NSCell's answer.
+    let stepper_cell = objc::class::lookup(c"NSStepperCell").expect("declared before its methods");
+    methods!(stepper_cell, {
+        "drawingRectForBounds:" => drawing_rect_for_bounds,
+            c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
     });
     methods!(cell_class, {
         "menuItem" => menu_item, c"@16@0:8";
@@ -780,6 +1190,37 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_text_field_cell_measures_without_changing_the_original() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSTextField").expect("NSTextField");
+        let field = objc::object::create_instance(class, 0);
+        let short = foundation::string::from_str("ab");
+        let long = foundation::string::from_str("a much longer string than that");
+        // SAFETY: each selector is one a text field or its cell answers, with
+        // the argument and return types used here.
+        unsafe {
+            send_word(field, "setStringValue:", short as usize);
+            let cell = send(field, "cell") as Id;
+            let copy = send(cell, "copy") as Id;
+            assert!(!copy.is_null() && copy != cell);
+            send_word(copy, "setStringValue:", long as usize);
+            let measure = |cell: Id| {
+                let f: unsafe extern "C" fn(Id, Sel) -> foundation::geometry::NSSize =
+                    std::mem::transmute(
+                        objc::msg::entry_returning::<foundation::geometry::NSSize>(),
+                    );
+                f(cell, objc::sel::get("cellSize"))
+            };
+            assert!(measure(copy).width > measure(cell).width);
+            let kept = send(field, "stringValue") as Id;
+            assert_eq!(foundation::string::bytes(kept), b"ab");
+            objc::arc::release(copy);
+        }
+        objc::arc::release(short);
+        objc::arc::release(long);
+    }
+
+    #[test]
     fn a_program_made_button_cell_keeps_its_button_type() {
         crate::bootstrap();
         let cell = new_button_cell("Remember me");
@@ -798,6 +1239,33 @@ mod tests {
             assert_eq!(foundation::string::bytes(title), b"Remember me");
         }
         objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_button_and_its_cell_share_a_layout_direction() {
+        crate::bootstrap();
+        const GETTER: &str = "userInterfaceLayoutDirection";
+        const SETTER: &str = "setUserInterfaceLayoutDirection:";
+        let class = objc::class::lookup(c"NSButton").expect("NSButton");
+        let button = objc::object::create_instance(class, 0);
+        // SAFETY: each selector is one a button and its cell answer, with the
+        // argument and return types used here.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            assert_eq!(send(cell, GETTER), 0);
+            send_word(cell, SETTER, 1);
+            assert_eq!(send(cell, GETTER), 1);
+            assert_eq!(send(button, GETTER), 1);
+            let copy = send(cell, "copy") as Id;
+            assert_eq!(send(copy, GETTER), 1);
+            objc::arc::release(copy);
+            send_word(button, SETTER, 0);
+            assert_eq!(send(cell, GETTER), 0);
+            // Only right to left itself is right to left.
+            send_word(cell, SETTER, 7);
+            assert_eq!(send(cell, GETTER), 0);
+        }
+        objc::arc::release(button);
     }
 
     #[test]
@@ -855,6 +1323,20 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_slider_cell_keeps_its_control_and_class() {
+        crate::bootstrap();
+        let base = objc::class::lookup(c"NSSliderCell").unwrap();
+        let class = objc::class::allocate_pair(Some(base), c"TestNibSliderCell", 0).unwrap();
+        objc::class::register_pair(class);
+        let slider = objc::object::create_instance(objc::class::lookup(c"NSSlider").unwrap(), 0);
+        super::install_custom_cell(slider, "TestNibSliderCell");
+        let cell = super::cell_of(slider);
+        assert!(super::is_a(cell, c"TestNibSliderCell"));
+        assert_eq!(super::control_of(cell), slider);
+        objc::arc::release(slider);
+    }
+
+    #[test]
     fn a_text_field_cell_answers_what_its_field_does() {
         crate::bootstrap();
         let cell = objc::class::lookup(c"NSTextFieldCell").expect("NSTextFieldCell");
@@ -867,5 +1349,236 @@ mod tests {
         ] {
             assert!(cell.method(objc::sel::get(name)).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_stepper_cell_draws_in_its_bounds_unless_bezeled() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSStepperCell").expect("NSStepperCell");
+        let cell = objc::object::create_instance(class, 0);
+        let bounds = foundation::geometry::NSRect {
+            origin: foundation::geometry::NSPoint { x: 10.0, y: 20.0 },
+            size: foundation::geometry::NSSize {
+                width: 19.0,
+                height: 27.0,
+            },
+        };
+        // SAFETY: `-init`, `-setBezeled:` and `-drawingRectForBounds:` with
+        // their declared types; `NSRect` returns through a buffer, hence the
+        // `_stret` entry.
+        unsafe {
+            let cell = send(cell, "init") as Id;
+            let drawing_rect = |cell: Id| {
+                let f: unsafe extern "C" fn(
+                    Id,
+                    Sel,
+                    foundation::geometry::NSRect,
+                ) -> foundation::geometry::NSRect = std::mem::transmute(objc::msg::entry_stret());
+                f(cell, objc::sel::get("drawingRectForBounds:"), bounds)
+            };
+            assert_eq!(drawing_rect(cell), bounds);
+            send_word(cell, "setBezeled:", 1);
+            let inset = drawing_rect(cell);
+            assert_eq!((inset.origin.x, inset.origin.y), (13.0, 23.0));
+            assert_eq!((inset.size.width, inset.size.height), (13.0, 21.0));
+            objc::arc::release(cell);
+        }
+    }
+
+    #[test]
+    fn a_text_field_and_its_cell_share_one_bezel() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSTextField").expect("NSTextField");
+        let field = objc::object::create_instance(class, 0);
+        // SAFETY: the bezel accessors take and return one BOOL.
+        unsafe {
+            let cell = send(field, "cell") as Id;
+            send_word(field, "setBezeled:", 1);
+            assert_eq!(send(cell, "isBezeled") as u8, 1);
+            send_word(cell, "setBezeled:", 0);
+            assert_eq!(send(field, "isBezeled") as u8, 0);
+        }
+    }
+
+    const SIDE: usize = 32;
+    /// `kCGImageAlphaPremultipliedLast`: RGBA bytes.
+    const PREMULTIPLIED_LAST: u32 = 1;
+
+    /// Run `draw` with a bitmap context over `pixels` current, as Qt draws
+    /// its widgets.
+    fn with_current_bitmap(pixels: &mut [u8; SIDE * SIDE * 4], draw: impl FnOnce()) {
+        let class = objc::class::lookup(c"NSGraphicsContext").expect("NSGraphicsContext");
+        // SAFETY: `pixels` is SIDE rows of SIDE RGBA pixels, and the class
+        // methods take the argument types used here.
+        unsafe {
+            let port = crate::cgcontext::CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                SIDE,
+                SIDE,
+                8,
+                SIDE * 4,
+                std::ptr::null(),
+                PREMULTIPLIED_LAST,
+            );
+            let wrap: unsafe extern "C" fn(Id, Sel, *const std::ffi::c_void, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let context = wrap(
+                objc::class::ptr(class).cast(),
+                objc::sel::get("graphicsContextWithCGContext:flipped:"),
+                port,
+                1,
+            );
+            send_word(
+                objc::class::ptr(class).cast(),
+                "setCurrentContext:",
+                context as usize,
+            );
+            draw();
+            send_word(objc::class::ptr(class).cast(), "setCurrentContext:", 0);
+            crate::cgcontext::CGContextRelease(port);
+        }
+    }
+
+    fn whole() -> foundation::geometry::NSRect {
+        crate::aqua::rect(0.0, 0.0, SIDE as f64, SIDE as f64)
+    }
+
+    #[test]
+    fn a_button_cell_bezel_is_drawn_into_the_current_context() {
+        crate::bootstrap();
+        let cell = new_button_cell("OK");
+        let mut pixels = [0u8; SIDE * SIDE * 4];
+        with_current_bitmap(&mut pixels, || {
+            // SAFETY: `-drawBezelWithFrame:inView:` takes a rect and a view;
+            // Qt passes the button's superview, which may be nil.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    cell,
+                    objc::sel::get("drawBezelWithFrame:inView:"),
+                    whole(),
+                    std::ptr::null_mut(),
+                );
+            }
+        });
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+        objc::arc::release(cell);
+    }
+
+    fn draw_bezel_into(cell: Id, pixels: &mut [u8; SIDE * SIDE * 4]) {
+        with_current_bitmap(pixels, || {
+            // SAFETY: `-drawBezelWithFrame:inView:` takes a rect and a view.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    cell,
+                    objc::sel::get("drawBezelWithFrame:inView:"),
+                    whole(),
+                    std::ptr::null_mut(),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_pop_up_button_cell_bezel_is_drawn_into_the_current_context() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        let mut pixels = [0u8; SIDE * SIDE * 4];
+        draw_bezel_into(cell, &mut pixels);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|[.., alpha]| *alpha != 0)
+        );
+        objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_pop_up_button_cell_prefers_the_min_y_edge_until_told_otherwise() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `NSRectEdge` is word-sized.
+        unsafe {
+            assert_eq!(send(cell, "preferredEdge"), super::NS_MIN_Y_EDGE);
+            // NSMaxXEdge.
+            send_word(cell, "setPreferredEdge:", 2);
+            assert_eq!(send(cell, "preferredEdge"), 2);
+        }
+        objc::arc::release(cell);
+    }
+
+    #[test]
+    fn a_push_on_push_off_bezel_shows_on_in_the_accent_colour() {
+        crate::bootstrap();
+        let centre = (SIDE / 2 * SIDE + SIDE / 2) * 4;
+        let face = |state: usize| {
+            let cell = new_button_cell("");
+            let mut pixels = [0u8; SIDE * SIDE * 4];
+            // SAFETY: each selector takes the word-sized argument given.
+            unsafe {
+                // NSButtonTypePushOnPushOff, NSBezelStyleRounded.
+                send_word(cell, "setButtonType:", 1);
+                send_word(cell, "setBezelStyle:", 1);
+                send_word(cell, "setState:", state);
+            }
+            draw_bezel_into(cell, &mut pixels);
+            objc::arc::release(cell);
+            let [red, _, blue, _] = pixels[centre..centre + 4] else {
+                unreachable!()
+            };
+            (red, blue)
+        };
+        let (red, blue) = face(1);
+        assert!(blue > red.saturating_add(0x40), "on: {red} {blue}");
+        let (red, blue) = face(0);
+        assert!(blue < red.saturating_add(0x20), "off: {red} {blue}");
+    }
+
+    /// The red of a pixel inside a check box drawn in the named appearance.
+    fn check_box_face_in(appearance: &str) -> u8 {
+        let cell = new_button_cell("");
+        let class = objc::class::lookup(c"NSAppearance").expect("NSAppearance");
+        let class = objc::class::ptr(class).cast();
+        let name = foundation::string::from_str(appearance);
+        let mut pixels = [0u8; SIDE * SIDE * 4];
+        // SAFETY: each selector takes the word-sized argument given.
+        unsafe {
+            // NSSwitchButton.
+            send_word(cell, "setButtonType:", 3);
+            let appearance = send_word(class, "appearanceNamed:", name as usize);
+            send_word(class, "setCurrentAppearance:", appearance);
+            with_current_bitmap(&mut pixels, || {
+                let f: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    cell,
+                    objc::sel::get("drawWithFrame:inView:"),
+                    whole(),
+                    std::ptr::null_mut(),
+                );
+            });
+            send_word(class, "setCurrentAppearance:", 0);
+        }
+        objc::arc::release(name);
+        objc::arc::release(cell);
+        // The box is drawn at the frame's leading edge, vertically centred.
+        let inside = (SIDE / 2 * SIDE + 8) * 4;
+        pixels[inside]
+    }
+
+    #[test]
+    fn a_check_box_is_drawn_in_the_current_appearance() {
+        crate::bootstrap();
+        assert!(check_box_face_in(crate::appearance::AQUA) > 0xe0);
+        assert!(check_box_face_in(crate::appearance::DARK_AQUA) < 0x80);
     }
 }

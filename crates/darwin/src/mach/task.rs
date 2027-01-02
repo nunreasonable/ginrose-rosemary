@@ -31,7 +31,7 @@ pub extern "C" fn mach_host_self() -> Name {
 /// adds a user reference the caller is expected to deallocate. The name is a
 /// [`Right::Thread`], so `thread_info` on it answers about this thread.
 pub extern "C" fn mach_thread_self() -> Name {
-    let pid = starnix::process::me();
+    let pid = crate::process::host_self();
     let tid = crate::process::thread_id();
     space::insert_thread(pid, tid)
 }
@@ -84,7 +84,7 @@ struct Registration {
     /// straight away. Without it the handler's port would look abandoned the
     /// moment it was installed. Closed when the registration is replaced, and
     /// by the host when this process exits.
-    _held: Option<std::os::fd::OwnedFd>,
+    _held: Option<libc::os::fd::OwnedFd>,
 }
 
 fn registrations() -> &'static std::sync::Mutex<Vec<Registration>> {

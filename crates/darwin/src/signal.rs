@@ -1,7 +1,8 @@
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use starnix::signal::{Code, Info, Machine};
+pub use starnix::signal::Code;
+use starnix::signal::{Info, Machine};
 
 use crate::translation::DarwinTranslation;
 
@@ -145,15 +146,23 @@ pub fn unraisable(darwin: i32) -> bool {
     (1..=31).contains(&darwin) && signal_to_host(darwin).is_none()
 }
 
-const SA_SIGINFO: u32 = 0x0040;
+/// Darwin's `sa_flags` the runtime itself looks at.
+pub mod flag {
+    pub const SA_ONSTACK: u32 = 0x0001;
+    pub const SA_RESTART: u32 = 0x0002;
+    pub const SA_RESETHAND: u32 = 0x0004;
+    pub const SA_NODEFER: u32 = 0x0010;
+    pub const SA_SIGINFO: u32 = 0x0040;
+}
+use flag::SA_SIGINFO;
 
 /// Darwin's `SA_*` bits against the host's.
 const FLAGS: [(u32, c_int); 7] = [
-    (0x0001, libc::SA_ONSTACK),
-    (0x0002, libc::SA_RESTART),
-    (0x0004, libc::SA_RESETHAND),
+    (flag::SA_ONSTACK, libc::SA_ONSTACK),
+    (flag::SA_RESTART, libc::SA_RESTART),
+    (flag::SA_RESETHAND, libc::SA_RESETHAND),
     (0x0008, libc::SA_NOCLDSTOP),
-    (0x0010, libc::SA_NODEFER),
+    (flag::SA_NODEFER, libc::SA_NODEFER),
     (0x0020, libc::SA_NOCLDWAIT),
     (SA_SIGINFO, libc::SA_SIGINFO),
 ];
@@ -211,6 +220,30 @@ pub fn mask_from_host(host: &libc::sigset_t) -> u32 {
             signal_to_host(*signum).is_some_and(|h| unsafe { libc::sigismember(host, h) } == 1)
         })
         .fold(0, |out, signum| out | darwin_bit(signum))
+}
+
+/// Block the Darwin signals in `mask` on this thread too, answering with what was
+/// blocked before. Async-signal-safe.
+pub fn block(mask: u32) -> u32 {
+    let wanted = mask_to_host(mask);
+    // SAFETY: filled in below.
+    let mut old: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: two live sets.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &wanted, &mut old) };
+    mask_from_host(&old)
+}
+
+/// Block exactly the Darwin signals in `mask` on this thread, leaving those only
+/// the host has as they are. Async-signal-safe.
+pub fn set_mask(mask: u32) {
+    // SAFETY: filled in below.
+    let mut host: libc::sigset_t = unsafe { core::mem::zeroed() };
+    // SAFETY: live sets, or null for one not wanted.
+    unsafe {
+        libc::pthread_sigmask(libc::SIG_BLOCK, core::ptr::null(), &mut host);
+        mask_into_host(mask, &mut host);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &host, core::ptr::null_mut());
+    }
 }
 
 const SS_ONSTACK: i32 = 0x0001;
@@ -379,6 +412,16 @@ pub struct Siginfo {
 }
 
 impl Siginfo {
+    /// What the kernel reports for a signal the instruction at `addr` raised.
+    pub fn raised(darwin: i32, code: Code, addr: u64) -> Siginfo {
+        let info = Info {
+            code,
+            addr: addr as usize,
+            ..Default::default()
+        };
+        Siginfo::new(darwin, &info)
+    }
+
     pub(crate) fn new(darwin: i32, info: &Info) -> Siginfo {
         let status = match info.code {
             Code::Killed | Code::Dumped | Code::Stopped | Code::Trapped => {
@@ -450,14 +493,26 @@ fn code_to_darwin(code: Code) -> i32 {
     }
 }
 
+/// The context an `SA_SIGINFO` handler is given, in Darwin's layout for this CPU.
 #[repr(C)]
-struct Ucontext {
+pub struct Ucontext {
     onstack: i32,
     sigmask: u32,
     stack: Stack,
     link: u64,
     mcsize: u64,
     mcontext: *mut Mcontext,
+}
+
+impl Ucontext {
+    /// The Darwin signals blocked again once the handler returns.
+    pub fn sigmask(&self) -> u32 {
+        self.sigmask
+    }
+
+    pub fn set_sigmask(&mut self, mask: u32) {
+        self.sigmask = mask;
+    }
 }
 
 /// Darwin's `mcontext64`.
@@ -705,6 +760,53 @@ fn default_ignored(darwin: i32) -> bool {
     )
 }
 
+/// Signals whose default action is to stop the process.
+fn default_stops(darwin: i32) -> bool {
+    use signum::*;
+    matches!(darwin, SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
+/// Make [`deliver`] the host handler for `host`. Async-signal-safe.
+fn install_deliver(host: c_int) -> c_int {
+    // SAFETY: a zeroed `struct sigaction` is valid on every host.
+    let mut act: libc::sigaction = unsafe { core::mem::zeroed() };
+    act.sa_sigaction = deliver as *const () as libc::sighandler_t;
+    act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+    // SAFETY: a live structure; no old one is asked for.
+    unsafe { libc::sigaction(host, &act, core::ptr::null_mut()) }
+}
+
+/// Take the default stop action for `host` from inside [`deliver`], and put
+/// [`deliver`] back once the process continues so a watcher sees the next one.
+///
+/// The signal itself is raised, not `SIGSTOP`, so a parent's `waitpid` reports
+/// it and the kernel still discards it for an orphaned process group.
+///
+/// FIXME (ACCURACY): a stop signal arriving between `SIGCONT` and the
+/// reinstall stops the process without reaching a watcher.
+///
+/// # Safety
+///
+/// Called only from [`deliver`] running for `host`.
+unsafe fn replay_stop(host: c_int, slot: usize) {
+    // SAFETY: all async-signal-safe; the set and old mask are live locals.
+    unsafe {
+        libc::signal(host, libc::SIG_DFL);
+        let mut unblock: libc::sigset_t = core::mem::zeroed();
+        libc::sigemptyset(&mut unblock);
+        libc::sigaddset(&mut unblock, host);
+        let mut old: libc::sigset_t = core::mem::zeroed();
+        // Unblocked, the raise is acted on before it returns: the process
+        // stops here and resumes here on SIGCONT.
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, &mut old);
+        libc::raise(host);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, core::ptr::null_mut());
+    }
+    if observed(slot) {
+        install_deliver(host);
+    }
+}
+
 /// Start (`on`) or stop watching `darwin` for `EVFILT_SIGNAL`, answering with
 /// the host `errno` on failure.
 pub fn observe(darwin: i32, on: bool) -> Result<(), c_int> {
@@ -755,18 +857,23 @@ pub fn observe(darwin: i32, on: bool) -> Result<(), c_int> {
             };
             GUEST_SIGINFO[slot].store(false, Ordering::Release);
             GUEST_HANDLERS[slot].store(handler, Ordering::Release);
-            // SAFETY: as above.
-            let mut act: libc::sigaction = unsafe { core::mem::zeroed() };
-            act.sa_sigaction = deliver as *const () as libc::sighandler_t;
-            act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-            // SAFETY: two live structures.
-            if unsafe { libc::sigaction(host_signum, &act, core::ptr::null_mut()) } != 0 {
+            if install_deliver(host_signum) != 0 {
                 return Err(crate::errno::get());
             }
         }
     }
     OBSERVERS[slot].fetch_add(1, Ordering::AcqRel);
     Ok(())
+}
+
+/// Whether [`deliver`] interrupts recompiled code, which runs in floating-point modes
+/// that are not the host's.
+static GUEST_FP_MODES: AtomicBool = AtomicBool::new(false);
+
+/// Have every handler start in the host's default floating-point modes. A native guest's
+/// handler inherits the interrupted code's instead, as on Darwin.
+pub fn enter_handlers_in_default_fp_modes() {
+    GUEST_FP_MODES.store(true, Ordering::Release);
 }
 
 type Handler1 = extern "C" fn(c_int);
@@ -776,24 +883,26 @@ type Handler3 = extern "C" fn(c_int, *mut Siginfo, *mut Ucontext);
 /// the signal: a store to a page the code cache write-protected. Zero when unset.
 static FAULT_FILTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, and
-/// return without delivering when it answers true. `filter` must be
-/// async-signal-safe.
-pub fn set_fault_filter(filter: fn(c_int, *mut libc::siginfo_t) -> bool) {
+/// Have [`deliver`] ask `filter` about every `SIGSEGV` and `SIGBUS` first, with
+/// the kernel's `siginfo_t` and context, and return without delivering when it
+/// answers true. `filter` must be async-signal-safe.
+pub fn set_fault_filter(filter: FaultFilter) {
     FAULT_FILTER.store(filter as usize, Ordering::Release);
 }
 
-fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
+/// See [`set_fault_filter`].
+pub type FaultFilter = fn(c_int, *mut libc::siginfo_t, *mut c_void) -> bool;
+
+fn filtered(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) -> bool {
     if host != libc::SIGSEGV && host != libc::SIGBUS {
         return false;
     }
-    type Filter = fn(c_int, *mut libc::siginfo_t) -> bool;
     match FAULT_FILTER.load(Ordering::Acquire) {
         0 => false,
         f => {
-            // SAFETY: only ever stored from a `Filter` by `set_fault_filter`.
-            let filter: Filter = unsafe { core::mem::transmute::<usize, Filter>(f) };
-            filter(host, info)
+            // SAFETY: only ever stored from a `FaultFilter` by `set_fault_filter`.
+            let filter: FaultFilter = unsafe { core::mem::transmute::<usize, FaultFilter>(f) };
+            filter(host, info, context)
         }
     }
 }
@@ -802,20 +911,30 @@ fn filtered(host: c_int, info: *mut libc::siginfo_t) -> bool {
 /// an `SA_SIGINFO` handler both structures, rebuilt in Darwin's numbering and
 /// layout. Async-signal-safe: no allocation, no locks.
 extern "C" fn deliver(host: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
-    if filtered(host, info) {
+    if GUEST_FP_MODES.load(Ordering::Relaxed) {
+        starnix::fp::enter_default_modes();
+    }
+    if filtered(host, info, context) {
         return;
     }
     let Some(darwin) = signal_from_host(host) else {
         return;
     };
     let slot = darwin as usize;
+    let handler = GUEST_HANDLERS[slot].load(Ordering::Acquire);
+    // Only here because a kqueue watches it: the default action still
+    // applies. A stop is replayed before the watcher is told, which it could
+    // not have read while stopped, so a report means the watch is back.
+    let watched_default = handler == 0 && observed(slot);
+    if watched_default && default_stops(darwin) {
+        // SAFETY: running for `host`.
+        unsafe { replay_stop(host, slot) };
+    }
     DELIVERED[slot].fetch_add(1, Ordering::AcqRel);
     crate::kqueue::signalled();
-    let handler = GUEST_HANDLERS[slot].load(Ordering::Acquire);
     if is_sentinel(handler) {
-        // Only here because a kqueue watches it: the default action still
-        // applies, and is replayed now that the watcher has been told.
-        if handler == 0 && observed(slot) && !default_ignored(darwin) {
+        if watched_default && !default_stops(darwin) && !default_ignored(darwin) {
+            // The process ends, so the handler need not come back.
             // SAFETY: both are async-signal-safe.
             unsafe {
                 libc::signal(host, libc::SIG_DFL);
@@ -891,6 +1010,18 @@ unsafe fn deliver_siginfo(
 
 fn delivers(host_handler: libc::sighandler_t) -> bool {
     host_handler == deliver as *const () as libc::sighandler_t
+}
+
+/// A handler the host installed, as the guest sees it: the default.
+///
+/// It is the runtime's or a host library's, takes Linux's `siginfo_t` and
+/// context, and a Darwin process would not have had one. A guest that chains
+/// to it - HotSpot does, for a fault it does not own - would pass it Darwin's.
+fn guest_view(host_handler: libc::sighandler_t) -> u64 {
+    match is_sentinel(host_handler as u64) {
+        true => host_handler as u64,
+        false => libc::SIG_DFL as u64,
+    }
 }
 
 /// Install `handler` for `slot` behind [`deliver`], returning what to give
@@ -973,17 +1104,27 @@ pub unsafe fn sigaction(
         && let Some(old) = old
     {
         let through_us = delivers(host_old.sa_sigaction);
-        let mut flags = flags_from_host(host_old.sa_flags);
-        if through_us && !previous_siginfo {
-            flags &= !SA_SIGINFO;
-        }
-        *old = Disposition {
-            handler: match through_us {
-                true => previous_handler,
-                false => host_old.sa_sigaction as u64,
+        *old = match through_us {
+            true => {
+                let mut flags = flags_from_host(host_old.sa_flags);
+                if !previous_siginfo {
+                    flags &= !SA_SIGINFO;
+                }
+                Disposition {
+                    handler: previous_handler,
+                    mask: mask_from_host(&host_old.sa_mask),
+                    flags,
+                }
+            }
+            false if is_sentinel(host_old.sa_sigaction as u64) => Disposition {
+                handler: host_old.sa_sigaction as u64,
+                mask: mask_from_host(&host_old.sa_mask),
+                flags: flags_from_host(host_old.sa_flags),
             },
-            mask: mask_from_host(&host_old.sa_mask),
-            flags,
+            false => Disposition {
+                handler: guest_view(host_old.sa_sigaction),
+                ..Disposition::default()
+            },
         };
     }
     rc
@@ -1015,7 +1156,7 @@ pub unsafe fn signal(darwin_signum: i32, handler: u64) -> u64 {
     let old = unsafe { libc::signal(host_signum, installed) };
     match delivers(old) {
         true => previous,
-        false => old as u64,
+        false => guest_view(old),
     }
 }
 
@@ -1027,6 +1168,20 @@ pub unsafe fn signal(darwin_signum: i32, handler: u64) -> u64 {
 pub unsafe fn fault_address(info: &libc::siginfo_t) -> u64 {
     // SAFETY: the caller's guarantee.
     unsafe { starnix::signal::info(info) }.addr as u64
+}
+
+/// The signal and code an x86-64 Darwin process receives for a memory fault the
+/// host raised as `host` with `code`.
+///
+/// xnu raises `SIGSEGV` for an access to an address with nothing mapped and
+/// `SIGBUS` for every other bad access.
+pub fn memory_fault(host: c_int, code: Code) -> Option<(i32, Code)> {
+    use starnix::signal::MemoryFault;
+    Some(match starnix::signal::memory_fault(host, code)? {
+        MemoryFault::Unmapped => (signum::SIGSEGV, Code::Unmapped),
+        MemoryFault::Refused => (signum::SIGBUS, Code::NoSuchAddress),
+        MemoryFault::Misaligned => (signum::SIGBUS, Code::Misaligned),
+    })
 }
 
 /// The program counter the kernel interrupted, or `None` where it cannot be
@@ -1422,16 +1577,11 @@ pub mod entry {
     ]);
 
     exports::exports! {
-        functions {
+        functions in crate::library::SYSTEM_C {
             "signal" => signal_,
             "sigaction" => sigaction_,
-            "sigprocmask" => sigprocmask_,
-            "pthread_sigmask" => pthread_sigmask_,
             "sigaltstack" => sigaltstack_,
-            "sigsuspend" => sigsuspend_,
-            "sigpending" => sigpending_,
             "raise" => raise_,
-            "kill" => kill_,
             "killpg" => killpg_,
             "sigemptyset" => sigemptyset_,
             "sigfillset" => sigfillset_,
@@ -1441,7 +1591,16 @@ pub mod entry {
             "strsignal" => strsignal_,
             "psignal" => psignal_,
         }
-        constants {
+        functions in crate::library::SYSTEM_KERNEL {
+            "sigprocmask" => sigprocmask_,
+            "sigsuspend" => sigsuspend_,
+            "sigpending" => sigpending_,
+            "kill" => kill_,
+        }
+        functions in crate::library::SYSTEM_PTHREAD {
+            "pthread_sigmask" => pthread_sigmask_,
+        }
+        constants in crate::library::SYSTEM_C {
             // Data: the guest indexes the array at this address.
             "sys_signame" => &raw const SYS_SIGNAME as u64,
         }
@@ -1526,7 +1685,7 @@ pub mod entry {
 
         #[test]
         fn signal_zero_probes_existence_rather_than_being_translated() {
-            let me = starnix::process::me();
+            let me = crate::process::host_self();
             assert_eq!(kill_(me, 0), 0);
             assert_eq!(kill_(me, 99), -1, "not a signal");
         }
@@ -1585,6 +1744,25 @@ mod tests {
 
     fn real() -> std::sync::MutexGuard<'static, ()> {
         REAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    extern "C" fn host_handler(_: c_int) {}
+
+    #[test]
+    fn a_host_installed_handler_reads_back_as_the_default() {
+        let _real = real();
+        let host = signal_to_host(signum::SIGURG).unwrap();
+        // SAFETY: a handler that does nothing, then the old disposition put back.
+        unsafe {
+            let mut action: libc::sigaction = core::mem::zeroed();
+            action.sa_sigaction = host_handler as *const () as libc::sighandler_t;
+            let mut saved: libc::sigaction = core::mem::zeroed();
+            libc::sigaction(host, &action, &mut saved);
+            let mut back = Disposition::default();
+            assert_eq!(sigaction(signum::SIGURG, None, Some(&mut back)), 0);
+            libc::sigaction(host, &saved, core::ptr::null_mut());
+            assert_eq!(back, Disposition::default());
+        }
     }
 
     #[test]
@@ -1804,8 +1982,10 @@ mod tests {
         }
         let (info, mcsize, pc, mask) = SEEN.lock().unwrap().take().expect("the handler ran");
         assert_eq!(info.signo, signum::SIGURG);
+        // XNU reports a `kill` with code 0, which a native process also sees.
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(info.code, 0x10001, "SI_USER");
-        assert_eq!(info.pid, starnix::process::me());
+        assert_eq!(info.pid, crate::process::host_self());
         assert_eq!(mcsize, size_of::<Mcontext>() as u64);
         assert_ne!(pc, 0);
         assert_eq!(
@@ -1873,6 +2053,8 @@ mod tests {
         assert_eq!(value, 0x5afe);
         let seen = FAULTED_AT.load(Ordering::SeqCst);
         assert_eq!(seen & 0xffff_ffff_ffff, 0x18, "si_addr");
+        // `0x18` is inside macOS's inaccessible `__PAGEZERO`, not unmapped.
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(seen >> 48, 1, "SEGV_MAPERR");
     }
 }

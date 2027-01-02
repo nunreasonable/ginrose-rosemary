@@ -8,12 +8,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use foundation::geometry::{NSPoint, NSRect};
+use foundation::geometry::{NSPoint, NSRect, NSSize};
 use objc::object::Id;
 use objc::sel::Sel;
 
 use crate::define::methods;
 use crate::view;
+
+pub(crate) const WILL_POP_UP: &str = "NSPopUpButtonWillPopUpNotification";
+pub(crate) const CELL_WILL_POP_UP: &str = "NSPopUpButtonCellWillPopUpNotification";
 
 #[derive(Clone, Copy)]
 struct Popup {
@@ -105,10 +108,7 @@ unsafe fn send_id(receiver: Id, selector: &str, argument: Id) -> Id {
 
 fn send_get(receiver: Id, selector: &str) -> Id {
     // SAFETY: every selector passed here is a getter answering an object.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get(selector))
-    }
+    unsafe { objc::msg_send!(receiver, objc::sel::get(selector); Id) }
 }
 
 fn menu_of(button: Id) -> Id {
@@ -140,6 +140,46 @@ fn selected_item(button: Id) -> Id {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Whether selecting an item turns it on and the one it replaces off: the
+/// cell's `altersStateOfSelectedItem`, and never for a pull-down, whose
+/// selection is not shown.
+fn alters_item_state(button: Id) -> bool {
+    if state(button).pulls_down {
+        return false;
+    }
+    // SAFETY: `-altersStateOfSelectedItem` is `BOOL (id, SEL)` on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(button),
+            objc::sel::get("altersStateOfSelectedItem"),
+        ) != 0
+    }
+}
+
+fn set_item_state(item: Id, on: bool) {
+    if item.is_null() {
+        return;
+    }
+    // SAFETY: `-setState:` is `void (id, SEL, NSControlStateValue)` on an item.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc::msg::entry());
+        f(item, objc::sel::get("setState:"), isize::from(on));
+    }
+}
+
+/// Select the item at `index`, or none for -1, turning the previous
+/// selection off and the new one on when the cell alters item states.
+fn select(button: Id, index: isize) {
+    let old = selected_item(button);
+    update(button, |popup| popup.selected = index);
+    let new = selected_item(button);
+    if old != new && alters_item_state(button) {
+        set_item_state(old, false);
+        set_item_state(new, true);
+    }
+}
+
 /// Keep the selection pointing at an item, as AppKit's does after a change:
 /// the first item when there was none and one was added.
 fn settle_selection(button: Id) {
@@ -152,6 +192,9 @@ fn settle_selection(button: Id) {
             popup.selected = 0;
         }
     });
+    if alters_item_state(button) {
+        set_item_state(selected_item(button), true);
+    }
 }
 
 unsafe extern "C" fn init_with_frame_pulls_down(
@@ -385,13 +428,14 @@ unsafe extern "C" fn index_of_item_with_tag(receiver: Id, _sel: Sel, tag: isize)
 
 unsafe extern "C" fn select_item_at_index(receiver: Id, _sel: Sel, index: isize) {
     let count = items(receiver).len() as isize;
-    update(receiver, |popup| {
-        popup.selected = if (0..count).contains(&index) {
+    select(
+        receiver,
+        if (0..count).contains(&index) {
             index
         } else {
             -1
-        };
-    });
+        },
+    );
 }
 
 unsafe extern "C" fn select_item(receiver: Id, sel: Sel, item: Id) {
@@ -493,37 +537,115 @@ unsafe extern "C" fn synchronize_title(receiver: Id, _sel: Sel) {
     crate::backing::needs_display(receiver);
 }
 
+/// `-preferredEdge`, which AppKit answers from the button's cell.
+unsafe extern "C" fn preferred_edge(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: `-preferredEdge` is `NSRectEdge (id, SEL)` on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(receiver),
+            objc::sel::get("preferredEdge"),
+        )
+    }
+}
+
+/// `-setPreferredEdge:`, which AppKit hands to the button's cell.
+unsafe extern "C" fn set_preferred_edge(receiver: Id, _sel: Sel, edge: usize) {
+    // SAFETY: `-setPreferredEdge:` is `void (id, SEL, NSRectEdge)` on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(receiver),
+            objc::sel::get("setPreferredEdge:"),
+            edge,
+        );
+    }
+}
+
 fn autoreleased(text: &str) -> Id {
     objc::arc::autorelease(foundation::string::from_str(text))
 }
 
-/// `-mouseDown:`: the menu, under the button, with the selected item marked.
+/// `-mouseDown:`: the cell attaches the menu under the button.
 unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, _event: Id) {
     if !crate::controls::is_enabled(receiver) {
         return;
     }
-    // SAFETY: a view of this crate's.
-    let window = unsafe { view::window_of(receiver) };
-    // SAFETY: as above.
-    let Some(frame) = (unsafe { view::presentation_frame(receiver) }) else {
+    let bounds = view::bounds_of(receiver);
+    // SAFETY: `-attachPopUpWithFrame:inView:` is `void (id, SEL, NSRect, id)`
+    // on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, Id) = std::mem::transmute(objc::msg::entry());
+        f(
+            crate::cell::cell_of(receiver),
+            objc::sel::get("attachPopUpWithFrame:inView:"),
+            bounds,
+            receiver,
+        );
+    }
+}
+
+/// `-[NSPopUpButtonCell attachPopUpWithFrame:inView:]`: the menu, open under
+/// `frame` of `view` with the selected item checked, after the will-pop-up
+/// notifications. Choosing an item is left to the menu tracker.
+unsafe extern "C" fn attach_pop_up(cell: Id, _sel: Sel, frame: NSRect, view: Id) {
+    let button = crate::cell::control_of(cell);
+    if button.is_null() {
+        return;
+    }
+    foundation::notification::post(CELL_WILL_POP_UP, cell, std::ptr::null_mut());
+    // A standalone cell's control is this crate's own, which no program sees.
+    if !crate::cell::is_standalone(cell) {
+        foundation::notification::post(WILL_POP_UP, button, std::ptr::null_mut());
+    }
+    // SAFETY: a view of this crate's, or nil.
+    let window = unsafe { view::window_of(view) };
+    if window.is_null() {
+        return;
+    }
+    let in_window = view::convert_rect(frame, view, std::ptr::null_mut());
+    let Some(on_surface) = crate::window::rect_to_surface(window, in_window) else {
         return;
     };
-    let density = f64::from(frame.window_width)
-        / f64::from(sdl3::video::window_size(frame.window).map_or(1, |(w, _)| w.max(1)));
-    let density = if density > 0.0 { density } else { 1.0 };
-    let x = (f64::from(frame.x) / density) as f32;
-    let below = ((f64::from(frame.y) + f64::from(frame.height)) / density) as f32;
-    let popup = state(receiver);
-    // The selected item checked, as a pop-up's menu shows it.
-    for (at, item) in items(receiver).into_iter().enumerate() {
-        let on = !popup.pulls_down && at as isize == popup.selected;
-        // SAFETY: `-setState:` is `void (id, SEL, NSInteger)` on an item.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc::msg::entry());
-            f(item, objc::sel::get("setState:"), isize::from(on));
-        }
+    let popup = state(button);
+    let below = on_surface.origin.y + on_surface.size.height;
+    crate::decor::pop_up(
+        window,
+        popup.menu as Id,
+        on_surface.origin.x as f32,
+        below as f32,
+        button,
+    );
+}
+
+/// `-[NSPopUpButtonCell dismissPopUp]`: close the menu if it is open.
+unsafe extern "C" fn dismiss_pop_up(cell: Id, _sel: Sel) {
+    let button = crate::cell::control_of(cell);
+    if !button.is_null() {
+        crate::decor::cancel_tracking(menu_of(button));
     }
-    crate::decor::pop_up(window, popup.menu as Id, x, below, receiver);
+}
+
+/// `-[NSPopUpButtonCell performClickWithFrame:inView:]`: the menu, attached
+/// as a click attaches it, and tracked until it closes, as AppKit returns
+/// only then.
+unsafe extern "C" fn perform_click_with_frame(cell: Id, _sel: Sel, frame: NSRect, view: Id) {
+    let button = crate::cell::control_of(cell);
+    if button.is_null() || !crate::controls::is_enabled(button) {
+        return;
+    }
+    // SAFETY: `-attachPopUpWithFrame:inView:` is `void (id, SEL, NSRect, id)`
+    // on a pop-up cell.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, Id) = std::mem::transmute(objc::msg::entry());
+        f(
+            cell,
+            objc::sel::get("attachPopUpWithFrame:inView:"),
+            frame,
+            view,
+        );
+    }
+    crate::decor::run_while_open(menu_of(button));
 }
 
 /// An item of `button`'s menu was chosen in the tracker: select it, then send
@@ -532,7 +654,7 @@ pub(crate) fn chose(button: Id, item: Id) {
     // SAFETY: the button the tracker was opened for, and an item of its menu.
     let index = unsafe { index_of_item(button, objc::sel::get("indexOfItem:"), item) };
     if !state(button).pulls_down {
-        update(button, |popup| popup.selected = index);
+        select(button, index);
     }
     // SAFETY: `-action` is `SEL (id, SEL)` on an item.
     let has_action = unsafe {
@@ -543,6 +665,53 @@ pub(crate) fn chose(button: Id, item: Id) {
         true => crate::menu::perform(item),
         // SAFETY: `-performClick:` is `void (id, SEL, id)` on a button.
         false => crate::controls::send_action(button),
+    }
+}
+
+/// `-intrinsicContentSize`: wide enough for the widest item's title and the
+/// arrows, as tall as AppKit's pop-up bezel at the control's size.
+unsafe extern "C" fn intrinsic_content_size(receiver: Id, _sel: Sel) -> NSSize {
+    let responds = |sel: &str| {
+        // SAFETY: a live object.
+        unsafe { objc::object::class_of(receiver) }
+            .is_some_and(|c| c.method(objc::sel::get(sel)).is_some())
+    };
+    let control_size = match responds("controlSize") {
+        // SAFETY: `NSControlSize (id, SEL)`.
+        true => unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get("controlSize"))
+        },
+        false => 0,
+    };
+    // `NSControlSizeRegular`, `Small` and `Mini`.
+    let height = match control_size {
+        1 => 17.0,
+        2 => 14.0,
+        _ => 20.0,
+    };
+    let Some((font, size)) = crate::label::chrome_font(send_get(receiver, "font")) else {
+        return NSSize {
+            width: -1.0,
+            height,
+        };
+    };
+    let titles: Vec<String> = match state(receiver).pulls_down {
+        true => items(receiver)
+            .first()
+            .map(|i| title_of(*i))
+            .into_iter()
+            .collect(),
+        false => items(receiver).iter().map(|i| title_of(*i)).collect(),
+    };
+    let widest = titles
+        .iter()
+        .map(|t| font.measure(t, size as f32))
+        .fold(0.0f32, f32::max);
+    // The title's inset, the arrows, and the gap before them; see `draw_rect`.
+    NSSize {
+        width: (f64::from(widest) + 8.0 + 16.0 + 12.0).ceil(),
+        height,
     }
 }
 
@@ -559,17 +728,30 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let mut pixels = vec![0u8; width * height * 4];
     let mut canvas = chrome::Canvas::new(&mut pixels, width, height, width * 4, density as f32);
     let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
-    canvas.fill_rounded_rect(
-        chrome::Rect::new(1.0, 1.0, w - 2.0, h - 3.0),
-        4.0,
-        chrome::Color::rgba(255, 255, 255, 1.0),
-    );
-    canvas.stroke_rounded_rect(
-        chrome::Rect::new(1.5, 1.5, w - 3.0, h - 4.0),
-        4.0,
-        1.0,
-        chrome::Color::rgba(0, 0, 0, 0.3),
-    );
+    // A borderless pop-up is its title and arrows on whatever is behind it,
+    // in the appearance's label colour.
+    // SAFETY: `-isBordered` is `BOOL (id, SEL)`.
+    let bordered = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+        f(receiver, objc::sel::get("isBordered")) != 0
+    };
+    if bordered {
+        canvas.fill_rounded_rect(
+            chrome::Rect::new(1.0, 1.0, w - 2.0, h - 3.0),
+            4.0,
+            chrome::Color::rgba(255, 255, 255, 1.0),
+        );
+        canvas.stroke_rounded_rect(
+            chrome::Rect::new(1.5, 1.5, w - 3.0, h - 4.0),
+            4.0,
+            1.0,
+            chrome::Color::rgba(0, 0, 0, 0.3),
+        );
+    }
+    let ink = match !bordered && crate::appearance::is_dark() {
+        true => 255,
+        false => 0,
+    };
     let enabled = crate::controls::is_enabled(receiver);
     let alpha = if enabled { 0.85 } else { 0.35 };
     let font: Option<(Arc<chrome::Font>, f64)> =
@@ -586,7 +768,7 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         });
         let line = font.truncate(&title, size, (w - 12.0 - arrows).max(0.0));
         let baseline = font.centered_baseline(size, 0.0, h - 1.0);
-        let color = chrome::Color::rgba(0, 0, 0, alpha);
+        let color = chrome::Color::rgba(ink, ink, ink, alpha);
         canvas.draw_text(&line, &font, size, chrome::Point::new(8.0, baseline), color);
         let glyph = if state(receiver).pulls_down {
             "\u{25BE}"
@@ -658,7 +840,209 @@ pub(crate) fn install() {
         "setAutoenablesItems:" => set_autoenables_items, c"v20@0:8c16";
         "autoenablesItems" => autoenables_items, c"c16@0:8";
         "synchronizeTitleAndSelectedItem" => synchronize_title, c"v16@0:8";
+        "preferredEdge" => preferred_edge, c"Q16@0:8";
+        "setPreferredEdge:" => set_preferred_edge, c"v24@0:8Q16";
         "mouseDown:" => mouse_down, c"v24@0:8@16";
         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "intrinsicContentSize" => intrinsic_content_size, c"{CGSize=dd}16@0:8";
     });
+    let cell = objc::class::lookup(c"NSPopUpButtonCell").expect("declared in crate::classes");
+    methods!(cell, {
+        "attachPopUpWithFrame:inView:" => attach_pop_up,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "dismissPopUp" => dismiss_pop_up, c"v16@0:8";
+        "performClickWithFrame:inView:" => perform_click_with_frame,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    unsafe fn send(receiver: Id, selector: &str) -> usize {
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get(selector))
+        }
+    }
+
+    unsafe fn send_word(receiver: Id, selector: &str, value: usize) {
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get(selector), value)
+        }
+    }
+
+    #[test]
+    fn a_pop_up_button_keeps_its_preferred_edge_in_its_cell() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButton").expect("NSPopUpButton");
+        // SAFETY: a fresh button and `-init`.
+        let button = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `NSRectEdge` is word-sized; `-cell` answers an object.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            // NSMaxXEdge.
+            send_word(button, "setPreferredEdge:", 2);
+            assert_eq!(send(cell, "preferredEdge"), 2);
+            // NSMinXEdge.
+            send_word(cell, "setPreferredEdge:", 0);
+            assert_eq!(send(button, "preferredEdge"), 0);
+        }
+        objc::arc::release(button);
+    }
+
+    /// What [`heard`] recorded, as `(name, object)`.
+    static HEARD: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn heard(_receiver: Id, _sel: Sel, notification: Id) {
+        // SAFETY: a posted notification.
+        let (name, object) = unsafe { (send(notification, "name"), send(notification, "object")) };
+        let name = super::title_of_string(name as Id);
+        HEARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((name, object));
+    }
+
+    fn observe(name: &str) {
+        let class = corefoundation::base::register(
+            c"RosemaryTestPopUpObserver",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        crate::define::methods!(class, {
+            "heard:" => heard, c"v24@0:8@16";
+        });
+        let observer = objc::object::create_instance(class, 0);
+        let name = foundation::string::from_str(name);
+        // SAFETY: `-addObserver:selector:name:object:` is
+        // `void (id, SEL, id, SEL, id, id)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute(objc::msg::entry());
+            f(
+                foundation::notification::default_center_object(),
+                objc::sel::get("addObserver:selector:name:object:"),
+                observer,
+                objc::sel::get("heard:"),
+                name,
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::release(name);
+    }
+
+    #[test]
+    fn attaching_a_standalone_cell_posts_only_the_cell_notification() {
+        crate::bootstrap();
+        observe(super::CELL_WILL_POP_UP);
+        observe(super::WILL_POP_UP);
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `void (id, SEL, NSRect, id)`; no view, so no menu opens.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                std::mem::transmute(objc::msg::entry());
+            f(
+                cell,
+                objc::sel::get("attachPopUpWithFrame:inView:"),
+                foundation::geometry::NSRect::default(),
+                std::ptr::null_mut(),
+            );
+        }
+        let control = crate::cell::control_of(cell) as usize;
+        let heard: Vec<_> = HEARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, object)| [cell as usize, control].contains(object))
+            .cloned()
+            .collect();
+        assert_eq!(heard, [(super::CELL_WILL_POP_UP.to_owned(), cell as usize)]);
+        objc::arc::release(cell);
+    }
+
+    fn pop_up_with_items(titles: &[&str]) -> Id {
+        let class = objc::class::lookup(c"NSPopUpButton").expect("NSPopUpButton");
+        // SAFETY: a fresh button and `-init`.
+        let button = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        for title in titles {
+            let title = foundation::string::from_str(title);
+            // SAFETY: `-addItemWithTitle:` takes one string.
+            unsafe { send_word(button, "addItemWithTitle:", title as usize) };
+            objc::arc::release(title);
+        }
+        button
+    }
+
+    /// Each item's `-state`, in order.
+    fn item_states(button: Id) -> Vec<usize> {
+        super::items(button)
+            .into_iter()
+            // SAFETY: `-state` is `NSControlStateValue (id, SEL)` on an item.
+            .map(|item| unsafe { send(item, "state") })
+            .collect()
+    }
+
+    #[test]
+    fn selecting_an_item_moves_the_on_state_to_it() {
+        crate::bootstrap();
+        let button = pop_up_with_items(&["One", "Two", "Three"]);
+        // SAFETY: `-altersStateOfSelectedItem` is `BOOL (id, SEL)`.
+        let cell = unsafe { send(button, "cell") } as Id;
+        assert_eq!(unsafe { send(cell, "altersStateOfSelectedItem") } as u8, 1);
+        assert_eq!(item_states(button), [1, 0, 0]);
+        // SAFETY: `-selectItemAtIndex:` takes an NSInteger.
+        unsafe { send_word(button, "selectItemAtIndex:", 2) };
+        assert_eq!(item_states(button), [0, 0, 1]);
+        objc::arc::release(button);
+    }
+
+    #[test]
+    fn a_cell_that_does_not_alter_state_leaves_item_states_alone() {
+        crate::bootstrap();
+        let button = pop_up_with_items(&[]);
+        // SAFETY: `-setAltersStateOfSelectedItem:` takes a BOOL.
+        unsafe {
+            let cell = send(button, "cell") as Id;
+            send_word(cell, "setAltersStateOfSelectedItem:", 0);
+            assert_eq!(send(cell, "altersStateOfSelectedItem") as u8, 0);
+        }
+        for title in ["One", "Two"] {
+            let title = foundation::string::from_str(title);
+            // SAFETY: `-addItemWithTitle:` takes one string.
+            unsafe { send_word(button, "addItemWithTitle:", title as usize) };
+            objc::arc::release(title);
+        }
+        // SAFETY: `-selectItemAtIndex:` takes an NSInteger.
+        unsafe { send_word(button, "selectItemAtIndex:", 1) };
+        assert_eq!(item_states(button), [0, 0]);
+        objc::arc::release(button);
+    }
+
+    #[test]
+    fn performing_a_click_on_a_cell_without_a_window_returns() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        // SAFETY: a fresh cell and `-init`.
+        let cell = unsafe { send(objc::object::create_instance(class, 0), "init") } as Id;
+        // SAFETY: `void (id, SEL, NSRect, id)`; no view, so no menu opens and
+        // nothing is tracked.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                std::mem::transmute(objc::msg::entry());
+            f(
+                cell,
+                objc::sel::get("performClickWithFrame:inView:"),
+                foundation::geometry::NSRect::default(),
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::release(cell);
+    }
 }

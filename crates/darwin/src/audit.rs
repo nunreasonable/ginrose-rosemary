@@ -40,7 +40,7 @@ const _: () = {
 
 /// Whether this process has a controlling terminal.
 fn has_tty() -> bool {
-    starnix::process::process(starnix::process::me()).is_some_and(|me| me.has_tty())
+    starnix::process::process(crate::process::host_self()).is_some_and(|me| me.has_tty())
 }
 
 fn session() -> AuditinfoAddr {
@@ -153,12 +153,47 @@ pub extern "C" fn audit_submit(_event: i16, _auid: u32, _status: i8, _error: c_i
     0
 }
 
+/// `audit_token_t`, in the order `mach::msg` writes one: audit, effective and
+/// real ids, then the process and its session.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuditToken {
+    auid: u32,
+    euid: u32,
+    egid: u32,
+    ruid: u32,
+    rgid: u32,
+    pid: i32,
+    asid: u32,
+    pid_version: u32,
+}
+
+/// `uid_t audit_token_to_auid(audit_token_t)`
+extern "C" fn audit_token_to_auid(token: AuditToken) -> u32 {
+    token.auid
+}
+
+/// `uid_t audit_token_to_euid(audit_token_t)`
+extern "C" fn audit_token_to_euid(token: AuditToken) -> u32 {
+    token.euid
+}
+
+/// `pid_t audit_token_to_pid(audit_token_t)`
+extern "C" fn audit_token_to_pid(token: AuditToken) -> i32 {
+    token.pid
+}
+
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "getaudit_addr" => getaudit_addr,
         "getauid" => getauid,
         "setaudit_addr" => setaudit_addr,
+    }
+    functions {
         "audit_submit" => audit_submit,
+        "audit_token_to_auid" => audit_token_to_auid,
+        "audit_token_to_euid" => audit_token_to_euid,
+        "audit_token_to_pid" => audit_token_to_pid,
     }
 }
 

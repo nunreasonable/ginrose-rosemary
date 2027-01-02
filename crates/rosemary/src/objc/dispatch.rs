@@ -1,15 +1,20 @@
+use std::sync::atomic::{AtomicPtr, Ordering};
+
 use machish::resolve::SyntheticDylib;
 
-use microlift::arch::x86_64::context::RegisterContext;
+use microlift::core::aggregate::{Place, Where};
 use static_init::dynamic;
 
-use crate::abi::aggregate::{self, Aggregate, GuestClass, Leaf, Shape};
+use crate::abi::aggregate::{self, Aggregate, Leaf, Shape};
 use crate::abi::marshal::{self, Convert};
 use crate::abi::{AbiError, ArgType as T, GuestMemory, Result};
+use crate::guest::{Guest, GuestContext, with_guest};
 use crate::vm::Vm;
 
 use super::encoding::{self, Signature};
 use super::host;
+use crate::shims::bind;
+use crate::shims::printf::VarArgs;
 
 /// A runtime entry point the guest may call, and what crosses at it.
 pub(super) struct Runtime {
@@ -106,6 +111,11 @@ const P: T = T::Pointer;
 
 /// The runtime surface a guest reaches, **sorted by name**.
 pub(super) static RUNTIME: &[Runtime] = &[
+    // What a Swift runtime asks of this one. A Swift class's metadata stays the
+    // guest's, so the class handed to `_objc_realizeClassFromSwift` crosses
+    // untranslated.
+    rt!("_objc_realizeClassFromSwift", P, P, P),
+    rtc!([0], "_objc_rootAutorelease", P, P),
     //
     // The other direction of [`crate::objc::register`]. That pass replays the
     // classes a guest *declared* in its `__objc_data`; these three are a guest
@@ -121,6 +131,10 @@ pub(super) static RUNTIME: &[Runtime] = &[
     //
     // Terraria reaches all three: Mono's Objective-C bridge builds an
     // `NSApplication` delegate class at start-up rather than declaring one.
+    // `BOOL class_addIvar(Class, const char *name, size_t size, uint8_t
+    // alignment, const char *types)`, on a class still being built: Max for
+    // Live adds its ivars to the classes it allocates at load.
+    rtc!([0], "class_addIvar", U8, P, P, U64, U8, P),
     rtcb!([0], [2], "class_addMethod", U8, P, P, P, P),
     //
     // Not methods and not ivars: a name and an attribute string beside them,
@@ -130,6 +144,18 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // the way back: a property handle is opaque, and the guest only ever hands
     // it to `property_getName` and its neighbours.
     rtc!([0], "class_addProperty", U8, P, P, P, I32),
+    // The protocol half of building a class at run time, which PyObjC does for
+    // every Python subclass of an Objective-C class.
+    Runtime {
+        name: "class_addProtocol",
+        types: &[U8, P, P],
+        classes: &[0],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[1],
+        struct_return: None,
+    },
     // Spelled out rather than built by a macro, as every entry taking a
     // protocol is.
     Runtime {
@@ -142,24 +168,34 @@ pub(super) static RUNTIME: &[Runtime] = &[
         protocols: &[1],
         struct_return: None,
     },
+    rtc!([0], "class_copyIvarList", P, P, P),
+    rtc!([0], "class_copyMethodList", P, P, P),
     rtc!([0], "class_copyPropertyList", P, P, P),
+    rtc!([0], "class_copyProtocolList", P, P, P),
     rtc!([0] -> true, "class_createInstance", P, P, U64),
     rtc!([0], "class_getClassMethod", P, P, P),
+    // `const char *class_getImageName(Class)`: answered by the image-name hook
+    // Swift installs, for its own classes.
+    rtc!([0], "class_getImageName", P, P),
     rtc!([0], "class_getInstanceMethod", P, P, P),
     rtc!([0], "class_getInstanceSize", U64, P),
     rtc!([0], "class_getInstanceVariable", P, P, P),
     // The compiler-emitted ARC layout bitmap for a class's strong ivars. This
     // runtime does not model one; see `BUILTIN_GAPS`.
     rtc!([0], "class_getIvarLayout", P, P),
+    rtc!([0], "class_getMethodImplementation", P, P, P),
     rtc!([0], "class_getName", P, P),
     rtc!([0], "class_getProperty", P, P, P),
     rtc!([0] -> true, "class_getSuperclass", P, P),
+    rtc!([0], "class_getVersion", I32, P),
     rtc!([0], "class_isMetaClass", U8, P),
     // `class_addMethod` that also overwrites; the IMP leaves as a thunk the same
     // way. Unity swizzles NSApplication with it at start-up.
     rtcb!([0], [2], "class_replaceMethod", P, P, P, P, P),
     rtc!([0], "class_replaceProperty", V, P, P, P, I32),
     rtc!([0], "class_respondsToSelector", U8, P, P),
+    rtc!([0, 1] -> true, "class_setSuperclass", P, P, P),
+    rtc!([0], "class_setVersion", V, P, I32),
     //
     // A guest that reads an ivar through `object_getIvar` rather than through a
     // compiled displacement is asking the *host* runtime where the ivar is, and
@@ -170,6 +206,8 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rt!("ivar_getOffset", I64, P),
     // Both implementations are already the runtime's, so nothing crosses.
     rt!("method_exchangeImplementations", V, P, P),
+    rt!("method_getImplementation", P, P),
+    rt!("method_getTypeEncoding", P, P),
     rtb!([1], "method_setImplementation", P, P, P),
     // ARC and the `objc_msgSend` optimisations clang emits at `-O` whether or
     // not the file uses ARC.
@@ -177,6 +215,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rtc!([0] -> true, "objc_allocWithZone", P, P),
     rtc!([0], "objc_alloc_init", P, P),
     rtc!([0] -> true, "objc_allocateClassPair", P, P, P, U64),
+    rt!("objc_allocateProtocol", P, P),
     rtc!([0], "objc_autorelease", P, P),
     rt!("objc_autoreleasePoolPop", V, P),
     rt!("objc_autoreleasePoolPush", P),
@@ -194,19 +233,31 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // `objc_storeWeak`'s *value* is the exception, and it is the ordinary one:
     // a guest may legally weakly reference a class, and a class is the one
     // pointer that means something different on each side.
+    rtc!([0], "objc_claimAutoreleasedReturnValue", P, P),
+    rtc!([0], "objc_constructInstance", P, P, P),
     rt!("objc_copyClassNamesForImage", P, P, P),
+    // `void objc_copyCppObjectAtomic(void *dest, const void *src,
+    // void (*copyHelper)(void *dest, const void *src))`.
+    rtb!([2], "objc_copyCppObjectAtomic", V, P, P, P),
+    rt!("objc_copyProtocolList", P, P),
     // `void objc_copyStruct(void *dest, const void *src, ptrdiff_t size,
     // BOOL atomic, BOOL hasStrong)` - a synthesized accessor of a struct-typed
     // `atomic` property.
     rt!("objc_copyStruct", V, P, P, I64, U8, U8),
     rt!("objc_copyWeak", V, P, P),
     rt!("objc_destroyWeak", V, P),
+    rt!("objc_destructInstance", P, P),
+    rtc!([0], "objc_disposeClassPair", V, P),
     // The hook the compiler emits inside every `for (x in collection)` loop, to
     // be called when the collection changed underneath it.
     rt!("objc_enumerationMutation", V, P),
     // `object_getClass` of a class is its metaclass, so the argument is
     // translated as well as the result.
     rtc!([0] -> true, "objc_getClass", P, P),
+    // `int objc_getClassList(Class *buffer, int count)`.
+    // FIXME (ACCURACY): the classes written into the buffer cross untranslated,
+    // which is only right for classes the guest did not declare in its image.
+    rt!("objc_getClassList", I32, P, I32),
     rtc!([] -> true, "objc_getMetaClass", P, P),
     //
     // A `@synthesize`d property does not compile to a load and a store. For
@@ -236,6 +287,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     // `Class objc_loadClassref(Class *)` resolves a class reference slot, which
     // on Apple's runtime may hold a *stub* class marked by its low bit.
     rtc!([] -> true, "objc_loadClassref", P, P),
+    rtc!([] -> true, "objc_loadWeak", P, P),
     rtc!([] -> true, "objc_loadWeakRetained", P, P),
     rtc!([] -> true, "objc_lookUpClass", P, P),
     // `void objc_moveWeak(id *dst, id *src)` - the third of the four weak
@@ -246,12 +298,20 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rtc!([0], "objc_opt_new", P, P),
     rtc!([0], "objc_opt_respondsToSelector", U8, P, P),
     rtc!([0], "objc_opt_self", P, P),
-    // `Class objc_readClassPair(Class, const struct objc_image_info *)` and
-    // `const char **objc_copyClassNamesForImage(const char *, unsigned *)` are
-    // both about *images*, which this runtime's classes do not belong to. See
-    // `BUILTIN_GAPS`.
+    // `Class objc_readClassPair(Class, const struct objc_image_info *)`: how
+    // Swift hands over a generic class it has instantiated.
     rtc!([0] -> true, "objc_readClassPair", P, P, P),
     rtc!([0], "objc_registerClassPair", V, P),
+    Runtime {
+        name: "objc_registerProtocol",
+        types: &[V, P],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0],
+        struct_return: None,
+    },
     rtc!([0], "objc_release", V, P),
     rtc!([0], "objc_retain", P, P),
     rtc!([0], "objc_retainAutorelease", P, P),
@@ -269,6 +329,14 @@ pub(super) static RUNTIME: &[Runtime] = &[
         protocols: &[],
         struct_return: None,
     },
+    // Answers with the preprocessor it replaced, which is guest-callable like
+    // the hooks below.
+    rtb!([0], "objc_setExceptionPreprocessor", P, P),
+    // The hook a setter writes back is guest-callable: a thunk, or a default
+    // `host::default_hooks` describes.
+    rtb!([0], "objc_setHook_getClass", V, P, P),
+    rtb!([0], "objc_setHook_getImageName", V, P, P),
+    rtb!([0], "objc_setHook_lazyClassNamer", V, P, P),
     // See the note on `objc_getProperty` for why the argument order is not the
     // same in the general entry point as in the four specialized ones.
     rtc!([0, 3], "objc_setProperty", V, P, P, I64, P, U8, U8),
@@ -287,6 +355,7 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rt!("objc_terminate", V),
     // The `__unsafe_unretained` end of the autoreleased-return-value handshake.
     rtc!([0], "objc_unsafeClaimAutoreleasedReturnValue", P, P),
+    rt!("object_dispose", P, P),
     rtc!([0] -> true, "object_getClass", P, P),
     rtc!([0], "object_getClassName", P, P),
     rt!("object_getIndexedIvars", P, P),
@@ -295,8 +364,52 @@ pub(super) static RUNTIME: &[Runtime] = &[
     rtc!([0, 1] -> true, "object_setClass", P, P, P),
     rtc!([0, 2], "object_setIvar", V, P, P, P),
     rt!("property_copyAttributeList", P, P, P),
+    // The value is a `malloc`ed copy the caller frees: nothing to translate.
+    rt!("property_copyAttributeValue", P, P, P),
     rt!("property_getAttributes", P, P),
     rt!("property_getName", P, P),
+    Runtime {
+        name: "protocol_addMethodDescription",
+        types: &[V, P, P, P, U8, U8],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0],
+        struct_return: None,
+    },
+    Runtime {
+        name: "protocol_addProtocol",
+        types: &[V, P, P],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0, 1],
+        struct_return: None,
+    },
+    Runtime {
+        name: "protocol_conformsToProtocol",
+        types: &[U8, P, P],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0, 1],
+        struct_return: None,
+    },
+    // `struct objc_method_description *protocol_copyMethodDescriptionList(
+    // Protocol *, BOOL isRequiredMethod, BOOL isInstanceMethod, unsigned *)`
+    Runtime {
+        name: "protocol_copyMethodDescriptionList",
+        types: &[P, P, U8, U8, P],
+        classes: &[],
+        class_return: false,
+        callbacks: &[],
+        blocks: &[],
+        protocols: &[0],
+        struct_return: None,
+    },
     //
     // `struct objc_method_description protocol_getMethodDescription(Protocol *,
     // SEL, BOOL isRequiredMethod, BOOL isInstanceMethod)` - two pointers, `{SEL
@@ -558,27 +671,6 @@ impl Send {
     }
 }
 
-/// The SysV AMD64 integer argument registers, in order.
-fn arg_reg(ctx: &RegisterContext, i: usize) -> u64 {
-    [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9][i]
-}
-
-fn set_arg_reg(ctx: &mut RegisterContext, i: usize, v: u64) {
-    *[
-        &mut ctx.rdi,
-        &mut ctx.rsi,
-        &mut ctx.rdx,
-        &mut ctx.rcx,
-        &mut ctx.r8,
-        &mut ctx.r9,
-    ][i] = v;
-}
-
-/// Whether `name` (underscore already stripped) is one of this module's.
-pub fn shim_for(name: &str) -> Option<crate::jmpbuf::Shim> {
-    resolve(name).map(|_| serve as crate::jmpbuf::Shim)
-}
-
 /// Symbols this runtime answers for, resolved to the host's own implementations.
 pub fn provider() -> SyntheticDylib {
     let mut lib = SyntheticDylib::new("<rosemary objc runtime>");
@@ -621,6 +713,10 @@ pub fn provider() -> SyntheticDylib {
     for (name, addr) in super::host::block_data() {
         lib.define_data(&name, addr);
     }
+    for (name, addr) in super::host::default_hooks() {
+        crate::dyld::describe_host_function(addr, name);
+    }
+    super::host::set_compiled_class_realizer(super::realize_compiled_class);
     // Null on purpose under either runtime: Apple's libobjc exports these as
     // absolute zeros too.
     for name in ::objc::null_data() {
@@ -660,9 +756,45 @@ fn absent(name: &str) -> Option<u64> {
         "objc_msgSend_stret" => stret,
         "objc_msgSendSuper_stret" => super_stret,
         "objc_msgSendSuper2_stret" => super2_stret,
+        "objc_exception_throw" => return Some(unthrowable as *const () as usize as u64),
         _ => return None,
     };
     Some(f as *const () as usize as u64)
+}
+
+/// `objc_exception_throw` reached natively under the builtin runtime, which
+/// cannot throw through native frames: stop, naming what was thrown, since an
+/// exception's reason is often all that says what went wrong (PyObjC puts the
+/// Python error there).
+unsafe extern "C" fn unthrowable(exception: objc::object::Id) -> ! {
+    // SAFETY: the exception the guest is throwing.
+    let exception = unsafe { objc::shorthand::preprocess_exception(exception) };
+    let text = |path: &str| {
+        // SAFETY: `id (id, SEL)` along a key path; nil answers nil.
+        let value = path.split('.').fold(exception, |object, sel| unsafe {
+            let f: unsafe extern "C" fn(objc::object::Id, objc::sel::Sel) -> objc::object::Id =
+                std::mem::transmute(objc::msg::entry());
+            f(object, objc::sel::get(sel))
+        });
+        // SAFETY: an `NSString` or nil.
+        String::from_utf8_lossy(&unsafe { foundation::string::bytes(value) }).into_owned()
+    };
+    let is_exception = objc::class::lookup(c"NSException").is_some_and(|class| {
+        // SAFETY: a live object or nil.
+        !exception.is_null() && unsafe { corefoundation::base::is_kind_of(exception.cast(), class) }
+    });
+    match is_exception {
+        true => objc::fail!(
+            "objc_exception_throw cannot unwind native frames; it threw {}: {} {}",
+            text("name"),
+            text("reason"),
+            text("userInfo.description")
+        ),
+        false => objc::fail!(
+            "objc_exception_throw cannot unwind native frames; it threw a {}",
+            text("className")
+        ),
+    }
 }
 
 /// The debug overlay's seam into dispatch, and nothing where there is no overlay.
@@ -670,6 +802,17 @@ fn absent(name: &str) -> Option<u64> {
 #[inline]
 fn overlay_before_send(sel: u64, receiver: u64, argument: u64) {
     crate::gui::hook::before_send(sel, receiver, argument);
+}
+
+/// Whether [`overlay_before_send`] has to see a send of `sel`.
+#[cfg(target_os = "macos")]
+fn overlay_watches(sel: u64) -> bool {
+    crate::gui::hook::watches(sel)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn overlay_watches(_sel: u64) -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -685,19 +828,6 @@ pub(super) fn host_symbol(name: &str) -> Option<u64> {
     super::host::symbol(name)
 }
 
-/// Service one call into the Objective-C runtime.
-fn serve(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
-    match resolve(symbol) {
-        Some(entry) => entry.call(symbol, ctx, mem),
-        None => {
-            current_vm(symbol)?;
-            Err(AbiError::NoSignature {
-                symbol: symbol.to_string(),
-            })
-        }
-    }
-}
-
 /// Which of this module's tables `name` is in, found once by [`resolve`] so that a
 /// caller servicing the same import again does not search them by name again.
 #[derive(Clone, Copy)]
@@ -706,9 +836,19 @@ pub struct Entry(Kind);
 #[derive(Clone, Copy)]
 enum Kind {
     Exception(crate::jmpbuf::Shim),
-    Send(Send),
+    /// The spelling from [`MESSAGES`], and what it means.
+    Send(&'static str, Send),
+    /// An index into [`RUNTIME`], which also holds the name.
     Runtime(usize),
-    Refused(&'static str),
+    /// The spelling from [`REFUSED`], and why.
+    Refused(&'static str, &'static str),
+}
+
+/// The entry for `symbol`, if a call to it can be serviced without leaving translated
+/// code: one that sends a message, or may.
+pub(crate) fn bridged(symbol: &str) -> Option<Entry> {
+    resolve(symbol.strip_prefix('_')?)
+        .filter(|entry| matches!(entry.0, Kind::Send(..) | Kind::Runtime(_)))
 }
 
 /// The entry for `name` (underscore already stripped), if it is one of this
@@ -719,12 +859,12 @@ pub fn resolve(name: &str) -> Option<Entry> {
     // the shim cannot serve gets, and the shim decides which that is.
     let kind = if let Some(f) = exception_shim(name) {
         Kind::Exception(f)
-    } else if let Some((_, message)) = MESSAGES.iter().find(|(n, _)| *n == name) {
-        Kind::Send(*message)
+    } else if let Some((name, message)) = MESSAGES.iter().find(|(n, _)| *n == name) {
+        Kind::Send(name, *message)
     } else if let Ok(i) = RUNTIME.binary_search_by_key(&name, |r| r.name) {
         Kind::Runtime(i)
-    } else if let Some((_, reason)) = REFUSED.iter().find(|(n, _)| *n == name) {
-        Kind::Refused(reason)
+    } else if let Some((name, reason)) = REFUSED.iter().find(|(n, _)| *n == name) {
+        Kind::Refused(name, reason)
     } else {
         return None;
     };
@@ -732,18 +872,54 @@ pub fn resolve(name: &str) -> Option<Entry> {
 }
 
 impl Entry {
-    /// Service one call to `symbol`, the name this entry was resolved from.
-    pub fn call(
-        self,
-        symbol: &str,
-        ctx: &mut RegisterContext,
-        mem: &mut dyn GuestMemory,
+    /// [`Entry::call`] from [`crate::bridge::objc_bridge`].
+    #[inline]
+    pub(crate) fn call_bridged<C: Guest>(
+        &self,
+        vm: &Vm,
+        state: &crate::thread::ThreadState,
+        ctx: &mut C,
     ) -> Result<()> {
+        let mut mem = vm.view();
         match self.0 {
-            Kind::Exception(f) => f(symbol, ctx, mem),
-            Kind::Send(message) => send(symbol, message, current_vm(symbol)?, ctx, mem),
-            Kind::Runtime(i) => call_runtime(symbol, i, current_vm(symbol)?, ctx, mem),
-            Kind::Refused(reason) => Err(AbiError::Refused {
+            Kind::Send(symbol, message) => {
+                if matches!(message.message, Message::Direct)
+                    && !message.fixup
+                    && let Some((receiver, resolved)) = resolved(vm, message.receiver_reg(), ctx)
+                {
+                    match resolved {
+                        Resolved::Guest(imp) => {
+                            return transfer_on(state, symbol, ctx, &mut mem, *imp);
+                        }
+                        // Its receiver is the first argument, so nothing is returned in
+                        // memory: another spelling is refused below.
+                        Resolved::Host(call) if !message.stret => {
+                            call.perform(vm, state, receiver, ctx);
+                            return Ok(());
+                        }
+                        Resolved::Host(_) => {}
+                    }
+                }
+                send(symbol, message, vm, ctx, &mut mem)
+            }
+            Kind::Runtime(i) => call_runtime(RUNTIME[i].name, i, vm, ctx, &mut mem),
+            Kind::Exception(_) | Kind::Refused(..) => self.call(ctx, &mut mem),
+        }
+    }
+
+    /// Service one call to the name this entry was resolved from.
+    pub fn call(self, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
+        match self.0 {
+            Kind::Exception(f) => f(ctx, mem),
+            Kind::Send(symbol, message) => {
+                let vm = current_vm(symbol)?;
+                with_guest!(C => send(symbol, message, vm, C::of_mut(ctx), mem))
+            }
+            Kind::Runtime(i) => {
+                let symbol = RUNTIME[i].name;
+                call_runtime(symbol, i, current_vm(symbol)?, ctx, mem)
+            }
+            Kind::Refused(symbol, reason) => Err(AbiError::Refused {
                 symbol: symbol.to_string(),
                 reason,
             }),
@@ -764,8 +940,8 @@ fn exception_shim(symbol: &str) -> Option<crate::jmpbuf::Shim> {
         return None;
     }
     Some(match symbol {
-        "objc_begin_catch" => begin_catch,
-        "objc_exception_throw" => exception_throw,
+        "objc_begin_catch" => bind!("objc_begin_catch" => begin_catch),
+        "objc_exception_throw" => bind!("objc_exception_throw" => exception_throw),
         _ => return None,
     })
 }
@@ -778,7 +954,7 @@ fn exception_shim(symbol: &str) -> Option<crate::jmpbuf::Shim> {
 /// shim that *called* `__cxa_throw` would put a host frame between the two.
 fn exception_throw(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let vm = current_vm(symbol)?;
@@ -786,7 +962,9 @@ fn exception_throw(
         symbol: symbol.to_string(),
         reason,
     };
-    let object = ctx.rdi;
+    // SAFETY: the exception the guest is throwing.
+    let object =
+        unsafe { objc::shorthand::preprocess_exception(ctx.arg(0) as objc::object::Id) } as u64;
     let isa = (mem as &dyn GuestMemory).read_u64(object, symbol)?;
     // SAFETY: `objc_host_class` maps a guest class object to the one this
     // runtime registered for it, and leaves anything else alone - so the pointer
@@ -807,19 +985,17 @@ fn exception_throw(
         .resolved_symbol("___cxa_throw")
         .ok_or_else(|| refused("the program has no __cxa_throw"))?;
 
-    let mut inner = RegisterContext::new();
-    inner.rdi = size_of::<u64>() as u64;
     let buffer = vm
-        .call_with(allocate, inner)
+        .call(allocate, &[size_of::<u64>() as u64])
         .map_err(|_| refused("__cxa_allocate_exception did not return"))?;
     mem.write_u64(buffer, object, symbol)?;
 
     // `__cxa_throw(exception, tinfo, destructor)`. No destructor: the object is
     // an `id` the guest still owns, and releasing it here would free something
     // the handler is about to be given.
-    ctx.rdi = buffer;
-    ctx.rsi = ehtype;
-    ctx.rdx = 0;
+    ctx.set_arg(0, buffer);
+    ctx.set_arg(1, ehtype);
+    ctx.set_arg(2, 0);
     vm.tail_call(throw, ctx)
         .map_err(|_| refused("the guest could not be redirected into __cxa_throw"))
 }
@@ -830,7 +1006,7 @@ fn exception_throw(
 /// `@throw` allocates holds the `id` itself, and libc++abi hands back the
 /// buffer, so the object is the word inside it. That dereference is the whole
 /// reason this is a shim rather than an alias.
-fn begin_catch(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+fn begin_catch(symbol: &str, ctx: &mut dyn GuestContext, mem: &mut dyn GuestMemory) -> Result<()> {
     let vm = current_vm(symbol)?;
     let cxa = vm
         .program
@@ -839,13 +1015,11 @@ fn begin_catch(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemor
             symbol: symbol.to_string(),
             reason: "the program has no __cxa_begin_catch to forward to",
         })?;
-    let mut inner = RegisterContext::new();
-    inner.rdi = ctx.rdi;
-    let buffer = vm.call_with(cxa, inner).map_err(|_| AbiError::Refused {
+    let buffer = vm.call(cxa, &[ctx.arg(0)]).map_err(|_| AbiError::Refused {
         symbol: symbol.to_string(),
         reason: "__cxa_begin_catch did not return",
     })?;
-    ctx.rax = (mem as &dyn GuestMemory).read_u64(buffer, symbol)?;
+    ctx.set_ret((mem as &dyn GuestMemory).read_u64(buffer, symbol)?);
     Ok(())
 }
 
@@ -869,10 +1043,10 @@ fn call_runtime(
     symbol: &str,
     i: usize,
     vm: &Vm,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let _debug_context = objc::debug::guest_context(ctx.rip, symbol);
+    let _debug_context = objc::debug::guest_context(ctx.pc(), symbol);
     let entry = &RUNTIME[i];
     let Some(host) = host_address(i) else {
         return Err(AbiError::Unsatisfied {
@@ -888,17 +1062,27 @@ fn call_runtime(
         objects: &[],
         object_return: false,
         protocols: entry.protocols,
+        receiver_is_block: None,
     };
-    let Some((shapes, layout)) = struct_return_shapes(i) else {
-        return marshal::call_types(symbol, entry.types, host, ctx, mem, &convert);
-    };
-    marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert)
+    // Read before the call, which leaves the argument registers the callee's.
+    let imp_return = ImpReturn::of(i).map(|kind| (kind, ctx.arg(0), ctx.arg(1)));
+    match struct_return_shapes(i) {
+        Some((shapes, layout)) => {
+            marshal::call_laid_out(symbol, shapes, layout, host, ctx, mem, &convert, false)?
+        }
+        None => marshal::call_types(symbol, entry.types, host, ctx, mem, &convert)?,
+    }
+    if let Some((kind, first, second)) = imp_return {
+        kind.hand_out(symbol, vm, ctx.ret(), first, second);
+    }
+    Ok(())
 }
 
 /// The general marshaller's description of every [`RUNTIME`] entry with a
 /// struct return - the one return a `&[ArgType]` cannot spell - built once.
 fn struct_return_shapes(i: usize) -> Option<&'static (Vec<Shape>, marshal::Layout)> {
-    #[dynamic]
+    // Not before `main`, which is what says what the guest is.
+    #[dynamic(lazy)]
     static SHAPES: Vec<Option<(Vec<Shape>, marshal::Layout)>> = {
         RUNTIME
             .iter()
@@ -906,7 +1090,7 @@ fn struct_return_shapes(i: usize) -> Option<&'static (Vec<Shape>, marshal::Layou
                 let leaves = entry.struct_return?;
                 let mut shapes = vec![Shape::Struct(packed(leaves))];
                 shapes.extend(entry.types.iter().skip(1).copied().map(Shape::Scalar));
-                let layout = marshal::Layout::of(&shapes);
+                let layout = marshal::guest_layout(&shapes)?;
                 Some((shapes, layout))
             })
             .collect()
@@ -955,9 +1139,22 @@ struct Classes<'a> {
     object_return: bool,
     /// See [`Runtime::protocols`]. Empty for a message send.
     protocols: &'a [u8],
+    /// Whether the receiver, parameter 0, is a block, when a send already knows its
+    /// class and so needs no read of its `isa`.
+    receiver_is_block: Option<bool>,
+}
+
+impl Classes<'_> {
+    fn is_block(&self, index: usize, raw: u64) -> bool {
+        match (index, self.receiver_is_block) {
+            (0, Some(known)) => known,
+            _ => crate::shims::block::is_block(raw, self.vm.view()),
+        }
+    }
 }
 
 impl Convert for Classes<'_> {
+    #[inline]
     fn argument(&self, symbol: &str, index: usize, raw: u64) -> Result<u64> {
         if self.callbacks.contains(&(index as u8)) {
             return crate::abi::Callbacks::substitute(self.vm, symbol, raw);
@@ -977,10 +1174,10 @@ impl Convert for Classes<'_> {
             return Ok(self.vm.objc_host_protocol(raw));
         }
         match self.classes.contains(&(index as u8)) || self.objects.contains(&(index as u8)) {
-            // A block passed as a plain `id` (`objc_retain`, `objc_storeStrong`,
-            // an `@` argument) gets copied by the runtime just as one passed to
-            // `objc_retainBlock` does, and the copy runs its helpers.
-            true if crate::shims::block::is_block(raw, self.vm.view()) => {
+            // A block passed as a plain `id` (`objc_setProperty_atomic_copy`, an
+            // `@` argument) may be copied just as one passed to
+            // `objc_retainBlock` is, and the copy runs its helpers.
+            true if self.is_block(index, raw) => {
                 let mut view = self.vm.view();
                 crate::shims::block::substitute_block(symbol, raw, &mut view, self.vm)?;
                 Ok(raw)
@@ -1006,28 +1203,28 @@ impl Convert for Classes<'_> {
 /// On success either `rip` is the guest `IMP` the message resolved to - the
 /// transfer performed, not a call made - or the host method has run and its
 /// result is in the guest's return register.
-fn send(
+fn send<C: Guest>(
     symbol: &str,
     send: Send,
     vm: &Vm,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
-    let _debug_context = objc::debug::guest_context(ctx.rip, symbol);
+    let _debug_context = objc::debug::guest_context(ctx.pc(), symbol);
     let base = send.receiver_reg();
     if send.fixup {
-        let msg_ref = arg_reg(ctx, base + 1);
+        let msg_ref = ctx.arg(base + 1);
         let sel = (mem as &dyn GuestMemory).read_u64(msg_ref.wrapping_add(8), symbol)?;
-        set_arg_reg(ctx, base + 1, sel);
+        ctx.set_arg(base + 1, sel);
     }
-    let sel = arg_reg(ctx, base + 1);
+    let sel = ctx.arg(base + 1);
 
     // Where the receiver is, and where the method search starts, which for a
     // `super` send are two different classes.
     let (receiver, search) = match send.message {
-        Message::Direct => (arg_reg(ctx, base), None),
+        Message::Direct => (ctx.arg(base), None),
         Message::Super { skip_one } => {
-            let sup = arg_reg(ctx, base);
+            let sup = ctx.arg(base);
             let receiver = (mem as &dyn GuestMemory).read_u64(sup, symbol)?;
             let named = (mem as &dyn GuestMemory).read_u64(sup.wrapping_add(8), symbol)?;
             let named = vm.objc_host_class(named) as host::Class;
@@ -1045,8 +1242,7 @@ fn send(
     // Messaging nil is not an error, it is the language: the result is zero, in
     // whichever register the caller reads.
     if receiver == 0 {
-        ctx.rax = 0;
-        ctx.xmm[0] = [0, 0];
+        ctx.clear_results();
         return Ok(());
     }
 
@@ -1055,7 +1251,9 @@ fn send(
     // A receiver in guest memory is not automatically broken.
     if vm.program.is_guest_address(host_receiver) {
         let isa = vm.objc_host_class((mem as &dyn GuestMemory).read_u64(host_receiver, symbol)?);
-        if isa == 0 || vm.program.is_guest_address(isa) {
+        if isa == 0
+            || (vm.program.is_guest_address(isa) && !host::is_adopted_class(isa, host_receiver))
+        {
             return Err(AbiError::Refused {
                 symbol: symbol.to_string(),
                 reason: "the receiver is a guest address whose class the runtime never realized",
@@ -1064,7 +1262,7 @@ fn send(
     }
 
     // The overlay's seam.
-    overlay_before_send(sel, host_receiver, arg_reg(ctx, base + 2));
+    overlay_before_send(sel, host_receiver, ctx.arg(base + 2));
 
     // SAFETY: `host_receiver` is a pointer the host runtime owns - an object it
     // allocated, or a class it realized - which is what `object_getClass` takes.
@@ -1080,31 +1278,89 @@ fn send(
     }
 
     let plan = plan_for(symbol, vm, class, sel)?;
+    // Only a host implementation can hand an IMP back across the bridge.
+    let lookup = match plan.to {
+        Target::Host { .. } => imp_lookup(sel, host_receiver, ctx.arg(base + 2)),
+        _ => None,
+    };
+    deliver(
+        symbol,
+        vm,
+        send,
+        sel,
+        &plan.to,
+        receiver,
+        host_receiver,
+        class,
+        search.is_some(),
+        ctx,
+        mem,
+    )?;
+    if let Some((class, wanted)) = lookup {
+        // SAFETY: `class` is a class the runtime owns and `wanted` the selector the
+        // guest asked about, which is what `class_getInstanceMethod` takes.
+        let method = unsafe { host::class_getInstanceMethod(class, wanted as host::Sel) };
+        hand_out_current(symbol, vm, ctx.ret(), method);
+    }
+    Ok(())
+}
 
+/// Send one resolved message: `receiver` is the guest's, `host_receiver` the host's
+/// object for it, and `class` the class the method was found from - which, for a
+/// `super` send (`searched`), is not the receiver's.
+#[allow(clippy::too_many_arguments)]
+fn deliver<C: Guest>(
+    symbol: &str,
+    vm: &Vm,
+    send: Send,
+    sel: u64,
+    to: &Target,
+    receiver: u64,
+    host_receiver: u64,
+    class: host::Class,
+    searched: bool,
+    ctx: &mut C,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let base = send.receiver_reg();
     // `ROSEMARY_TRACE_MSG` reports this send, if it names its selector.
     let watching = traced(sel);
     if let Some(name) = &watching {
         eprintln!(
             "rosemary: msg -[{} {name}] {} args={:#x},{:#x},{:#x}",
             class_of(host_receiver),
-            match plan.to {
+            match to {
                 Target::Guest(_) => "guest",
-                Target::Host { .. } => "host",
+                Target::Host { .. } | Target::CountedList(_) => "host",
             },
-            arg_reg(ctx, base + 2),
-            arg_reg(ctx, base + 3),
-            arg_reg(ctx, base + 4),
+            ctx.arg(base + 2),
+            ctx.arg(base + 3),
+            ctx.arg(base + 4),
         );
     }
 
-    let (imp, signature, layout, variadic, stret) = match &plan.to {
+    let (imp, signature, layout, variadic, stret, words) = match to {
         // Guest -> guest: the trampoline's whole job is the jump, and the
         // guest's registers are already the callee's. A `super` send arrived
         // with the `objc_super` structure in `rdi`, and the method is called
         // with the receiver.
         Target::Guest(guest_imp) => {
-            set_arg_reg(ctx, base, receiver);
+            ctx.set_arg(base, receiver);
             return transfer(symbol, ctx, mem, *guest_imp);
+        }
+        Target::CountedList(list) => {
+            return send_object_list(
+                vm,
+                symbol,
+                list,
+                None,
+                send,
+                class,
+                host_receiver,
+                base,
+                ctx,
+                mem,
+            );
         }
         Target::Host {
             imp,
@@ -1112,7 +1368,8 @@ fn send(
             layout,
             variadic,
             stret,
-        } => (*imp, signature, layout, *variadic, *stret),
+            words,
+        } => (*imp, signature, layout, *variadic, *stret, *words),
     };
 
     // Guest -> host, with the arguments the method's own encoding does not
@@ -1127,7 +1384,7 @@ fn send(
                 vm,
                 symbol,
                 list,
-                signature,
+                Some(signature),
                 send,
                 class,
                 host_receiver,
@@ -1150,7 +1407,7 @@ fn send(
     // Everything fallible happens before `rdi` moves, so a refusal leaves the
     // guest context exactly as it was found - the guarantee every other refusal
     // in this project makes.
-    set_arg_reg(ctx, base, host_receiver);
+    ctx.set_arg(base, host_receiver);
     let convert = Classes {
         vm,
         classes: &signature.classes,
@@ -1160,20 +1417,34 @@ fn send(
         objects: &signature.objects,
         object_return: signature.object_return,
         protocols: &[],
+        // A `super` send's `class` is where the search starts, not the receiver's.
+        receiver_is_block: (!searched).then(|| crate::shims::block::is_block_class(class as u64)),
     };
     // Named by the *message* when it fails.
-    let result = marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert)
-        .map_err(|e| {
-            // `object_getClass` and `class_getName` are runtime calls rather
-            // than messages, which matters here.
-            let class = class_of(host_receiver);
-            let sel = selector_name(sel).unwrap_or_else(|| format!("<sel {sel:#x}>"));
-            e.renaming(format!("{symbol} -[{class} {sel}]"))
-        });
+    let result = match words {
+        Some(method) => method.call(symbol, imp, ctx, &convert),
+        None => marshal::call_laid_out(
+            symbol,
+            &signature.shapes,
+            layout,
+            imp,
+            ctx,
+            mem,
+            &convert,
+            true,
+        ),
+    }
+    .map_err(|e| {
+        // `object_getClass` and `class_getName` are runtime calls rather
+        // than messages, which matters here.
+        let class = class_of(host_receiver);
+        let sel = selector_name(sel).unwrap_or_else(|| format!("<sel {sel:#x}>"));
+        e.renaming(format!("{symbol} -[{class} {sel}]"))
+    });
     if let Some(name) = &watching
         && result.is_ok()
     {
-        eprintln!("rosemary: msg -[? {name}] -> {:#x}", ctx.rax);
+        eprintln!("rosemary: msg -[? {name}] -> {:#x}", ctx.ret());
     }
     result
 }
@@ -1186,6 +1457,8 @@ fn send(
 /// `class_getInstanceMethod`, 61ns parsing `@24@0:8@16`, 89ns rebuilding the selector's
 /// name for the variadic check, against 12ns for a validated hit.
 struct Plan {
+    class: u64,
+    sel: u64,
     /// The answer [`host::class_getMethodImplementation`] gave when this was built.
     ///
     /// Checked against a fresh one on every hit, which is what makes the entry safe to
@@ -1194,6 +1467,131 @@ struct Plan {
     /// difference is the invalidation.
     probe: u64,
     to: Target,
+    /// What a send of this comes to, when it is nothing more.
+    resolved: Option<Resolved>,
+}
+
+/// A message whose class and selector alone say all there is to do.
+enum Resolved {
+    /// Continue at this guest method, with the registers as they are.
+    Guest(u64),
+    Host(HostCall),
+}
+
+/// A call to a host method that takes and returns plain words.
+struct HostCall {
+    imp: u64,
+    method: marshal::WordMethod,
+    /// The result may be a class, which the guest knows by another address.
+    returns_object: bool,
+}
+
+impl HostCall {
+    #[inline]
+    fn perform(
+        &self,
+        vm: &Vm,
+        state: &crate::thread::ThreadState,
+        receiver: u64,
+        ctx: &mut impl Guest,
+    ) {
+        let result = |raw| match self.returns_object {
+            true => vm.objc_guest_class(raw),
+            false => raw,
+        };
+        self.method
+            .call_resolved(Some(state), self.imp, receiver, ctx, result);
+    }
+}
+
+impl Resolved {
+    fn of(class: host::Class, sel: u64, to: &Target) -> Option<Self> {
+        if observed(sel) {
+            return None;
+        }
+        match to {
+            Target::Guest(imp) => Some(Resolved::Guest(*imp)),
+            Target::Host {
+                imp,
+                signature,
+                words: Some(method),
+                stret: false,
+                ..
+                // A block may have to be edited before the host sees it.
+            } if !crate::shims::block::is_block_class(class as u64) && !returns_imp(sel) => {
+                Some(Resolved::Host(HostCall {
+                    imp: *imp,
+                    method: *method,
+                    returns_object: signature.class_return || signature.object_return,
+                }))
+            }
+            Target::Host { .. } | Target::CountedList(_) => None,
+        }
+    }
+}
+
+/// How many resolutions [`RECENT`] holds.
+const RECENT_PLANS: usize = 4096;
+
+/// Resolutions by a hash of class and selector, the newest of those that share a place.
+/// In front of [`plans`], whose lock every send on every thread would take.
+static RECENT: [AtomicPtr<Plan>; RECENT_PLANS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; RECENT_PLANS];
+
+#[inline]
+fn recent_place(class: u64, sel: u64) -> &'static AtomicPtr<Plan> {
+    use std::hash::Hasher;
+    let mut hasher = crate::program::AddrHasher::default();
+    hasher.write_u64(class);
+    hasher.write_u64(sel);
+    &RECENT[hasher.finish() as usize % RECENT_PLANS]
+}
+
+/// The last resolution of `sel` for `class`, whose [`probe`](Plan::probe) the caller
+/// checks.
+#[inline]
+fn recent_plan(class: u64, sel: u64) -> Option<&'static Plan> {
+    let plan = recent_place(class, sel).load(Ordering::Acquire);
+    // SAFETY: null, or a plan `remember` was given, which is leaked.
+    unsafe { plan.as_ref() }.filter(|plan| (plan.class, plan.sel) == (class, sel))
+}
+
+fn remember(plan: &'static Plan) {
+    recent_place(plan.class, plan.sel)
+        .store(std::ptr::from_ref(plan).cast_mut(), Ordering::Release);
+}
+
+/// The host's object for the receiver of the message in `ctx`, and what the message comes
+/// to, if a send of it was [planned](plan_for) before.
+///
+/// The runtime is still asked for the class's method each time, which is what sees a
+/// method replaced. It has initialized the class already, or `plan_for` would have found
+/// nothing to remember.
+#[inline]
+fn resolved<C: Guest>(vm: &Vm, base: usize, ctx: &C) -> Option<(u64, &'static Resolved)> {
+    let receiver = ctx.arg(base);
+    if receiver == 0 {
+        return None;
+    }
+    let sel = ctx.arg(base + 1);
+    // A guest's `Protocol` is none of this function's business.
+    let receiver = vm.objc_host_class(receiver);
+    if vm.objc_host_protocol(receiver) != receiver {
+        return None;
+    }
+    // SAFETY: a receiver is an object or a class, as in `send`. Only a class the runtime
+    // knows is remembered, so an unrealized one in guest memory finds nothing here.
+    let class = unsafe { host::object_getClass(receiver as host::Class) };
+    let plan = recent_plan(class as u64, sel)?;
+    let resolved = plan.resolved.as_ref()?;
+    // SAFETY: as in `plan_for`.
+    let probe = unsafe { host::class_getMethodImplementation(class, sel as host::Sel) } as u64;
+    (probe == plan.probe).then_some((receiver, resolved))
+}
+
+/// Whether a send of `sel` does something besides reaching the method.
+fn observed(sel: u64) -> bool {
+    objc::debug::enabled() || traced(sel).is_some() || overlay_watches(sel)
 }
 
 /// Where a resolved message goes, and what the crossing needs to know.
@@ -1211,12 +1609,17 @@ enum Target {
     /// different guest function, and a new thunk is a fresh address in the arena rather
     /// than one already installed as an `IMP`.
     Guest(u64),
+    /// A nil-terminated list the class has no variadic method for, sent as its
+    /// counted twin: a runtime whose Foundation cannot define a C-variadic
+    /// method still has the counted one.
+    CountedList(&'static ObjectList),
     /// A host `IMP`, and everything the marshaller needs in front of it.
     Host {
         imp: u64,
         signature: Signature,
         /// Where the guest leaves each of `signature`'s arguments.
         layout: marshal::Layout,
+        words: Option<marshal::WordMethod>,
         variadic: Variadic,
         /// Whether the method's own encoding returns MEMORY-class, i.e. `_stret`.
         stret: bool,
@@ -1233,6 +1636,22 @@ enum Variadic {
     List(&'static ObjectList),
 }
 
+// Only self may need conversion on the register-only path.
+fn word_method(signature: &Signature, variadic: Variadic) -> Option<marshal::WordMethod> {
+    if matches!(variadic, Variadic::No)
+        && signature.blocks.is_empty()
+        && signature
+            .classes
+            .iter()
+            .chain(&signature.objects)
+            .all(|&index| index == 0)
+    {
+        marshal::WordMethod::new(&signature.shapes)
+    } else {
+        None
+    }
+}
+
 /// The resolutions made so far, keyed by `(class, selector)`.
 ///
 /// Address-hashed: this is read on every send, and SipHash over the two words was
@@ -1245,6 +1664,7 @@ fn plans() -> &'static std::sync::RwLock<Plans> {
 }
 
 /// Resolve one message, from the cache when the class still answers it the same way.
+#[inline(always)]
 fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'static Plan> {
     // The lookup `objc_msgSend` itself performs, so it is answered out of the
     // class's own method cache: 6ns, against 105ns for the
@@ -1256,9 +1676,15 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
     // host runtime's own selectors, so the value the guest loaded *is* one.
     let probe = unsafe { host::class_getMethodImplementation(class, sel as host::Sel) } as u64;
     let key = (class as u64, sel);
+    if let Some(plan) = recent_plan(key.0, key.1)
+        && plan.probe == probe
+    {
+        return Ok(plan);
+    }
     if let Some(&plan) = plans().read().unwrap_or_else(|e| e.into_inner()).get(&key)
         && plan.probe == probe
     {
+        remember(plan);
         return Ok(plan);
     }
 
@@ -1267,32 +1693,20 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
     // when the receiver is a class, so this answers for both.
     //
     let method = unsafe { host::class_getInstanceMethod(class, sel as host::Sel) };
-    if method.is_null() {
-        return Err(unrecognised(symbol, class, sel));
-    }
-    // SAFETY: `method` is a `Method` the runtime just returned for `class`.
-    let imp = unsafe { host::method_getImplementation(method) } as u64;
-    let to = match vm.guest_behind_thunk(imp) {
-        Some(guest_imp) => Target::Guest(guest_imp),
-        None => {
-            let signature = signature_of(symbol, method)?;
-            Target::Host {
-                imp,
-                stret: matches!(
-                    signature.shapes.first(),
-                    Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory
-                ),
-                variadic: match (is_variadic(sel), object_list(sel)) {
-                    (true, Some(list)) => Variadic::List(list),
-                    (true, None) => Variadic::Format,
-                    (false, _) => Variadic::No,
-                },
-                layout: marshal::Layout::of(&signature.shapes),
-                signature,
-            }
-        }
+    let to = match method.is_null() {
+        true => match object_list(sel) {
+            Some(list) => Target::CountedList(list),
+            None => return Err(unrecognised(symbol, class, sel)),
+        },
+        false => plan_method(symbol, vm, sel, method)?,
     };
-    let plan = Plan { probe, to };
+    let plan = Plan {
+        class: key.0,
+        sel,
+        probe,
+        resolved: Resolved::of(class, sel, &to),
+        to,
+    };
     // Leaked rather than reference-counted: a plan is read on every send and
     // there is one per method a program actually messages, plus one more each
     // time a method is swizzled underneath it.
@@ -1301,10 +1715,303 @@ fn plan_for(symbol: &str, vm: &Vm, class: host::Class, sel: u64) -> Result<&'sta
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, plan);
+    remember(plan);
     Ok(plan)
 }
 
+/// Where a method the class does define sends the message.
+fn plan_method(symbol: &str, vm: &Vm, sel: u64, method: host::Method) -> Result<Target> {
+    // SAFETY: `method` is a `Method` the runtime just returned for the class.
+    let imp = unsafe { host::method_getImplementation(method) } as u64;
+    match vm.guest_behind_thunk(imp) {
+        Some(guest_imp) => Ok(Target::Guest(guest_imp)),
+        None => host_target(symbol, sel, method, imp),
+    }
+}
+
+/// How a send reaches `imp`, a host function implementing `method`.
+fn host_target(symbol: &str, sel: u64, method: host::Method, imp: u64) -> Result<Target> {
+    let signature = signature_of(symbol, method)?;
+    let variadic = match (is_variadic(sel), object_list(sel)) {
+        (true, Some(list)) => Variadic::List(list),
+        (true, None) => Variadic::Format,
+        (false, _) => Variadic::No,
+    };
+    let words = word_method(&signature, variadic);
+    let layout =
+        marshal::guest_layout(&signature.shapes).ok_or_else(|| AbiError::Unmarshallable {
+            symbol: symbol.to_string(),
+            reason: "the guest ABI cannot place the method's arguments",
+        })?;
+    Ok(Target::Host {
+        imp,
+        words,
+        // AAPCS64 passes the buffer in a register of its own, so its sends are all alike.
+        stret: matches!(layout.result, Place::Pointer(Where::Int(_))),
+        variadic,
+        layout,
+        signature,
+    })
+}
+
+/// A host `IMP` the guest was handed, which it may call through a pointer.
+///
+/// Unity's Metal backend caches `-methodForSelector:` answers and calls them
+/// directly. The callee is arm64, so the call is serviced as the send it stands
+/// for: the method the `IMP` was handed out for gives the signature, and the
+/// guest's own `self` and `_cmd` registers the rest.
+pub struct HostImp(Target);
+
+type HostImps = std::collections::HashMap<u64, &'static HostImp, crate::program::AddrHash>;
+
+fn host_imps() -> &'static std::sync::RwLock<HostImps> {
+    static IMPS: std::sync::OnceLock<std::sync::RwLock<HostImps>> = std::sync::OnceLock::new();
+    IMPS.get_or_init(Default::default)
+}
+
+/// The host `IMP` at `addr`, if the guest was handed one there.
+pub fn host_imp(addr: u64) -> Option<&'static HostImp> {
+    host_imps()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&addr)
+        .copied()
+}
+
+impl HostImp {
+    /// Service a call the guest made straight to this `IMP`.
+    pub fn call(
+        &self,
+        vm: &Vm,
+        ctx: &mut dyn GuestContext,
+        mem: &mut dyn GuestMemory,
+    ) -> Result<()> {
+        const SYMBOL: &str = "a host IMP called directly";
+        let Target::Host { stret, .. } = self.0 else {
+            unreachable!("only host targets are handed out")
+        };
+        let send = Send {
+            message: Message::Direct,
+            stret,
+            fixup: false,
+        };
+        let base = send.receiver_reg();
+        let receiver = ctx.arg(base);
+        let host_receiver = vm.objc_host_class(receiver);
+        // Unlike a send, a call with a nil `self` still runs the method.
+        let class = match host_receiver {
+            0 => std::ptr::null_mut(),
+            // SAFETY: a non-nil `self`, which an `IMP`'s caller vouches is an
+            // object or class the runtime owns.
+            _ => unsafe { host::object_getClass(host_receiver as host::Class) },
+        };
+        let sel = ctx.arg(base + 1);
+        with_guest!(C => deliver(
+            SYMBOL,
+            vm,
+            send,
+            sel,
+            &self.0,
+            receiver,
+            host_receiver,
+            class,
+            false,
+            C::of_mut(ctx),
+            mem,
+        ))
+    }
+}
+
+/// Service a call the guest made to `invoke`, a host function, if it is the
+/// `invoke` of the block in the first argument: a completion handler a
+/// framework made, which its own signature describes.
+pub fn call_host_block(
+    vm: &Vm,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    invoke: u64,
+) -> Option<Result<()>> {
+    const SYMBOL: &str = "a host block";
+    let encoding = crate::shims::block::signature_invoked_at(SYMBOL, ctx.arg(0), invoke, mem)?;
+    Some(
+        block_target(SYMBOL, encoding).and_then(|(signature, layout)| {
+            let convert = Classes {
+                vm,
+                classes: &signature.classes,
+                class_return: signature.class_return,
+                callbacks: &[],
+                blocks: &signature.blocks,
+                objects: &signature.objects,
+                object_return: signature.object_return,
+                protocols: &[],
+                receiver_is_block: None,
+            };
+            with_guest!(C => marshal::call_laid_out(
+                SYMBOL,
+                &signature.shapes,
+                &layout,
+                invoke,
+                C::of_mut(ctx),
+                mem,
+                &convert,
+                true,
+            ))
+        }),
+    )
+}
+
+/// The signature at `encoding`, and where the guest ABI puts its arguments.
+fn block_target(symbol: &str, encoding: u64) -> Result<(Signature, marshal::Layout)> {
+    let refused = |reason| AbiError::Refused {
+        symbol: symbol.to_string(),
+        reason,
+    };
+    // SAFETY: a block's signature is a C string that lives as long as its
+    // descriptor, which its caller is keeping alive.
+    let types = unsafe { std::ffi::CStr::from_ptr(encoding as *const std::ffi::c_char) };
+    let types = types
+        .to_str()
+        .map_err(|_| refused("the block's type encoding is not valid UTF-8"))?;
+    let mut signature = encoding::signature(types).map_err(refused)?;
+    // The literal itself, whose `invoke` is the host's already.
+    signature.blocks.retain(|&index| index != 0);
+    let layout = marshal::guest_layout(&signature.shapes)
+        .ok_or_else(|| refused("the guest ABI cannot place the block's arguments"))?;
+    Ok((signature, layout))
+}
+
+/// Remember `imp`, which the guest now holds, as an implementation of `method`.
+///
+/// Nothing is remembered for a guest `IMP`, which is already a thunk the
+/// indirect call resolves, nor for one whose signature cannot cross - a call to
+/// that stays refused, as an unknown indirect call.
+fn hand_out(symbol: &str, vm: &Vm, imp: u64, method: host::Method) {
+    if imp == 0 || method.is_null() || vm.guest_behind_thunk(imp).is_some() {
+        return;
+    }
+    if host_imp(imp).is_some() {
+        return;
+    }
+    // SAFETY: `method` is a `Method` the runtime returned.
+    let sel = unsafe { host::method_getName(method) } as u64;
+    let Ok(target) = host_target(symbol, sel, method, imp) else {
+        return;
+    };
+    // A nil-terminated list crosses as its counted twin's send, which a call
+    // to this particular implementation is not.
+    if matches!(
+        target,
+        Target::Host {
+            variadic: Variadic::List(_),
+            ..
+        }
+    ) {
+        return;
+    }
+    let imp_entry: &'static HostImp = Box::leak(Box::new(HostImp(target)));
+    host_imps()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(imp)
+        .or_insert(imp_entry);
+}
+
+/// [`hand_out`] for an `IMP` that is `method`'s current one, if it is: a lookup
+/// that found no method answers `_objc_msgForward`, which is no method's.
+fn hand_out_current(symbol: &str, vm: &Vm, imp: u64, method: host::Method) {
+    // SAFETY: checked non-null; a `Method` the runtime returned.
+    if !method.is_null() && unsafe { host::method_getImplementation(method) } as u64 == imp {
+        hand_out(symbol, vm, imp, method);
+    }
+}
+
+/// The selectors [`imp_lookup`] knows.
+fn imp_selectors() -> &'static [u64; 2] {
+    #[dynamic]
+    static SELS: [u64; 2] = ["methodForSelector:", "instanceMethodForSelector:"].map(|name| {
+        let name = host::c_string(name).expect("no interior NUL");
+        // SAFETY: a NUL-terminated selector name.
+        unsafe { host::sel_registerName(name.as_ptr()) as u64 }
+    });
+    &SELS
+}
+
+/// Whether what `sel` answers is an `IMP`, which has to be remembered as handed out.
+fn returns_imp(sel: u64) -> bool {
+    imp_selectors().contains(&sel)
+}
+
+/// The class and selector an `IMP`-returning message asks about, if `sel` is one:
+/// `-methodForSelector:` answers from the receiver's class, and
+/// `+instanceMethodForSelector:` from the receiver itself.
+fn imp_lookup(sel: u64, host_receiver: u64, argument: u64) -> Option<(host::Class, u64)> {
+    let sels = imp_selectors();
+    if sel == sels[0] {
+        // SAFETY: a non-nil receiver the runtime owns; `send` returned early for nil.
+        Some((
+            unsafe { host::object_getClass(host_receiver as host::Class) },
+            argument,
+        ))
+    } else if sel == sels[1] {
+        Some((host_receiver as host::Class, argument))
+    } else {
+        None
+    }
+}
+
+/// The [`RUNTIME`] entries that return an `IMP`, and which method it belongs to.
+#[derive(Clone, Copy)]
+enum ImpReturn {
+    /// `method_getImplementation(m)`.
+    OfMethod,
+    /// `class_getMethodImplementation(cls, sel)`.
+    Lookup,
+    /// `method_setImplementation(m, imp)`, returning `m`'s previous one.
+    PreviousOfMethod,
+    /// `class_replaceMethod(cls, sel, imp, types)`, returning the class's previous one.
+    PreviousOfClass,
+}
+
+impl ImpReturn {
+    fn of(i: usize) -> Option<Self> {
+        #[dynamic]
+        static KINDS: Vec<Option<ImpReturn>> = RUNTIME
+            .iter()
+            .map(|r| match r.name {
+                "method_getImplementation" => Some(ImpReturn::OfMethod),
+                "class_getMethodImplementation" => Some(ImpReturn::Lookup),
+                "method_setImplementation" => Some(ImpReturn::PreviousOfMethod),
+                "class_replaceMethod" => Some(ImpReturn::PreviousOfClass),
+                _ => None,
+            })
+            .collect();
+        KINDS[i]
+    }
+
+    /// Remember the `IMP` the entry just returned, given its first two arguments.
+    fn hand_out(self, symbol: &str, vm: &Vm, imp: u64, first: u64, second: u64) {
+        let method_of = |class: u64, sel: u64| {
+            // SAFETY: the guest's class, translated to the one the runtime owns,
+            // and a selector; exactly what the entry itself was just given.
+            unsafe {
+                host::class_getInstanceMethod(
+                    vm.objc_host_class(class) as host::Class,
+                    sel as host::Sel,
+                )
+            }
+        };
+        match self {
+            ImpReturn::OfMethod | ImpReturn::PreviousOfMethod => {
+                hand_out(symbol, vm, imp, first as host::Method)
+            }
+            ImpReturn::Lookup => hand_out_current(symbol, vm, imp, method_of(first, second)),
+            ImpReturn::PreviousOfClass => hand_out(symbol, vm, imp, method_of(first, second)),
+        }
+    }
+}
+
 /// Whether `ROSEMARY_TRACE_MSG` asked for this selector, and its name.
+#[inline(always)]
 fn traced(sel: u64) -> Option<String> {
     #[dynamic]
     static WANTED: Vec<String> = {
@@ -1349,9 +2056,9 @@ fn class_of(receiver: u64) -> String {
 }
 
 /// Continue the guest at `target`, as the trampoline would have.
-fn transfer(
+fn transfer<C: Guest>(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut C,
     mem: &mut dyn GuestMemory,
     target: u64,
 ) -> Result<()> {
@@ -1361,23 +2068,23 @@ fn transfer(
             reason: "a message sent outside a running guest thread",
         });
     };
-    if !state.entered_by_jump() {
-        // An intercepted `call`: microlift exits before the push, so the return
-        // address is this runtime's to write.
-        let rsp = ctx.rsp.wrapping_sub(8);
-        mem.write(rsp, &ctx.rip.to_le_bytes())
-            .map_err(|_| AbiError::Memory {
-                symbol: symbol.to_string(),
-                addr: rsp,
-            })?;
-        ctx.rsp = rsp;
-    }
-    ctx.rip = target;
-    // The live stack pointer moved without an exit reporting it, and `rip` is
-    // now a destination rather than a resume point.
-    state.rsp.set(ctx.rsp);
-    state.redirect();
-    Ok(())
+    transfer_on(state, symbol, ctx, mem, target)
+}
+
+/// [`transfer`], on the thread `state` is.
+fn transfer_on<C: Guest>(
+    state: &crate::thread::ThreadState,
+    symbol: &str,
+    ctx: &mut C,
+    mem: &mut dyn GuestMemory,
+    target: u64,
+) -> Result<()> {
+    state
+        .transfer(ctx, target, mem)
+        .map_err(|_| AbiError::Memory {
+            symbol: symbol.to_string(),
+            addr: ctx.sp(),
+        })
 }
 
 /// The method's type encoding, decoded, or a refusal naming what stopped it.
@@ -1460,7 +2167,7 @@ fn render_variadic(
     sel: u64,
     signature: &Signature,
     base: usize,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     // Named, because "a variadic method this cannot render" is a work item and
@@ -1488,11 +2195,11 @@ fn render_variadic(
     let Some(fmt_reg) = params.len().checked_sub(1).map(|i| i + base) else {
         return refuse("a variadic method with no named format argument");
     };
-    if fmt_reg >= SYSV_INT_REGS {
+    if fmt_reg >= ctx.int_arg_count() {
         return refuse("a variadic method whose format is not in an argument register");
     }
     let Some(text) =
-        crate::shims::nslog::render_format(symbol, ctx, &*mem, arg_reg(ctx, fmt_reg), fmt_reg + 1)?
+        crate::shims::nslog::render_format(symbol, ctx, &*mem, ctx.arg(fmt_reg), fmt_reg + 1)?
     else {
         // Not a readable string. Left alone rather than refused: the method
         // will do to it whatever it does to any other argument.
@@ -1501,12 +2208,9 @@ fn render_variadic(
     let Some(replacement) = crate::shims::nslog::escaped_string(&text) else {
         return refuse("the rendered format could not be made into a string");
     };
-    set_arg_reg(ctx, fmt_reg, replacement);
+    ctx.set_arg(fmt_reg, replacement);
     Ok(())
 }
-
-/// The SysV AMD64 integer argument registers there are.
-const SYSV_INT_REGS: usize = 6;
 
 /// How many objects a nil-terminated list may hold before this stops walking.
 ///
@@ -1523,12 +2227,12 @@ fn send_object_list(
     vm: &Vm,
     symbol: &str,
     list: &ObjectList,
-    signature: &Signature,
+    signature: Option<&Signature>,
     send: Send,
     class: host::Class,
     host_receiver: u64,
     base: usize,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
     let refuse = |reason: String| {
@@ -1542,34 +2246,25 @@ fn send_object_list(
         return refuse("sent through the struct-return trampoline, which returns an object".into());
     }
     // `self`, `_cmd`, `firstObject`, each integer-class - which is what makes
-    // the register the list starts in computable at all.
-    let params = &signature.shapes[1..];
-    if params.len() != 3 || !params.iter().all(|s| s.scalar() == Some(T::Pointer)) {
-        return refuse(format!(
-            "expected a receiver, a selector and one named object, and the method's \
-             encoding describes {} named parameter(s)",
-            params.len().saturating_sub(2)
-        ));
+    // the register the list starts in computable at all. With no method to
+    // describe it, the shape is Foundation's declaration of the selector.
+    if let Some(signature) = signature {
+        let params = &signature.shapes[1..];
+        if params.len() != 3 || !params.iter().all(|s| s.scalar() == Some(T::Pointer)) {
+            return refuse(format!(
+                "expected a receiver, a selector and one named object, and the method's \
+                 encoding describes {} named parameter(s)",
+                params.len().saturating_sub(2)
+            ));
+        }
     }
 
-    // Walk it. `firstObject` is at the last named register; the ellipsis
-    // continues from the next one and spills to the stack after `r9`.
+    // Walk it: `firstObject` is the last named argument, and the ellipsis follows.
     let mut items = Vec::new();
-    let mut reg = base + 2;
-    let mut spill = 0u64;
-    loop {
-        let raw = match reg < SYSV_INT_REGS {
-            true => arg_reg(ctx, reg),
-            false => {
-                let at = ctx.rsp.wrapping_add(spill);
-                spill += 8;
-                (mem as &dyn GuestMemory).read_u64(at, symbol)?
-            }
-        };
-        reg += 1;
-        if raw == 0 {
-            break;
-        }
+    let first = base + 2;
+    let mut rest = VarArgs::new(symbol, ctx, mem, first + 1);
+    let mut raw = ctx.arg(first);
+    while raw != 0 {
         if items.len() == OBJECT_LIST_CAP {
             return refuse(format!(
                 "a list of more than {OBJECT_LIST_CAP} objects with no nil terminator found"
@@ -1578,6 +2273,7 @@ fn send_object_list(
         // A guest class is legal in any of these - `@[SomeClass]` is an array
         // of one object - and is the one pointer that has to be translated.
         items.push(vm.objc_host_class(raw) as *mut std::ffi::c_void);
+        raw = rest.next_int()?;
     }
 
     // The counted twin, looked up on the same class the variadic one was found
@@ -1646,7 +2342,7 @@ fn send_object_list(
             )
         }
     };
-    ctx.rax = result;
+    ctx.set_ret(result);
     Ok(())
 }
 
@@ -1706,6 +2402,19 @@ fn current_vm(symbol: &str) -> Result<&'static Vm> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::aggregate::GuestClass;
+
+    #[test]
+    fn register_methods_preserve_argument_conversion_boundaries() {
+        let eligible =
+            |types| word_method(&encoding::signature(types).unwrap(), Variadic::No).is_some();
+        assert!(eligible("@16@0:8"));
+        assert!(eligible("v@:qQ^v:"));
+        for types in ["v@:@", "v@:#", "v@:@?", "v@:i", "v@:d", "d@:", "v@:QQQQQ"] {
+            assert!(!eligible(types), "{types}");
+        }
+        assert!(word_method(&encoding::signature("v@:").unwrap(), Variadic::Format).is_none());
+    }
 
     #[test]
     fn runtime_entries_are_sorted_and_unique() {
@@ -1741,7 +2450,12 @@ mod tests {
             agg.host_class(),
             Ok(crate::abi::aggregate::HostClass::Integer { words: 2 })
         );
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(windows)]
+        assert_eq!(
+            agg.host_class(),
+            Ok(crate::abi::aggregate::HostClass::Indirect)
+        );
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         assert_eq!(
             agg.host_class(),
             Ok(crate::abi::aggregate::HostClass::Eightbytes {
@@ -1775,7 +2489,7 @@ mod tests {
             .chain(MESSAGES.iter().map(|(n, _)| *n))
             .chain(REFUSED.iter().map(|(n, _)| *n))
         {
-            assert!(shim_for(name).is_some(), "{name} is claimed and not served");
+            assert!(resolve(name).is_some(), "{name} is claimed and not served");
             assert!(
                 crate::shims::is_shimmed(&format!("_{name}")),
                 "{name} would be promoted to an inlined host call"
@@ -1788,20 +2502,7 @@ mod tests {
     /// A named list rather than a silence: each of these is a guest that stops
     /// with "unsatisfied import" under `ROSEMARY_OBJC=builtin`, and the name is
     /// the whole of the work queue.
-    const BUILTIN_GAPS: &[&str] = &[
-        // The ARC layout bitmap for a class's strong ivars, which the compiler
-        // emits into a `class_ro_t` and this runtime does not carry across.
-        // Null would be a legal answer meaning "no strong ivars", and a wrong
-        // one for every class that has some.
-        "class_getIvarLayout",
-        // Both are about images. A class here belongs to the runtime rather than
-        // to the file it was declared in, so there is nothing to enumerate and
-        // nothing to read a compiler-laid-out `objc_class` out of - that pass is
-        // `crate::objc::register`, and it runs at load time from the link
-        // transcript rather than on a guest's say-so.
-        "objc_copyClassNamesForImage",
-        "objc_readClassPair",
-    ];
+    const BUILTIN_GAPS: &[&str] = &[];
 
     #[test]
     fn the_selected_runtime_really_exports_what_this_module_forwards_to() {

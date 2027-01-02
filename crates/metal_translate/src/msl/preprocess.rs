@@ -10,6 +10,10 @@ use std::collections::{HashMap, HashSet};
 use super::syntax_error;
 use crate::TranslateError;
 
+/// The last parameter of a variadic macro, and what its body calls it.
+const ELLIPSIS: &str = "...";
+const VARIADIC_ARGUMENTS: &str = "__VA_ARGS__";
+
 #[derive(Clone, Debug)]
 struct Macro {
     /// `None` for an object-like macro.
@@ -123,9 +127,14 @@ pub(super) fn preprocess(
                 }
                 // Metal's own headers declare the language this frontend
                 // implements natively; a guest's own header is not available.
+                // `<simd/simd.h>` only adds `simd_` and `vector_` names for
+                // vector types, which are rejected as unknown if used.
                 "include" => {
                     let target = rest.trim();
-                    if !(target.starts_with("<metal") || target.starts_with("\"metal")) {
+                    if !(target.starts_with("<metal")
+                        || target.starts_with("\"metal")
+                        || target == "<simd/simd.h>")
+                    {
                         return Err(syntax_error(
                             line_number,
                             format!("#include {target} names a file which is not available"),
@@ -255,6 +264,15 @@ fn define(
             .map(|parameter| parameter.trim().to_string())
             .filter(|parameter| !parameter.is_empty())
             .collect::<Vec<_>>();
+        let named = parameters
+            .strip_suffix(&[ELLIPSIS.to_string()])
+            .unwrap_or(&parameters);
+        if named.iter().any(|parameter| parameter.contains(ELLIPSIS)) {
+            return Err(syntax_error(
+                line,
+                "a macro's ... must be its last parameter, and unnamed",
+            ));
+        }
         (Some(parameters), &list[close + 1..])
     } else {
         (None, after)
@@ -349,6 +367,7 @@ fn expand(
                 } else {
                     arguments
                 };
+                let (parameters, arguments) = gather_variadic(parameters, arguments);
                 if arguments.len() != parameters.len() {
                     return Err(syntax_error(
                         line,
@@ -363,7 +382,7 @@ fn expand(
                     .iter()
                     .map(|argument| expand(argument, table, disabled, line))
                     .collect::<Result<Vec<_>, _>>()?;
-                let substituted = substitute(&definition.body, parameters, &expanded);
+                let substituted = substitute(&definition.body, &parameters, &expanded);
                 out.push_str(&expand(&substituted, table, &inner, line)?);
                 at = end;
             }
@@ -399,6 +418,23 @@ fn macro_arguments(text: &str, open: usize) -> Option<(Vec<String>, usize)> {
         }
     }
     None
+}
+
+/// A variadic macro's `...` as the one parameter `__VA_ARGS__`, holding every
+/// argument past the named ones with their commas; other macros unchanged.
+fn gather_variadic(
+    parameters: &[String],
+    mut arguments: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut parameters = parameters.to_vec();
+    if parameters.pop_if(|last| last == ELLIPSIS).is_some() {
+        if arguments.len() >= parameters.len() {
+            let rest = arguments.split_off(parameters.len()).join(",");
+            arguments.push(rest);
+        }
+        parameters.push(VARIADIC_ARGUMENTS.to_string());
+    }
+    (parameters, arguments)
 }
 
 /// Put each argument where its parameter stands, by whole identifiers.

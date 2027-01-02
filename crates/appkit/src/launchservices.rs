@@ -86,6 +86,35 @@ fn main_url() -> Option<CFTypeRef> {
     ))
 }
 
+/// A file URL for the application whose bundle identifier is `identifier`,
+/// which the caller owns. The running application is the only one registered.
+pub(crate) fn application_url(identifier: &str) -> Option<CFTypeRef> {
+    (main_identifier().as_deref() == Some(identifier))
+        .then(main_url)
+        .flatten()
+}
+
+/// Whether `name` names the bundle at `root`, with or without its extension,
+/// which is how LaunchServices matches an application's name.
+fn names_bundle(root: &std::path::Path, name: &str) -> bool {
+    let matches = |part: Option<&std::ffi::OsStr>| {
+        part.is_some_and(|part| part.to_string_lossy().eq_ignore_ascii_case(name))
+    };
+    matches(root.file_name()) || matches(root.file_stem())
+}
+
+fn names_main(name: &str) -> bool {
+    foundation::bundle::main().is_some_and(|layout| names_bundle(&layout.root, name))
+}
+
+/// The guest path of the application called `name`; see [`names_bundle`].
+pub(crate) fn application_path(name: &str) -> Option<std::path::PathBuf> {
+    let layout = foundation::bundle::main()?;
+    names_main(name)
+        .then(|| prefix::ns::to_guest(&layout.root))
+        .flatten()
+}
+
 /// Answer an application lookup that found the running application: through
 /// the URL, since there is no `FSRef` to give.
 fn found_main(app_ref: *mut c_void, app_url: *mut CFTypeRef) -> OSStatus {
@@ -185,14 +214,7 @@ pub unsafe extern "C" fn LSFindApplicationForInfo(
 ) -> OSStatus {
     let wanted_id = text(bundle);
     let by_id = wanted_id.is_some() && wanted_id == main_identifier();
-    let by_name = text(name).is_some_and(|name| {
-        foundation::bundle::main().is_some_and(|layout| {
-            layout
-                .root
-                .file_name()
-                .is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&name))
-        })
-    });
+    let by_name = text(name).is_some_and(|name| names_main(&name));
     match by_id || by_name {
         true => found_main(app_ref, app_url),
         false => APPLICATION_NOT_FOUND,
@@ -340,8 +362,254 @@ pub unsafe extern "C" fn LSOpenFromURLSpec(
     }
 }
 
+/// `LSRolesMask`, and the `CFBundleTypeRole` each bit is.
+const ROLES: &[(u32, &str)] = &[
+    (0x1, "None"),
+    (0x2, "Viewer"),
+    (0x4, "Editor"),
+    (0x8, "Shell"),
+];
+
+/// Whether the running application's `Info.plist` claims documents of
+/// `content_type` in one of the roles in `roles`.
+fn main_claims_type(content_type: &str, roles: u32) -> bool {
+    let Some(layout) = foundation::bundle::main() else {
+        return false;
+    };
+    let in_role = |entry: &foundation::plist::Value| {
+        let role = entry
+            .get("CFBundleTypeRole")
+            .and_then(|r| r.as_str())
+            .unwrap_or("Editor");
+        ROLES
+            .iter()
+            .any(|(bit, name)| roles & bit != 0 && role.eq_ignore_ascii_case(name))
+    };
+    layout
+        .info
+        .get("CFBundleDocumentTypes")
+        .and_then(|types| types.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|entry| in_role(entry))
+        .filter_map(|entry| entry.get("LSItemContentTypes")?.as_array())
+        .flatten()
+        .filter_map(|t| t.as_str())
+        .any(|claimed| claimed.eq_ignore_ascii_case(content_type))
+}
+
+/// A one-element array of `object`, which it takes the caller's reference to.
+fn sole(object: CFTypeRef) -> CFTypeRef {
+    let array = corefoundation::collections::new_array(
+        &[object],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: the caller's reference, now held by the array.
+    unsafe { corefoundation::api::CFRelease(object) };
+    array
+}
+
+/// `CFArrayRef LSCopyAllRoleHandlersForContentType(CFStringRef, LSRolesMask)`:
+/// the running application, the only one registered, if it claims the type.
+unsafe extern "C" fn LSCopyAllRoleHandlersForContentType(
+    content_type: CFTypeRef,
+    roles: u32,
+) -> CFTypeRef {
+    let claimed = text(content_type).is_some_and(|t| main_claims_type(&t, roles));
+    match claimed.then(main_identifier).flatten() {
+        Some(identifier) => sole(string(&identifier)),
+        None => std::ptr::null(),
+    }
+}
+
+/// `CFArrayRef LSCopyApplicationURLsForURL(CFURLRef, LSRolesMask)`: the
+/// running application, if it claims the URL's scheme or, for a file, its
+/// type.
+unsafe extern "C" fn LSCopyApplicationURLsForURL(url: CFTypeRef, roles: u32) -> CFTypeRef {
+    // SAFETY: a URL or null.
+    let Some(url) = (unsafe { corefoundation::url::as_url(url) }) else {
+        return std::ptr::null();
+    };
+    let claimed = match url.file_path() {
+        Some(path) => std::path::Path::new(&path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(|e| {
+                corefoundation::uti::identifier_for(corefoundation::uti::FILENAME_EXTENSION, e)
+            })
+            .is_some_and(|t| main_claims_type(&t, roles)),
+        None => main_claims(&url.scheme()),
+    };
+    match claimed.then(main_url).flatten() {
+        Some(application) => sole(application),
+        None => std::ptr::null(),
+    }
+}
+
+/// `OSStatus LSRegisterURL(CFURLRef, Boolean update)`.
+///
+/// FIXME (ACCURACY): nothing is recorded: the only application registered is
+/// the running one, so a bundle registered here is never answered for.
+unsafe extern "C" fn LSRegisterURL(url: CFTypeRef, _update: u8) -> OSStatus {
+    match url.is_null() {
+        true => PARAM_ERR,
+        false => NO_ERR,
+    }
+}
+
+/// `OSStatus LSRegisterFSRef(const FSRef *, Boolean update)`, as
+/// [`LSRegisterURL`].
+unsafe extern "C" fn LSRegisterFSRef(reference: *const c_void, _update: u8) -> OSStatus {
+    match reference.is_null() {
+        true => PARAM_ERR,
+        false => NO_ERR,
+    }
+}
+
+/// `kLSSharedFileListSessionLoginItems`'s value.
+pub const SESSION_LOGIN_ITEMS: &str = "com.apple.LSSharedFileList.SessionLoginItems";
+
+fn shared_file_list_class() -> &'static objc::class::Class {
+    corefoundation::base::register(c"LSSharedFileList", None, size_of::<usize>(), true)
+}
+
+/// `LSSharedFileListRef LSSharedFileListCreate(CFAllocatorRef, CFStringRef
+/// listType, CFTypeRef listOptions)`
+///
+/// A list of what this host has registered, which is nothing: no login item
+/// or favorite is kept here, so every list is empty.
+unsafe extern "C" fn LSSharedFileListCreate(
+    _allocator: CFTypeRef,
+    list_type: CFTypeRef,
+    _options: CFTypeRef,
+) -> CFTypeRef {
+    if list_type.is_null() {
+        return std::ptr::null();
+    }
+    objc::object::create_instance(shared_file_list_class(), 0) as CFTypeRef
+}
+
+/// The seed a snapshot reports, which changes when a list does; these never do.
+const SNAPSHOT_SEED: u32 = 1;
+
+/// `CFArrayRef LSSharedFileListCopySnapshot(LSSharedFileListRef, UInt32 *seed)`
+unsafe extern "C" fn LSSharedFileListCopySnapshot(list: CFTypeRef, seed: *mut u32) -> CFTypeRef {
+    if list.is_null() {
+        return std::ptr::null();
+    }
+    if !seed.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { seed.write(SNAPSHOT_SEED) };
+    }
+    corefoundation::collections::new_array(
+        &[],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    )
+}
+
+/// `OSStatus LSSharedFileListItemRemove(LSSharedFileListRef,
+/// LSSharedFileListItemRef)`: no item is ever handed out, so none is one.
+unsafe extern "C" fn LSSharedFileListItemRemove(_list: CFTypeRef, _item: CFTypeRef) -> OSStatus {
+    PARAM_ERR
+}
+
+/// `LSSharedFileListItemRef LSSharedFileListInsertItemFSRef(LSSharedFileListRef,
+/// LSSharedFileListItemRef after, CFStringRef name, IconRef, const FSRef *,
+/// CFDictionaryRef set, CFArrayRef clear)`
+///
+/// Null, the answer for an item that could not be inserted: a prefix has no
+/// login to open one at.
+unsafe extern "C" fn LSSharedFileListInsertItemFSRef(
+    _list: CFTypeRef,
+    _after: CFTypeRef,
+    _name: CFTypeRef,
+    _icon: *const c_void,
+    _reference: *const c_void,
+    _set: CFTypeRef,
+    _clear: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `LSSharedFileListItemRef LSSharedFileListInsertItemURL(LSSharedFileListRef,
+/// LSSharedFileListItemRef after, CFStringRef name, IconRef, CFURLRef,
+/// CFDictionaryRef set, CFArrayRef clear)`, as
+/// [`LSSharedFileListInsertItemFSRef`].
+unsafe extern "C" fn LSSharedFileListInsertItemURL(
+    _list: CFTypeRef,
+    _after: CFTypeRef,
+    _name: CFTypeRef,
+    _icon: *const c_void,
+    _url: CFTypeRef,
+    _set: CFTypeRef,
+    _clear: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CFTypeRef LSSharedFileListItemCopyProperty(LSSharedFileListItemRef,
+/// CFStringRef)`
+unsafe extern "C" fn LSSharedFileListItemCopyProperty(
+    _item: CFTypeRef,
+    _name: CFTypeRef,
+) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `OSStatus LSSharedFileListItemResolve(LSSharedFileListItemRef,
+/// LSSharedFileListResolutionFlags, CFURLRef *, FSRef *)`
+unsafe extern "C" fn LSSharedFileListItemResolve(
+    _item: CFTypeRef,
+    _flags: u32,
+    _url: *mut CFTypeRef,
+    _reference: *mut c_void,
+) -> OSStatus {
+    PARAM_ERR
+}
+
+/// `kLSSharedFileListItemBeforeFirst` and `kLSSharedFileListItemLast`: places
+/// rather than items, which macOS spells as these small numbers.
+pub const LIST_PLACES: &[(&str, u64)] = &[
+    ("_kLSSharedFileListItemBeforeFirst", 1),
+    ("_kLSSharedFileListItemLast", 2),
+];
+
+/// `CFStringRef LSSharedFileListItemCopyDisplayName(LSSharedFileListItemRef)`
+unsafe extern "C" fn LSSharedFileListItemCopyDisplayName(_item: CFTypeRef) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// `CFURLRef LSSharedFileListItemCopyResolvedURL(LSSharedFileListItemRef,
+/// LSSharedFileListResolutionFlags, CFErrorRef *)`
+unsafe extern "C" fn LSSharedFileListItemCopyResolvedURL(
+    _item: CFTypeRef,
+    _flags: u32,
+    error: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !error.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(std::ptr::null()) };
+    }
+    std::ptr::null()
+}
+
 exports::exports! {
     functions {
+        "LSCopyAllRoleHandlersForContentType" => LSCopyAllRoleHandlersForContentType,
+        "LSCopyApplicationURLsForURL" => LSCopyApplicationURLsForURL,
+        "LSRegisterURL" => LSRegisterURL,
+        "LSRegisterFSRef" => LSRegisterFSRef,
+        "LSSharedFileListInsertItemFSRef" => LSSharedFileListInsertItemFSRef,
+        "LSSharedFileListInsertItemURL" => LSSharedFileListInsertItemURL,
+        "LSSharedFileListItemCopyProperty" => LSSharedFileListItemCopyProperty,
+        "LSSharedFileListItemResolve" => LSSharedFileListItemResolve,
+        "LSSharedFileListCreate" => LSSharedFileListCreate,
+        "LSSharedFileListCopySnapshot" => LSSharedFileListCopySnapshot,
+        "LSSharedFileListItemRemove" => LSSharedFileListItemRemove,
+        "LSSharedFileListItemCopyDisplayName" => LSSharedFileListItemCopyDisplayName,
+        "LSSharedFileListItemCopyResolvedURL" => LSSharedFileListItemCopyResolvedURL,
         "LSCopyDefaultHandlerForURLScheme" => LSCopyDefaultHandlerForURLScheme,
         "LSCopyAllHandlersForURLScheme" => LSCopyAllHandlersForURLScheme,
         "LSSetDefaultHandlerForURLScheme" => LSSetDefaultHandlerForURLScheme,
@@ -352,5 +620,19 @@ exports::exports! {
         "LSCopyApplicationForMIMEType" => LSCopyApplicationForMIMEType,
         "LSOpenCFURLRef" => LSOpenCFURLRef,
         "LSOpenFromURLSpec" => LSOpenFromURLSpec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_application_name_matches_with_or_without_its_extension() {
+        let root = std::path::Path::new("/Applications/Some App.app");
+        assert!(names_bundle(root, "Some App"));
+        assert!(names_bundle(root, "some app.APP"));
+        assert!(!names_bundle(root, "Some"));
+        assert!(!names_bundle(root, "Other.app"));
     }
 }

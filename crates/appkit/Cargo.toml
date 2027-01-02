@@ -10,6 +10,8 @@ exports.workspace = true
 darwin.workspace = true
 objc.workspace = true
 corefoundation.workspace = true
+coreservices.workspace = true
+coretext.workspace = true
 prefix.workspace = true
 server.workspace = true
 foundation.workspace = true
@@ -17,6 +19,15 @@ sdl3.workspace = true
 chrome.workspace = true
 gamecontroller.workspace = true
 iosurface.workspace = true
+libc.workspace = true
 static_init.workspace = true
 owned_ttf_parser.workspace = true
 tiny-skia.workspace = true
+serde.workspace = true
+zbus.workspace = true
+
+[dev-dependencies]
+sdl3 = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

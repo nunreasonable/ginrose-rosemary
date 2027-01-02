@@ -25,6 +25,7 @@ pub mod cmd {
     pub const F_THAW_FS: i32 = 54;
     pub const F_GLOBAL_NOCACHE: i32 = 55;
     pub const F_DUPFD_CLOEXEC: i32 = 67;
+    pub const F_BARRIERFSYNC: i32 = 85;
 }
 
 pub fn takes_third_argument(cmd: i32) -> bool {
@@ -37,6 +38,7 @@ pub fn takes_third_argument(cmd: i32) -> bool {
             | cmd::F_GETFL
             | cmd::F_GETOWN
             | cmd::F_FULLFSYNC
+            | cmd::F_BARRIERFSYNC
             | cmd::F_FREEZE_FS
             | cmd::F_THAW_FS
     )
@@ -148,6 +150,9 @@ pub mod oflag {
     pub const O_CLOEXEC: i32 = 0x0100_0000;
     /// Execute-only open; Linux has no separate execute access mode.
     pub const O_EXEC: i32 = 0x4000_0000;
+    /// Opened only to watch for events. Its one difference from a read-only
+    /// open is that it does not hold the volume mounted.
+    pub const O_EVTONLY: i32 = 0x8000;
 }
 
 pub fn creates(flags: i32) -> bool {
@@ -157,7 +162,7 @@ pub fn creates(flags: i32) -> bool {
 /// The guest's `open` flags as the host's.
 ///
 /// Bit for bit on macOS. Elsewhere a translation, and one that drops nothing silently:
-/// a Darwin-only flag with no host equivalent - `O_SHLOCK`, `O_EVTONLY`, `O_SYMLINK` -
+/// a Darwin-only flag with no host equivalent - `O_SHLOCK`, `O_SYMLINK` -
 /// is reported rather than ignored, because a guest that asked for a shared lock and
 /// did not get one has been told it succeeded.
 #[cfg(not(target_os = "macos"))]
@@ -185,6 +190,8 @@ const PAIRS: &[(i32, libc::c_int)] = &[
     (oflag::O_CLOEXEC, libc::O_CLOEXEC),
     // Linux represents an execute-only open as a normal read-only descriptor.
     (oflag::O_EXEC, 0),
+    // A read-only descriptor, which is what a watch needs here.
+    (oflag::O_EVTONLY, 0),
 ];
 
 #[cfg(not(target_os = "macos"))]
@@ -274,7 +281,7 @@ pub fn flags_to_host(flags: i32) -> Result<libc::c_int, i32> {
 
 /// `F_GETPATH` reports the guest spelling of a descriptor's host path.
 unsafe fn getpath(fd: libc::c_int, out: *mut libc::c_char) -> libc::c_int {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     if out.is_null() {
         crate::errno::set(libc::EFAULT);
         return -1;
@@ -296,6 +303,14 @@ unsafe fn getpath(fd: libc::c_int, out: *mut libc::c_char) -> libc::c_int {
     0
 }
 
+/// State this crate keeps per descriptor follows a successful `F_DUPFD*` copy.
+fn duplicated(fd: libc::c_int, command: libc::c_int, rc: libc::c_int) {
+    if rc >= 0 && matches!(command, cmd::F_DUPFD | cmd::F_DUPFD_CLOEXEC) {
+        crate::net::sockopt::inherit(fd, rc);
+        crate::kqueue::duplicate(fd, rc);
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub mod entry {
     pub unsafe extern "C" fn fcntl(
@@ -306,11 +321,14 @@ pub mod entry {
         if command == super::cmd::F_GETPATH {
             return unsafe { super::getpath(fd, arg as *mut libc::c_char) };
         }
-        unsafe { libc::fcntl(fd, command, arg) }
+        let rc = unsafe { libc::fcntl(fd, command, arg) };
+        super::duplicated(fd, command, rc);
+        rc
     }
 
     exports::exports! {
-        functions { "fcntl" => fcntl, }
+        functions in crate::library::SYSTEM_KERNEL { "fcntl" => fcntl,
+        }
     }
 }
 
@@ -343,6 +361,12 @@ pub mod entry {
             // SAFETY: `F_PREALLOCATE` defines its third argument as `fstore_t *`.
             return unsafe { preallocate(fd, arg as *mut Fstore) };
         }
+        if command == cmd::F_FULLFSYNC || command == cmd::F_BARRIERFSYNC {
+            // Darwin's `F_FULLFSYNC` / `F_BARRIERFSYNC` flush file data to
+            // stable storage; on Linux/FreeBSD `fsync(2)` is the equivalent.
+            // SAFETY: `fd` is the caller's file descriptor.
+            return unsafe { libc::fsync(fd) };
+        }
         let Some(host_command) = to_host(command) else {
             crate::errno::set(libc::EINVAL);
             return -1;
@@ -365,60 +389,72 @@ pub mod entry {
         };
         // SAFETY: the caller's obligation, above.
         let rc = unsafe { libc::fcntl(fd, host_command, arg) };
-        if rc >= 0 && matches!(command, cmd::F_DUPFD | cmd::F_DUPFD_CLOEXEC) {
-            crate::net::sockopt::inherit_sigpipe_suppression(fd, rc);
-        }
+        super::duplicated(fd, command, rc);
         match command == cmd::F_GETFL && rc >= 0 {
             true => flags_to_guest(rc),
             false => rc,
         }
     }
 
+    /// The unit of `st_blocks`.
+    const BLOCK: i64 = 512;
+
+    /// Reserves space without changing the file's size, as Darwin does.
     unsafe fn preallocate(fd: libc::c_int, store: *mut Fstore) -> libc::c_int {
+        let fail = |error| {
+            crate::errno::set(error);
+            -1
+        };
         if store.is_null() {
-            crate::errno::set(libc::EINVAL);
-            return -1;
+            return fail(libc::EINVAL);
         }
         // SAFETY: the caller supplied the readable and writable `fstore_t`.
         let request = unsafe { *store };
-        unsafe { (*store).bytes_allocated = 0 };
-        if !matches!(
-            request.flags,
-            preallocate::F_ALLOCATECONTIG | preallocate::F_ALLOCATEALL
-        ) || request.offset < 0
-            || request.length < 0
-        {
-            crate::errno::set(libc::EINVAL);
-            return -1;
-        }
-        let offset = match request.posmode {
-            preallocate::F_PEOFPOSMODE => {
-                let mut status: libc::stat = unsafe { std::mem::zeroed() };
-                // SAFETY: `status` is writable and `fd` is the caller's descriptor.
-                if unsafe { libc::fstat(fd, &mut status) } < 0 {
-                    return -1;
-                }
-                match status.st_size.checked_add(request.offset) {
-                    Some(offset) => offset,
-                    None => {
-                        crate::errno::set(libc::EOVERFLOW);
-                        return -1;
-                    }
-                }
-            }
-            preallocate::F_VOLPOSMODE => request.offset,
-            _ => {
-                crate::errno::set(libc::EINVAL);
-                return -1;
-            }
+        // The offset is on the volume, a hint for where to look for space.
+        let offset_fits = match request.posmode {
+            preallocate::F_PEOFPOSMODE => request.offset == 0,
+            preallocate::F_VOLPOSMODE => request.offset > 0,
+            _ => false,
         };
-        // `posix_fallocate` returns an errno value directly.
-        let error = unsafe { libc::posix_fallocate(fd, offset, request.length) };
-        if error != 0 {
-            crate::errno::set(error);
+        if !offset_fits {
+            return fail(libc::EINVAL);
+        }
+        // SAFETY: as above.
+        unsafe { (*store).bytes_allocated = 0 };
+        if request.length < 0 {
+            return fail(libc::EINVAL);
+        }
+        if request.length == 0 {
+            return 0;
+        }
+        // SAFETY: zero is a valid `stat`, which `fstat` overwrites.
+        let mut status: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `status` is writable and `fd` is the caller's descriptor.
+        if unsafe { libc::fstat(fd, &mut status) } < 0 {
             return -1;
         }
-        unsafe { (*store).bytes_allocated = request.length };
+        let end = status.st_size.max(status.st_blocks.saturating_mul(BLOCK));
+        let length = match request.posmode {
+            preallocate::F_PEOFPOSMODE => request.length,
+            // The length of the whole file, rather than of what is added.
+            _ => request.length - end,
+        };
+        if length < 0 {
+            return fail(libc::EINVAL);
+        }
+        if length > 0
+            && let Err(error) = starnix::fs::reserve(fd, end, length)
+        {
+            // FIXME (ACCURACY): nothing is reserved, so a later write can still
+            // fail with `ENOSPC`. FreeBSD can reserve only by growing the file,
+            // and some filesystems not at all.
+            use libc::os::error::ErrorExt;
+            if error.kind() != std::io::ErrorKind::Unsupported {
+                return fail(error.errno().unwrap_or(libc::EIO));
+            }
+        }
+        // SAFETY: as above.
+        unsafe { (*store).bytes_allocated = length };
         0
     }
 
@@ -477,9 +513,13 @@ pub mod entry {
         );
     }
 
+    crate::stack_args! {
+        darwin_fcntl = fcntl, 2, 1;
+    }
+
     exports::exports! {
-        functions {
-            "fcntl" => fcntl,
+        functions in crate::library::SYSTEM_KERNEL {
+            "fcntl" => darwin_fcntl,
         }
     }
 }
@@ -556,7 +596,7 @@ mod tests {
     /// The lock family is translated rather than forwarded, and the structure is
     /// the reason: the two platforms hold the same fields in a different order.
     #[test]
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", windows))]
     fn a_darwin_lock_is_not_this_host_s_lock() {
         assert_eq!(std::mem::offset_of!(Flock, start), 0);
         assert_eq!(std::mem::offset_of!(Flock, kind), 20);
@@ -591,9 +631,9 @@ mod tests {
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn a_whole_file_write_lock_is_taken_and_then_contended() {
-        use std::os::fd::IntoRawFd;
+        use libc::os::fd::IntoRawFd;
 
-        let path = std::env::temp_dir().join(format!("rosemary-flock-{}", std::process::id()));
+        let path = libc::os::fs::temp_dir().join(format!("rosemary-flock-{}", std::process::id()));
         let one = std::fs::File::create(&path).expect("a temporary file");
         let two = std::fs::File::open(&path).expect("a second descriptor");
         let (one, two) = (one.into_raw_fd(), two.into_raw_fd());
@@ -642,22 +682,27 @@ mod tests {
         assert_eq!(flags_to_guest(host), guest);
     }
 
-    #[test]
-    #[cfg(not(target_os = "macos"))]
-    fn f_preallocate_allocates_from_the_end_of_file() {
-        use std::os::fd::AsRawFd;
+    /// `F_PREALLOCATE` on a new file of `size` bytes: what it returned, the bytes
+    /// it reports allocated, and the file's size afterwards.
+    fn preallocated(size: u64, posmode: i32, offset: i64, length: i64) -> (i32, i64, u64) {
+        use libc::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
 
-        let path = std::env::temp_dir().join(format!(
+        let path = libc::os::fs::temp_dir().join(format!(
             "rosemary-preallocate-{}-{}",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let file = std::fs::File::create(&path).expect("a temporary file");
+        std::fs::remove_file(path).expect("the file just made");
+        file.set_len(size).expect("a sized file");
         let mut store = Fstore {
             flags: preallocate::F_ALLOCATEALL,
-            posmode: preallocate::F_PEOFPOSMODE,
-            length: 102_400,
-            ..Fstore::default()
+            posmode,
+            offset,
+            length,
+            bytes_allocated: -1,
         };
         // SAFETY: a live descriptor and writable Darwin `fstore_t`.
         let result = unsafe {
@@ -667,11 +712,32 @@ mod tests {
                 (&raw mut store) as usize,
             )
         };
-        assert_eq!(result, 0);
-        assert_eq!(store.bytes_allocated, 102_400);
-        assert_eq!(file.metadata().unwrap().len(), 102_400);
-        drop(file);
-        let _ = std::fs::remove_file(path);
+        let size = file.metadata().unwrap().len();
+        (result, store.bytes_allocated, size)
+    }
+
+    #[test]
+    fn f_preallocate_past_the_end_keeps_the_files_size() {
+        let past_end = |size, length| preallocated(size, preallocate::F_PEOFPOSMODE, 0, length);
+        assert_eq!(past_end(0, 102_400), (0, 102_400, 0));
+        assert_eq!(past_end(8192, 4096), (0, 4096, 8192));
+        assert_eq!(past_end(8192, 0), (0, 0, 8192));
+        assert_eq!(past_end(8192, -1), (-1, 0, 8192));
+        let offset = preallocated(8192, preallocate::F_PEOFPOSMODE, 4096, 4096);
+        assert_eq!(offset, (-1, -1, 8192));
+    }
+
+    /// With a volume position the length is the whole file's, and the offset is
+    /// where on the volume to look, which cannot be its first byte.
+    #[test]
+    fn f_preallocate_at_a_volume_position_takes_the_files_whole_length() {
+        let on_volume = |offset, length| {
+            let posmode = preallocate::F_VOLPOSMODE;
+            preallocated(8192, posmode, offset, length)
+        };
+        assert_eq!(on_volume(4096, 16384), (0, 8192, 8192));
+        assert_eq!(on_volume(4096, 4096), (-1, 0, 8192));
+        assert_eq!(on_volume(0, 16384), (-1, -1, 8192));
     }
 
     /// A host-only status bit is dropped rather than reported: `F_GETFL` answers
@@ -752,9 +818,29 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn f_fullfsync_and_f_barrierfsync_sync_regular_files() {
+        use libc::os::fd::{AsRawFd, OwnedFd};
+        let path = std::env::temp_dir().join(format!(
+            "rosemary-fullfsync-{}-{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = OwnedFd::from(std::fs::File::create(&path).expect("temp file"));
+        // SAFETY: a live regular-file descriptor.
+        unsafe {
+            assert_eq!(entry::fcntl(file.as_raw_fd(), cmd::F_FULLFSYNC, 0), 0);
+            assert_eq!(entry::fcntl(file.as_raw_fd(), cmd::F_BARRIERFSYNC, 0), 0);
+        }
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn the_commands_that_take_no_third_argument_are_darwin_s() {
         assert!(!takes_third_argument(cmd::F_GETFD));
         assert!(!takes_third_argument(cmd::F_FULLFSYNC));
+        assert!(!takes_third_argument(cmd::F_BARRIERFSYNC));
         assert!(takes_third_argument(cmd::F_SETFD));
         assert!(takes_third_argument(cmd::F_DUPFD));
     }

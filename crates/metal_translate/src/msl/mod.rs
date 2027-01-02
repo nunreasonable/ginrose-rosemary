@@ -6,6 +6,9 @@ mod lower;
 mod parse;
 mod preprocess;
 mod types;
+mod validate;
+
+pub(crate) use validate::{function_constant_dependencies, reject_undefined_entries};
 
 use std::collections::HashMap;
 
@@ -35,21 +38,39 @@ pub fn parse_msl_with_macros(
     source: &str,
     macros: &[(String, String)],
 ) -> Result<Module, TranslateError> {
+    let (module, rejected) = parse_msl_partial(source, macros)?;
+    match rejected.into_iter().next() {
+        Some(rejected) => Err(TranslateError::one(Diagnostic::new(
+            Phase::AirSyntax,
+            format!("{}: {}", rejected.name, rejected.reason),
+        ))),
+        None => Ok(module),
+    }
+}
+
+/// [`parse_msl_with_macros`], keeping the entry points which parse and
+/// lower and naming each other one with its reason.
+pub fn parse_msl_partial(
+    source: &str,
+    macros: &[(String, String)],
+) -> Result<(Module, Vec<crate::RejectedEntry>), TranslateError> {
     // A guest's string may carry its C terminator.
     let source = source.trim_end_matches('\0');
     let compiled = (|| {
         let text = preprocess::preprocess(source, macros)?;
         let tokens = lex::lex(&text, 1)?;
         let program = parse::parse(&tokens)?;
-        let module = lower::lower(&program)?;
+        let (module, rejected) = lower::lower(&program)?;
         module.verify()?;
-        Ok(module)
+        Ok((module, rejected))
     })();
     match compiled {
-        Ok(module) => Ok(module),
+        Ok(compiled) => Ok(compiled),
         // The narrow kernels the first frontend parsed are still accepted
         // exactly as before where the general frontend refuses them.
-        Err(error) => parse_legacy(source).map_err(|_| error),
+        Err(error) => parse_legacy(source)
+            .map(|module| (module, Vec::new()))
+            .map_err(|_| error),
     }
 }
 
@@ -181,6 +202,7 @@ fn parse_kernel(
         });
         if let Some((kind, index, access)) = parse_resource_attribute(attribute, declaration, &ty) {
             resources.push(Resource {
+                gate: None,
                 argument,
                 kind,
                 index,
@@ -189,6 +211,7 @@ fn parse_kernel(
                 ty,
                 name: Some(name.to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             });
         } else {
             return Err(syntax_at(
@@ -271,6 +294,9 @@ fn parse_kernel(
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources,

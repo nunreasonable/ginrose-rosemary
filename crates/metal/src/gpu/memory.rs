@@ -8,12 +8,28 @@ pub(super) const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from
         | vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
         | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
         | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER.as_raw()
         | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
         | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
 );
 
+/// The share of a heap's budget, one part in this many, which optional
+/// device copies leave to textures, render targets and swapchain images.
+const OPTIONAL_COPY_RESERVE_DIVISOR: u64 = 4;
+
+/// What a new buffer must hold before anything is written to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fill {
+    /// Zero, as Metal's are: a guest may read one before writing it.
+    Zero,
+    /// Nothing, because the caller writes all of it before the device or the
+    /// guest can read it.
+    Overwritten,
+}
+
 impl Gpu {
-    pub(super) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
+    pub(crate) fn memory_type(&self, bits: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|index| {
             bits & (1 << index) != 0
                 && self.memory.memory_types[*index as usize]
@@ -22,24 +38,20 @@ impl Gpu {
         })
     }
 
-    /// Allocate memory for `requirements`, preferring `wanted` and falling back
-    /// to `accepted` when the device has no such heap.
-    fn allocate(
-        &self,
-        requirements: vk::MemoryRequirements,
-        wanted: vk::MemoryPropertyFlags,
-        accepted: vk::MemoryPropertyFlags,
-    ) -> Result<vk::DeviceMemory, String> {
-        let index = self
-            .memory_type(requirements.memory_type_bits, wanted)
-            .or_else(|| self.memory_type(requirements.memory_type_bits, accepted))
-            .ok_or("no Vulkan memory type satisfies the allocation")?;
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(index);
-        // SAFETY: a well-formed allocation on this live device.
-        unsafe { self.device.allocate_memory(&info, None) }
-            .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))
+    /// Device-local memory the host cannot see where there is some, which on
+    /// a discrete adapter is video memory rather than the small mappable
+    /// window into it; otherwise any device-local type, otherwise any.
+    pub(crate) fn private_memory_type(&self, bits: u32) -> Option<u32> {
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        (0..self.memory.memory_type_count)
+            .find(|index| {
+                let flags = self.memory.memory_types[*index as usize].property_flags;
+                bits & (1 << index) != 0
+                    && flags.contains(local)
+                    && !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            })
+            .or_else(|| self.memory_type(bits, local))
+            .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()))
     }
 
     /// A Metal buffer: host visible so `-contents` can hand the guest a
@@ -62,8 +74,8 @@ impl Gpu {
     /// it: a compute pass over host memory crosses the bus for every access,
     /// which made an FFT over a few megabytes take forty milliseconds a
     /// dispatch. Its `-contents` is null, as Metal's is.
-    pub fn create_private_buffer(&self, length: u64) -> Result<GpuBuffer, String> {
-        self.create_buffer_with(length, true, true)
+    pub fn create_private_buffer(&self, length: u64, fill: Fill) -> Result<GpuBuffer, String> {
+        self.create_buffer_with(length, fill == Fill::Zero, true)
     }
 
     fn create_buffer_with(
@@ -113,13 +125,14 @@ impl Gpu {
             contents: allocation.contents,
             length,
             private,
+            placement: None,
         };
         if zeroed && !allocation.pristine {
             if allocation.contents.is_null() {
                 // Unmapped, so the device zeroes it ahead of any work which
                 // could read it.
                 let filled = self.defer(|gpu, batch| {
-                    batch.touch_buffer(buffer);
+                    batch.touch_buffer(gpu, buffer, None);
                     // SAFETY: the batch is recording, and the buffer lives
                     // until it has run: see `destroy_buffer`.
                     unsafe {
@@ -157,7 +170,7 @@ impl Gpu {
         let target = buffer.buffer;
         self.defer(|gpu, batch| {
             let (staging, offset) = batch.stage(gpu, &bytes[..length as usize], 4)?;
-            batch.touch_buffer(target);
+            batch.touch_buffer(gpu, target, buffer.placement.as_deref());
             let region = vk::BufferCopy::default()
                 .src_offset(offset)
                 .dst_offset(0)
@@ -204,6 +217,8 @@ impl Gpu {
         if let Some(heap) = heap {
             heap.free(&self.device, buffer.allocation);
         }
+        // Only now that the buffer is gone may its heap's memory go.
+        drop(buffer.placement);
     }
 
     /// What the buffer heaps hold, for `ROSEMARY_METAL_STATS`: blocks, their
@@ -214,19 +229,28 @@ impl Gpu {
     pub fn heap_report(&self) -> Option<String> {
         let shared = self.buffers.get().map_or((0, 0, 0), Heap::usage);
         let private = self.private_buffers.get().map_or((0, 0, 0), Heap::usage);
+        let images = self
+            .private_images
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(Heap::usage)
+            .fold((0, 0, 0), |sum, usage| {
+                (sum.0 + usage.0, sum.1 + usage.1, sum.2 + usage.2)
+            });
         let imported = self
             .host_imported
             .load(std::sync::atomic::Ordering::Relaxed);
-        if shared.0 + private.0 == 0 && imported == 0 {
+        if shared.0 + private.0 + images.0 == 0 && imported == 0 {
             return None;
         }
         let usage = |(blocks, bytes, free): (usize, u64, u64)| {
             format!("{blocks}/{}MiB/{}MiB", bytes >> 20, free >> 20)
         };
         Some(format!(
-            "shared_heap(blocks/held/free)={} private_heap={} host_imported={}MiB",
+            "shared_heap(blocks/held/free)={} private_heap={} image_heap={} host_imported={}MiB",
             usage(shared),
             usage(private),
+            usage(images),
             imported >> 20,
         ))
     }
@@ -248,30 +272,205 @@ impl Gpu {
         Ok(self.buffers.get_or_init(|| Heap::new(index, true)))
     }
 
-    /// The heap private buffers are cut from: device-local memory, preferring
-    /// a type the host cannot see, which on a discrete adapter is video
-    /// memory rather than the small mappable window into it. Where there is
-    /// none - a device with no device-local type admitting buffers - private
-    /// buffers share the ordinary heap's memory type, unmapped.
+    /// Whether the private-buffer heap can take `length` more bytes for an
+    /// optional copy and keep [`OPTIONAL_COPY_RESERVE_DIVISOR`] of its budget.
+    ///
+    /// Metal's driver evicts a managed buffer's device copy under pressure; a
+    /// Vulkan allocation cannot be evicted, so a guest holding thousands of
+    /// managed buffers would otherwise fill device memory with copies and
+    /// starve allocations which have no host fallback.
+    pub(crate) fn private_memory_to_spare(&self, length: u64) -> bool {
+        if !self.memory_budget {
+            return true;
+        }
+        let Some(instance) = crate::vulkan::instance() else {
+            return true;
+        };
+        let Some(memory_type) = self
+            .private_buffers
+            .get()
+            .map(Heap::memory_type)
+            .or_else(|| self.private_memory_type(u32::MAX))
+        else {
+            return true;
+        };
+        let heap = self.memory.memory_types[memory_type as usize].heap_index as usize;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: the extension is enabled on this device, and both structures
+        // live across the call.
+        unsafe { instance.get_physical_device_memory_properties2(self.physical, &mut properties) };
+        let limit =
+            budget.heap_budget[heap] - budget.heap_budget[heap] / OPTIONAL_COPY_RESERVE_DIVISOR;
+        budget.heap_usage[heap].saturating_add(length) <= limit
+    }
+
+    /// The heap private buffers are cut from, of `private_memory_type`.
+    /// Every buffer reports the same admissible types, so one heap serves.
     fn private_buffer_heap(&self, bits: u32) -> Result<&Heap, String> {
         if let Some(heap) = self.private_buffers.get() {
             return Ok(heap);
         }
-        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        let index = (0..self.memory.memory_type_count)
-            .find(|index| {
-                let flags = self.memory.memory_types[*index as usize].property_flags;
-                bits & (1 << index) != 0
-                    && flags.contains(local)
-                    && !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-            })
-            .or_else(|| self.memory_type(bits, local))
-            .or_else(|| self.memory_type(bits, vk::MemoryPropertyFlags::empty()))
+        let index = self
+            .private_memory_type(bits)
             .ok_or("no Vulkan memory type admits a private buffer")?;
         Ok(self.private_buffers.get_or_init(|| Heap::new(index, false)))
     }
 
+    /// What `image` needs, and whether the driver prefers or requires it to
+    /// have memory of its own.
+    fn image_memory_requirements(&self, image: vk::Image) -> (vk::MemoryRequirements, bool) {
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        let info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        // SAFETY: an image of this device's, and a well-formed query chain.
+        unsafe {
+            self.device
+                .get_image_memory_requirements2(&info, &mut requirements)
+        };
+        let requirements = requirements.memory_requirements;
+        let dedicated = dedicated.prefers_dedicated_allocation == vk::TRUE
+            || dedicated.requires_dedicated_allocation == vk::TRUE;
+        (requirements, dedicated)
+    }
+
+    /// Bind a fresh image into a range of the private-image heap, or into
+    /// memory of its own where the driver asks for that or the heap cannot
+    /// grow.
+    fn bind_private_image(
+        &self,
+        image: vk::Image,
+        requirements: &vk::MemoryRequirements,
+        dedicated: bool,
+    ) -> Result<(Option<vk::DeviceMemory>, Option<(u32, Allocation)>), String> {
+        let memory_type = self
+            .private_memory_type(requirements.memory_type_bits)
+            .ok_or("no Vulkan memory type admits the texture")?;
+        let heap = &self.private_images[memory_type as usize];
+        let heap = heap.get_or_init(|| Heap::new(memory_type, false));
+        // A heap which cannot allocate another block may still leave room
+        // for an allocation of exactly this image's size.
+        let pooled = match dedicated {
+            true => None,
+            false => heap
+                .allocate(&self.device, requirements.size, requirements.alignment)
+                .ok(),
+        };
+        if let Some(allocation) = pooled {
+            let allocation = Guard::new(allocation, |allocation| {
+                heap.free(&self.device, allocation);
+            });
+            // SAFETY: a fresh, unbound image and a range nothing else holds.
+            unsafe {
+                self.device
+                    .bind_image_memory(image, allocation.memory, allocation.offset())
+            }
+            .map_err(|error| format!("vkBindImageMemory failed with {error:?}"))?;
+            return Ok((None, Some((memory_type, allocation.take()))));
+        }
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type)
+            .push_next(&mut dedicated);
+        // SAFETY: a well-formed allocation on this live device, dedicated to
+        // an image of its own.
+        let memory = unsafe { self.device.allocate_memory(&info, None) }
+            .map_err(|error| format!("vkAllocateMemory failed with {error:?}"))?;
+        let memory = Guard::new(memory, |memory| {
+            // SAFETY: memory of this device's, bound to nothing which survives.
+            unsafe { self.device.free_memory(memory, None) };
+        });
+        // SAFETY: fresh, unbound image and memory from this device.
+        unsafe { self.device.bind_image_memory(image, *memory, 0) }
+            .map_err(|error| format!("vkBindImageMemory failed with {error:?}"))?;
+        Ok((Some(memory.take()), None))
+    }
+
+    /// The buffer of zeros `zero_image` copies from.
+    fn zero_source(&self) -> Result<vk::Buffer, String> {
+        if let Some(buffer) = self.zeros.get() {
+            return Ok(*buffer);
+        }
+        let made = self.create_buffer(ZERO_SOURCE)?;
+        let kept = *self.zeros.get_or_init(|| made.buffer);
+        if kept != made.buffer {
+            self.destroy_buffer(made);
+        }
+        Ok(kept)
+    }
+
+    /// Record zeroing every texel of `image`, as fresh memory would read. It
+    /// must already be in `GENERAL`.
+    fn zero_image(
+        &self,
+        batch: &mut super::deferred::Batch,
+        image: vk::Image,
+        description: &ImageDescription,
+        range: vk::ImageSubresourceRange,
+        zeros: Option<vk::Buffer>,
+    ) {
+        batch.touch_image(self, image);
+        let command_buffer = batch.command_buffer();
+        let layout = vk::ImageLayout::GENERAL;
+        if range
+            .aspect_mask
+            .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+        {
+            let value = vk::ClearDepthStencilValue::default();
+            // SAFETY: the batch is recording, and the image is this device's.
+            unsafe {
+                self.device.cmd_clear_depth_stencil_image(
+                    command_buffer,
+                    image,
+                    layout,
+                    &value,
+                    &[range],
+                )
+            };
+            return;
+        }
+        // Vulkan cannot clear a block-compressed image, so it is copied over.
+        let Some(zeros) = zeros else {
+            let value = vk::ClearColorValue::default();
+            // SAFETY: as above.
+            unsafe {
+                self.device
+                    .cmd_clear_color_image(command_buffer, image, layout, &value, &[range])
+            };
+            return;
+        };
+        let regions = zeroing_copies(description, ZERO_SOURCE);
+        // SAFETY: as above; every region reads within the zero source.
+        unsafe {
+            self.device
+                .cmd_copy_buffer_to_image(command_buffer, zeros, image, layout, &regions)
+        };
+    }
+
     pub fn create_image(&self, description: &ImageDescription) -> Result<GpuImage, String> {
+        self.create_image_in(description, None)
+    }
+
+    /// The memory an image of this description needs, which is what a heap
+    /// quotes for it.
+    pub fn image_requirements(
+        &self,
+        description: &ImageDescription,
+    ) -> Result<vk::MemoryRequirements, String> {
+        let (image, _) = self.new_image(description)?;
+        // SAFETY: the image was just created by this device.
+        let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+        // SAFETY: never bound or used.
+        unsafe { self.device.destroy_image(image, None) };
+        Ok(requirements)
+    }
+
+    /// An unbound image for `description`, and the usage it was made with.
+    fn new_image(
+        &self,
+        description: &ImageDescription,
+    ) -> Result<(vk::Image, vk::ImageUsageFlags), String> {
         let samples = sample_count(description.samples).ok_or_else(|| {
             format!(
                 "texture has invalid Metal sample count {}",
@@ -287,7 +486,11 @@ impl Gpu {
         }
         if description.usage & USAGE_RENDER_TARGET != 0 || description.usage == 0 {
             usage |= match aspect_of(description.format) {
-                aspect if aspect.contains(vk::ImageAspectFlags::DEPTH) => {
+                aspect
+                    if aspect.intersects(
+                        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                    ) =>
+                {
                     vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                 }
                 _ => vk::ImageUsageFlags::COLOR_ATTACHMENT,
@@ -342,29 +545,72 @@ impl Gpu {
         // SAFETY: a well-formed create info on this live device.
         let image = unsafe { self.device.create_image(&info, None) }
             .map_err(|error| format!("vkCreateImage failed with {error:?}"))?;
+        Ok((image, usage))
+    }
+
+    /// An image in memory of its own, or `placed` at an offset into a
+    /// placement heap's.
+    pub fn create_image_in(
+        &self,
+        description: &ImageDescription,
+        placed: Option<(Arc<Placement>, u64)>,
+    ) -> Result<GpuImage, String> {
+        let samples = sample_count(description.samples).ok_or_else(|| {
+            format!(
+                "texture has invalid Metal sample count {}",
+                description.samples
+            )
+        })?;
+        let (image, usage) = self.new_image(description)?;
         // Everything below can fail; the guards unwind what has been made so
         // far, and only the last statement of the function takes them.
         let image = Guard::new(image, |image| {
             // SAFETY: an image of this device's, referred to by nothing.
             unsafe { self.device.destroy_image(image, None) };
         });
-        // SAFETY: the image was just created by this device.
-        let requirements = unsafe { self.device.get_image_memory_requirements(*image) };
-        let memory = self.allocate(
-            requirements,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            vk::MemoryPropertyFlags::empty(),
-        )?;
-        let memory = Guard::new(memory, |memory| {
-            // SAFETY: memory of this device's, bound to nothing which survives.
-            unsafe { self.device.free_memory(memory, None) };
-        });
-        // SAFETY: fresh, unbound image and memory from this device.
-        unsafe { self.device.bind_image_memory(*image, *memory, 0) }
-            .map_err(|error| format!("vkBindImageMemory failed with {error:?}"))?;
+        let (requirements, dedicated) = self.image_memory_requirements(*image);
+        let (memory, placement) = match placed {
+            None => {
+                let memory = self.bind_private_image(*image, &requirements, dedicated)?;
+                let memory = Guard::new(memory, |(memory, heap)| {
+                    if let Some(memory) = memory {
+                        // SAFETY: memory of this device's, bound to nothing
+                        // which survives.
+                        unsafe { self.device.free_memory(memory, None) };
+                    }
+                    if let Some((memory_type, allocation)) = heap {
+                        self.private_images[memory_type as usize]
+                            .get()
+                            .expect("the heap the range came from")
+                            .free(&self.device, allocation);
+                    }
+                });
+                (Some(memory), None)
+            }
+            Some((placement, offset)) => {
+                placement.admits(&requirements, offset)?;
+                // SAFETY: a fresh, unbound image, and a range of the heap's
+                // memory `admits` checked.
+                unsafe {
+                    self.device
+                        .bind_image_memory(*image, placement.memory, offset)
+                }
+                .map_err(|error| format!("vkBindImageMemory failed with {error:?}"))?;
+                (None, Some(placement))
+            }
+        };
         let aspect = aspect_of(description.format);
         let levels = description.levels.max(1);
         let layers = description.layers.max(1);
+        // Metal's new textures read as zeros; a reused heap range does not.
+        let stale = memory.as_ref().is_some_and(|memory| {
+            let reused = memory.1.is_some_and(|(_, allocation)| !allocation.pristine);
+            reused || !self.fresh_images_are_zero
+        });
+        let zeros = match stale && block_extent(description.format) != (1, 1) {
+            true => Some(self.zero_source()?),
+            false => None,
+        };
         let view = self.create_view(*image, description, usage)?;
         let view = Guard::new(view, |view| {
             // SAFETY: a view of this device's which nothing has used.
@@ -374,20 +620,21 @@ impl Gpu {
         // Nothing below may fail once the transition is recorded, because the
         // batch then names the image.
         self.defer(|gpu, batch| {
-            batch.touch(*image);
+            batch.name(gpu, *image, placement.as_deref());
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: levels,
+                base_array_layer: 0,
+                layer_count: layers,
+            };
             let barrier = vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::UNDEFINED)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(*image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: aspect,
-                    base_mip_level: 0,
-                    level_count: levels,
-                    base_array_layer: 0,
-                    layer_count: layers,
-                })
+                .subresource_range(range)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             // SAFETY: recording into the batch's command buffer, which the
             // batch lock gives this thread alone.
@@ -402,13 +649,20 @@ impl Gpu {
                     &[barrier],
                 )
             };
+            if stale {
+                gpu.zero_image(batch, *image, description, range, zeros);
+            }
             Ok(())
         })?;
         let view = view.take();
+        let (memory, heap) = memory.map_or((None, None), Guard::take);
         Ok(GpuImage {
             image: image.take(),
-            memory: Some(memory.take()),
+            memory,
+            heap,
+            placement,
             view,
+            components: view_components(description.components, usage),
             format: description.format,
             aspect: aspect_of(description.format),
             width: description.width.max(1),
@@ -468,12 +722,13 @@ impl Gpu {
         if is_srgb(format) {
             usage &= !vk::ImageUsageFlags::STORAGE;
         }
+        let components = view_components(components, usage);
         let mut view_usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
             .image(source.image)
             .view_type(view_type)
             .format(format)
-            .components(view_components(components, usage))
+            .components(components)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: view_aspect,
                 base_mip_level: levels.start,
@@ -489,7 +744,10 @@ impl Gpu {
         Ok(GpuImage {
             image: source.image,
             memory: None,
+            heap: None,
+            placement: None,
             view,
+            components,
             format,
             aspect,
             width: source.width,
@@ -509,6 +767,8 @@ impl Gpu {
         let image = GpuImage {
             image: vk::Image::null(),
             memory: None,
+            heap: None,
+            placement: None,
             ..image
         };
         if let Some(image) = self.defer_destruction(image) {
@@ -565,6 +825,13 @@ impl Gpu {
                 self.device.free_memory(memory, None);
             }
         }
+        if let Some((memory_type, allocation)) = image.heap
+            && let Some(heap) = self.private_images[memory_type as usize].get()
+        {
+            heap.free(&self.device, allocation);
+        }
+        // Only now that the image is gone may its heap's memory go.
+        drop(image.placement);
     }
 
     pub fn create_shader_module(
@@ -590,9 +857,15 @@ impl Gpu {
         let mut key = bindings.to_vec();
         key.sort_unstable();
         key.dedup();
-        let mut cache = self.layouts.lock().expect("descriptor layout cache");
         let key = (key, stages, push);
-        if let Some(layout) = cache.get(&key) {
+        // Not held across creation, so a miss cannot block other threads'
+        // hits; see `RenderPipeline::variant`.
+        if let Some(layout) = self
+            .layouts
+            .lock()
+            .expect("descriptor layout cache")
+            .get(&key)
+        {
             return Ok(*layout);
         }
         let entries = key
@@ -614,11 +887,22 @@ impl Gpu {
         let info = vk::DescriptorSetLayoutCreateInfo::default()
             .flags(flags)
             .bindings(&entries);
-        // SAFETY: the bindings live across the call.
-        let layout = unsafe { self.device.create_descriptor_set_layout(&info, None) }
-            .map_err(|error| format!("vkCreateDescriptorSetLayout failed with {error:?}"))?;
-        cache.insert(key, layout);
-        Ok(layout)
+        let layout = crate::stats::timed(crate::stats::Counter::DescriptorLayoutMicros, || {
+            // SAFETY: the bindings live across the call.
+            unsafe { self.device.create_descriptor_set_layout(&info, None) }
+                .map_err(|error| format!("vkCreateDescriptorSetLayout failed with {error:?}"))
+        })?;
+        crate::stats::count(crate::stats::Counter::DescriptorLayoutsCreated);
+        let mut cache = self.layouts.lock().expect("descriptor layout cache");
+        match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(made) => {
+                // Another thread made it first; this one was never recorded.
+                // SAFETY: a layout of this device's which nothing refers to.
+                unsafe { self.device.destroy_descriptor_set_layout(layout, None) };
+                Ok(*made.get())
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(layout)),
+        }
     }
 
     /// Every attachment is used in `GENERAL` layout.
@@ -635,14 +919,20 @@ impl Gpu {
     /// because each of the twenty-five passes in a frame then decompresses its
     /// attachments on the way out.
     pub fn render_pass(&self, key: &RenderPassKey) -> Result<vk::RenderPass, String> {
-        let mut cache = self.render_passes.lock().expect("render pass cache");
-        if let Some(pass) = cache.get(key) {
+        // Not held across creation, so a miss cannot block other threads'
+        // hits; see `RenderPipeline::variant`.
+        if let Some(pass) = self
+            .render_passes
+            .lock()
+            .expect("render pass cache")
+            .get(key)
+        {
             return Ok(*pass);
         }
         let mut attachments = Vec::new();
-        let mut colors = Vec::new();
+        let mut packed_colors = Vec::new();
         for (format, load, store) in &key.colors {
-            colors.push(
+            packed_colors.push(
                 vk::AttachmentReference::default()
                     .attachment(attachments.len() as u32)
                     .layout(vk::ImageLayout::GENERAL),
@@ -659,11 +949,54 @@ impl Gpu {
                     .final_layout(vk::ImageLayout::GENERAL),
             );
         }
-        let depth = key.depth.map(|(format, load, store)| {
-            let (stencil_load, stencil_store) = key.stencil.unwrap_or((
+        let colors = key
+            .color_slots
+            .iter()
+            .map(|slot| match slot {
+                Some(index) => packed_colors[*index as usize],
+                None => vk::AttachmentReference::default().attachment(vk::ATTACHMENT_UNUSED),
+            })
+            .collect::<Vec<_>>();
+        if key.depth.is_some() && key.stencil.is_some() && !key.depth_stencil_shared {
+            return Err(
+                "Vulkan requires depth and stencil to share one attachment image".to_owned(),
+            );
+        }
+        let depth_stencil = match (key.depth, key.stencil) {
+            (
+                Some((depth_format, depth_load, depth_store)),
+                Some((stencil_format, stencil_load, stencil_store)),
+            ) => {
+                if depth_format != stencil_format {
+                    return Err(
+                        "one legacy depth/stencil attachment cannot have two formats".to_owned(),
+                    );
+                }
+                Some((
+                    depth_format,
+                    depth_load,
+                    depth_store,
+                    stencil_load,
+                    stencil_store,
+                ))
+            }
+            (Some((format, load, store)), None) => Some((
+                format,
+                load,
+                store,
                 vk::AttachmentLoadOp::DONT_CARE,
                 vk::AttachmentStoreOp::DONT_CARE,
-            ));
+            )),
+            (None, Some((format, load, store))) => Some((
+                format,
+                vk::AttachmentLoadOp::DONT_CARE,
+                vk::AttachmentStoreOp::DONT_CARE,
+                load,
+                store,
+            )),
+            (None, None) => None,
+        };
+        let depth = depth_stencil.map(|(format, load, store, stencil_load, stencil_store)| {
             let reference = vk::AttachmentReference::default()
                 .attachment(attachments.len() as u32)
                 .layout(vk::ImageLayout::GENERAL);
@@ -685,15 +1018,15 @@ impl Gpu {
         // subpass names positionally, so a colour without a resolve still needs
         // an entry. The resolve attachments follow the depth one, which is the
         // order `begin_render_pass` builds the framebuffer's views in.
-        let mut resolves = Vec::new();
+        let mut packed_resolves = Vec::new();
         if key.color_resolves.iter().any(Option::is_some) {
             for format in &key.color_resolves {
                 let Some(format) = format else {
-                    resolves
+                    packed_resolves
                         .push(vk::AttachmentReference::default().attachment(vk::ATTACHMENT_UNUSED));
                     continue;
                 };
-                resolves.push(
+                packed_resolves.push(
                     vk::AttachmentReference::default()
                         .attachment(attachments.len() as u32)
                         .layout(vk::ImageLayout::GENERAL),
@@ -711,6 +1044,17 @@ impl Gpu {
                 );
             }
         }
+        let resolves = if packed_resolves.is_empty() {
+            Vec::new()
+        } else {
+            key.color_slots
+                .iter()
+                .map(|slot| match slot {
+                    Some(index) => packed_resolves[*index as usize],
+                    None => vk::AttachmentReference::default().attachment(vk::ATTACHMENT_UNUSED),
+                })
+                .collect::<Vec<_>>()
+        };
         // Vulkan's depth/stencil resolve destination is one further
         // attachment, after the colour resolves, and the subpass names it
         // through an extension structure `vkCreateRenderPass` cannot carry.
@@ -731,36 +1075,47 @@ impl Gpu {
             );
             (resolve, reference)
         });
-        let pass = match depth_resolve {
-            Some((resolve, reference)) => self.create_depth_resolving_pass(
-                &attachments,
-                &colors,
-                &resolves,
-                depth,
-                resolve,
-                reference,
-            )?,
-            None => {
-                let mut subpass = vk::SubpassDescription::default()
-                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                    .color_attachments(&colors);
-                if !resolves.is_empty() {
-                    subpass = subpass.resolve_attachments(&resolves);
+        let pass = crate::stats::timed(crate::stats::Counter::RenderPassMicros, || {
+            match depth_resolve {
+                Some((resolve, reference)) => self.create_depth_resolving_pass(
+                    &attachments,
+                    &colors,
+                    &resolves,
+                    depth,
+                    resolve,
+                    reference,
+                ),
+                None => {
+                    let mut subpass = vk::SubpassDescription::default()
+                        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                        .color_attachments(&colors);
+                    if !resolves.is_empty() {
+                        subpass = subpass.resolve_attachments(&resolves);
+                    }
+                    if let Some(depth) = &depth {
+                        subpass = subpass.depth_stencil_attachment(depth);
+                    }
+                    let subpasses = [subpass];
+                    let info = vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(&subpasses);
+                    // SAFETY: every borrowed slice lives across the call.
+                    unsafe { self.device.create_render_pass(&info, None) }
+                        .map_err(|error| format!("vkCreateRenderPass failed with {error:?}"))
                 }
-                if let Some(depth) = &depth {
-                    subpass = subpass.depth_stencil_attachment(depth);
-                }
-                let subpasses = [subpass];
-                let info = vk::RenderPassCreateInfo::default()
-                    .attachments(&attachments)
-                    .subpasses(&subpasses);
-                // SAFETY: every borrowed slice lives across the call.
-                unsafe { self.device.create_render_pass(&info, None) }
-                    .map_err(|error| format!("vkCreateRenderPass failed with {error:?}"))?
             }
-        };
-        cache.insert(key.clone(), pass);
-        Ok(pass)
+        })?;
+        crate::stats::count(crate::stats::Counter::RenderPassesCreated);
+        let mut cache = self.render_passes.lock().expect("render pass cache");
+        match cache.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(made) => {
+                // Another thread made it first; this one was never recorded.
+                // SAFETY: a render pass of this device's which nothing refers to.
+                unsafe { self.device.destroy_render_pass(pass, None) };
+                Ok(*made.get())
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pass)),
+        }
     }
 
     /// The same subpass through `vkCreateRenderPass2`, which is the only form
@@ -838,6 +1193,49 @@ impl Gpu {
 }
 
 /// One attachment description in the form `vkCreateRenderPass2` takes.
+/// Copies of `source` zero bytes over every texel of a block-compressed
+/// image, a band of block rows at a time, every one reading from offset 0.
+fn zeroing_copies(description: &ImageDescription, source: u64) -> Vec<vk::BufferImageCopy> {
+    let (block_width, block_height) = block_extent(description.format);
+    let block_bytes = u64::from(texel_size(description.format));
+    let mut copies = Vec::new();
+    for level in 0..description.levels.max(1) {
+        let width = (description.width >> level).max(1);
+        let height = (description.height >> level).max(1);
+        let depth = (description.depth >> level).max(1);
+        let row_bytes = u64::from(width.div_ceil(block_width)) * block_bytes;
+        let band = (source / row_bytes).max(1) as u32 * block_height;
+        for layer in 0..description.layers.max(1) {
+            for z in 0..depth {
+                for y in (0..height).step_by(band as usize) {
+                    copies.push(vk::BufferImageCopy {
+                        buffer_offset: 0,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: level,
+                            base_array_layer: layer,
+                            layer_count: 1,
+                        },
+                        image_offset: vk::Offset3D {
+                            x: 0,
+                            y: y as i32,
+                            z: z as i32,
+                        },
+                        image_extent: vk::Extent3D {
+                            width,
+                            height: band.min(height - y),
+                            depth: 1,
+                        },
+                    });
+                }
+            }
+        }
+    }
+    copies
+}
+
 fn description2(description: &vk::AttachmentDescription) -> vk::AttachmentDescription2<'static> {
     vk::AttachmentDescription2::default()
         .flags(description.flags)
@@ -883,5 +1281,51 @@ fn single_aspect(aspect: vk::ImageAspectFlags) -> vk::ImageAspectFlags {
         vk::ImageAspectFlags::DEPTH
     } else {
         aspect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroing_copies_cover_every_texel_within_the_source() {
+        const SOURCE: u64 = 64 << 10;
+        let description = ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D_ARRAY,
+            format: vk::Format::BC7_UNORM_BLOCK,
+            width: 1030,
+            height: 2050,
+            depth: 1,
+            levels: 12,
+            layers: 2,
+            samples: 1,
+            usage: 0,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        };
+        let copies = zeroing_copies(&description, SOURCE);
+        for level in 0..description.levels {
+            let width = (description.width >> level).max(1);
+            let height = (description.height >> level).max(1);
+            for layer in 0..description.layers {
+                let mut covered = 0;
+                for copy in copies.iter().filter(|copy| {
+                    copy.image_subresource.mip_level == level
+                        && copy.image_subresource.base_array_layer == layer
+                }) {
+                    let extent = copy.image_extent;
+                    assert_eq!(extent.width, width);
+                    assert_eq!(copy.image_offset.y as u32, covered, "bands are contiguous");
+                    let bytes = u64::from(extent.width.div_ceil(4))
+                        * u64::from(extent.height.div_ceil(4))
+                        * 16;
+                    assert!(bytes <= SOURCE, "level {level} reads past the source");
+                    covered += extent.height;
+                }
+                assert_eq!(covered, height, "level {level}, layer {layer}");
+            }
+        }
     }
 }

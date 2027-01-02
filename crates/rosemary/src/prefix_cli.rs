@@ -28,7 +28,7 @@ usage: rosemary prefix create [PREFIX] [--arch ARCH] [--spec FILE] [--bundle FIL
 /// `$XDG_DATA_HOME/rosemary/prefixes/default`, falling back to
 /// `$HOME/.local/share/...`.
 pub fn default_prefix() -> Option<PathBuf> {
-    prefix::layout::default_directory(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    prefix::layout::default_directory(std::env::var_os("XDG_DATA_HOME"), libc::os::fs::home())
 }
 
 /// What `ROSEMARY_PREFIX_SETUP` says to do when the base has to be downloaded.
@@ -189,13 +189,14 @@ pub fn settle_prefix() {
             }
         }
         Ok(false) => {
-            if let Err(e) = prefix::layout::fill_in(&directory) {
+            // A sandbox may hide directories that are there, and whoever
+            // started this process has been through here.
+            let confined = starnix::sandbox::confined(starnix::process::me());
+            if !confined && let Err(e) = prefix::layout::fill_in(&directory) {
                 eprintln!("rosemary: {}: {e}", directory.display());
             }
             let prefix = Prefix::at(&directory);
-            if named.is_none() {
-                offer_update(&prefix);
-            }
+            offer_update(&prefix);
             check_at_startup(&prefix);
         }
         Err(e) => {
@@ -224,7 +225,7 @@ fn offer_update(prefix: &Prefix) {
     let Ok(chosen) = Chosen::pinned(&base.arch) else {
         return;
     };
-    if !update_needed(&state, chosen.spec.manifest.sha256.as_deref()) {
+    if !update_needed(&state, &chosen.spec) {
         return;
     }
     let from = base.tag.clone().unwrap_or_else(|| {
@@ -280,13 +281,23 @@ fn offer_update(prefix: &Prefix) {
     }
 }
 
-fn update_needed(state: &State, pinned_manifest: Option<&str>) -> bool {
+fn update_needed(state: &State, pinned: &prefix::format::Spec) -> bool {
     let Some(base) = &state.base else {
         return false;
     };
     !state.skip_update_prompts
         && base.trust == Trust::Pinned
-        && pinned_manifest.is_some_and(|sha| sha != base.manifest_sha256)
+        && pinned.release.sequence.is_some_and(|sequence| {
+            base.sequence.is_none_or(|installed| sequence > installed)
+                && state
+                    .accepted_sequence
+                    .is_none_or(|accepted| sequence >= accepted)
+        })
+        && pinned
+            .manifest
+            .sha256
+            .as_deref()
+            .is_some_and(|sha| sha != base.manifest_sha256)
 }
 
 fn ask_update(from: &str, spec: &prefix::format::Spec) -> Option<(bool, bool)> {
@@ -419,7 +430,8 @@ fn check_at_startup(prefix: &Prefix) {
 /// A warning when the guest's architecture is not the base's. Low stakes while
 /// this runtime's shims answer for the system libraries, but a guest that
 /// `dlopen`s one from `/usr/lib` would find the wrong slice.
-pub fn check_guest_arch(guest_arch: &str) {
+pub fn check_guest_arch(engine: rosemary::exec::Engine) {
+    let guest_arch = rosemary::cxxlib::arch(engine.arch().into());
     let Some(prefix) = prefix::ns::current() else {
         return;
     };
@@ -441,18 +453,12 @@ pub fn check_guest_arch(guest_arch: &str) {
 /// base, else the pinned MiniDarwin base for the guest's architecture, asking
 /// before it is downloaded. There is no third source, so declining is an error.
 pub fn ensure_cxx_runtime(engine: rosemary::exec::Engine) -> Result<(), String> {
-    use rosemary::cxxlib::{self, Flavor};
-    let flavor = match engine {
-        rosemary::exec::Engine::Emulated => Flavor::Intel,
-        rosemary::exec::Engine::Native => cxxlib::HOST,
-    };
+    use rosemary::cxxlib;
+    let flavor = engine.arch().into();
     if cxxlib::locate(flavor).is_ok() {
         return Ok(());
     }
-    let arch = match flavor {
-        Flavor::Intel => "x86_64",
-        Flavor::Arm => "aarch64",
-    };
+    let arch = cxxlib::arch(flavor);
     let chosen = Chosen::pinned(arch).map_err(|e| e.to_string())?;
     let cache = Cache::from_env().ok_or("no $HOME, so there is nowhere to cache a base")?;
     let mut ask = asker(true);
@@ -1008,6 +1014,9 @@ mod tests {
 
     #[test]
     fn prompts_only_for_outdated_pinned_bases_with_updates_enabled() {
+        let mut pinned = Chosen::pinned("x86_64").unwrap().spec;
+        pinned.release.sequence = Some(2);
+        pinned.manifest.sha256 = Some("new".into());
         let mut state = State {
             base: Some(Base {
                 project: "minidarwin".into(),
@@ -1023,15 +1032,27 @@ mod tests {
             }),
             ..State::default()
         };
-        assert!(update_needed(&state, Some("new")));
-        assert!(!update_needed(&state, Some("old")));
-        assert!(!update_needed(&state, None));
+        assert!(update_needed(&state, &pinned));
+        for sequence in [0, 1] {
+            pinned.release.sequence = Some(sequence);
+            assert!(!update_needed(&state, &pinned));
+        }
+        pinned.release.sequence = Some(2);
+        state.accepted_sequence = Some(3);
+        assert!(!update_needed(&state, &pinned));
+        state.accepted_sequence = Some(2);
+        assert!(update_needed(&state, &pinned));
+        pinned.manifest.sha256 = Some("old".into());
+        assert!(!update_needed(&state, &pinned));
+        pinned.manifest.sha256 = None;
+        assert!(!update_needed(&state, &pinned));
+        pinned.manifest.sha256 = Some("new".into());
         state.skip_update_prompts = true;
-        assert!(!update_needed(&state, Some("new")));
+        assert!(!update_needed(&state, &pinned));
         state.skip_update_prompts = false;
         state.base.as_mut().unwrap().trust = Trust::User;
-        assert!(!update_needed(&state, Some("new")));
+        assert!(!update_needed(&state, &pinned));
         state.base = None;
-        assert!(!update_needed(&state, Some("new")));
+        assert!(!update_needed(&state, &pinned));
     }
 }

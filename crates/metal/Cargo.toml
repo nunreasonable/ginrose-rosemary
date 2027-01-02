@@ -10,11 +10,22 @@ exports.workspace = true
 ash.workspace = true
 libc.workspace = true
 corefoundation.workspace = true
+prefix.workspace = true
 darwin.workspace = true
 foundation.workspace = true
+iosurface.workspace = true
 objc.workspace = true
 metal_translate.workspace = true
 rspirv.workspace = true
+sha2.workspace = true
 appkit.workspace = true
 sdl3.workspace = true
+starnix.workspace = true
 static_init.workspace = true
+
+[dev-dependencies]
+sdl3 = { workspace = true, features = ["test-support"] }
+half.workspace = true
+
+[lints]
+workspace = true

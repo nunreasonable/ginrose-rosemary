@@ -36,8 +36,8 @@ impl DarwinTranslation<libc::stat> for Stat {
     fn to_host(&self) -> libc::stat {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         stat.st_dev = self.dev as _;
-        stat.st_mode = self.mode.into();
-        stat.st_nlink = self.nlink.into();
+        stat.st_mode = self.mode as _;
+        stat.st_nlink = self.nlink as _;
         stat.st_ino = self.ino;
         stat.st_uid = self.uid;
         stat.st_gid = self.gid;
@@ -50,7 +50,7 @@ impl DarwinTranslation<libc::stat> for Stat {
         stat.st_ctime_nsec = self.ctime.nsec;
         stat.st_size = self.size;
         stat.st_blocks = self.blocks;
-        stat.st_blksize = self.blksize.into();
+        stat.st_blksize = self.blksize as _;
         #[cfg(target_os = "macos")]
         {
             stat.st_birthtime = self.birthtime.sec;
@@ -171,7 +171,7 @@ pub(crate) fn unsuffixed_is_legacy() -> bool {
 /// # Safety
 ///
 /// `out` is null or a writable `struct stat` of that layout.
-unsafe fn unsuffixed(
+pub(crate) unsafe fn unsuffixed(
     out: *mut c_void,
     legacy: bool,
     fill: impl FnOnce(*mut Stat) -> c_int,
@@ -493,14 +493,40 @@ pub unsafe extern "C" fn readlink(
     buffer: *mut c_char,
     size: libc::size_t,
 ) -> libc::ssize_t {
+    unsafe { readlinkat(DARWIN_AT_FDCWD, path, buffer, size) }
+}
+
+/// `ssize_t readlinkat(int fd, const char *, char *, size_t)`, as [`readlink`].
+///
+/// # Safety
+///
+/// As [`readlink`], and `dirfd` is a directory descriptor or Darwin's
+/// `AT_FDCWD`.
+pub unsafe extern "C" fn readlinkat(
+    dirfd: c_int,
+    path: *const c_char,
+    buffer: *mut c_char,
+    size: libc::size_t,
+) -> libc::ssize_t {
+    let dirfd = match dirfd {
+        DARWIN_AT_FDCWD => libc::AT_FDCWD,
+        fd => fd,
+    };
     // Read into this crate's own buffer rather than the caller's: an absolute
     // target is a host path, and the guest spelling of it is not necessarily
     // the same length.
     let mut target = [0u8; libc::PATH_MAX as usize];
-    let read = with_fallback(path, |path| {
+    let read = with_fallback_at(dirfd, path, |path| {
         // SAFETY: the caller's obligation for `path`; `target` is a live local
         // of the host's `PATH_MAX`.
-        let n = unsafe { libc::readlink(path, target.as_mut_ptr().cast::<c_char>(), target.len()) };
+        let n = unsafe {
+            libc::readlinkat(
+                dirfd,
+                path,
+                target.as_mut_ptr().cast::<c_char>(),
+                target.len(),
+            )
+        };
         (n, n >= 0)
     });
     if read < 0 {
@@ -605,6 +631,51 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: u32) -> c
         created(existed, fd >= 0, libc::AT_FDCWD, path);
         (fd, fd >= 0)
     })
+}
+
+/// `int creat(const char *, mode_t)`
+///
+/// # Safety
+///
+/// As [`open`].
+pub unsafe extern "C" fn creat(path: *const c_char, mode: libc::mode_t) -> c_int {
+    use crate::fcntl::oflag::{O_CREAT, O_TRUNC, O_WRONLY};
+    // SAFETY: the caller's obligations, unchanged.
+    unsafe { open(path, O_WRONLY | O_CREAT | O_TRUNC, mode.into()) }
+}
+
+/// `O_DP_GETRAWENCRYPTED` and `O_DP_GETRAWUNENCRYPTED`, which ask for a
+/// protected file's bytes as stored.
+const O_DP_GETRAW: c_int = 0x0001 | 0x0002;
+/// Darwin's `O_ACCMODE` and `ACCESSPERMS`.
+const DARWIN_O_ACCMODE: c_int = 0x0003;
+const ACCESSPERMS: u32 = 0o777;
+
+/// `int open_dprotected_np(const char *, int flags, int class, int dpflags,
+/// ...)`, the mode taken as a fixed argument as [`open`] takes it.
+///
+/// No host volume has content protection - `statfs` never reports
+/// `MNT_CPROTECT` - so this is `open`, as xnu's is on such a volume: the class
+/// is an attribute the file system ignores, and a protected file's raw bytes
+/// are its bytes.
+///
+/// # Safety
+///
+/// `path` is a NUL-terminated string.
+pub unsafe extern "C" fn open_dprotected_np(
+    path: *const c_char,
+    flags: c_int,
+    _class: c_int,
+    dpflags: c_int,
+    mode: u32,
+) -> c_int {
+    // Raw bytes are only ever read.
+    if dpflags & O_DP_GETRAW != 0 && flags & DARWIN_O_ACCMODE != 0 {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    // SAFETY: the caller's obligations, unchanged.
+    unsafe { open(path, flags, mode & ACCESSPERMS) }
 }
 
 /// `int openat(int, const char *, int, ...)`, with Darwin's flag word.
@@ -779,27 +850,124 @@ pub unsafe extern "C" fn fstatat(
 /// Darwin's `AT_RESOLVE_BENEATH`, which fails a lookup that would leave the
 /// directory it starts from, by `..`, an absolute path or a symlink. Safe
 /// archive extraction (`unzip`) relies on it, so it is kept rather than dropped.
-mod beneath {
+pub(crate) mod beneath {
     use super::Stat;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     use super::{Found, as_seen};
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     use std::ffi::CStr;
+    #[cfg(target_os = "linux")]
+    use std::ffi::CString;
     use std::ffi::{c_char, c_int};
+
+    /// Darwin's `AT_RESOLVE_BENEATH` and `O_RESOLVE_BENEATH`.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    const AT_RESOLVE_BENEATH: c_int = 0x2000;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    const O_RESOLVE_BENEATH: c_int = 0x1000;
+
+    /// The host's own flags. FreeBSD has both, `O_RESOLVE_BENEATH` under a
+    /// number of its own.
+    #[cfg(target_os = "macos")]
+    const HOST_AT_RESOLVE_BENEATH: c_int = AT_RESOLVE_BENEATH;
+    #[cfg(target_os = "macos")]
+    const HOST_O_RESOLVE_BENEATH: c_int = O_RESOLVE_BENEATH;
+    #[cfg(target_os = "freebsd")]
+    const HOST_AT_RESOLVE_BENEATH: c_int = libc::AT_RESOLVE_BENEATH;
+    #[cfg(target_os = "freebsd")]
+    const HOST_O_RESOLVE_BENEATH: c_int = libc::O_RESOLVE_BENEATH;
 
     /// The `AT_` flag where the host can honour it, and no bits elsewhere, so
     /// the caller's check refuses it by `EINVAL` there.
-    #[cfg(target_os = "linux")]
-    pub const SUPPORTED: c_int = 0x2000;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    pub const SUPPORTED: c_int = AT_RESOLVE_BENEATH;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     pub const SUPPORTED: c_int = 0;
 
     /// `O_RESOLVE_BENEATH`, likewise: elsewhere it stays an unknown bit that
     /// `open` refuses by name.
-    #[cfg(target_os = "linux")]
-    pub const O_SUPPORTED: c_int = 0x1000;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    pub const O_SUPPORTED: c_int = O_RESOLVE_BENEATH;
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     pub const O_SUPPORTED: c_int = 0;
+
+    /// `openat` beneath `dirfd` with host `flags`, by the host's own flag.
+    ///
+    /// # Safety
+    ///
+    /// `path` is a NUL-terminated host path.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub unsafe fn open(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_int) -> c_int {
+        // SAFETY: the caller's path; `mode` is read only under `O_CREAT`.
+        unsafe { libc::openat(dirfd, path, flags | HOST_O_RESOLVE_BENEATH, mode) }
+    }
+
+    /// `fstatat` beneath `dirfd`, by the host's own flag.
+    ///
+    /// # Safety
+    ///
+    /// `path` is a NUL-terminated host path and `out` is null or a writable
+    /// Darwin `struct stat`.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub unsafe fn fstatat(
+        dirfd: c_int,
+        path: *const c_char,
+        out: *mut Stat,
+        nofollow: bool,
+    ) -> c_int {
+        let nofollow_flag = if nofollow {
+            libc::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        };
+        let mut host: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the caller's path and a live `stat`.
+        let rc = unsafe {
+            libc::fstatat(
+                dirfd,
+                path,
+                &mut host,
+                HOST_AT_RESOLVE_BENEATH | nofollow_flag,
+            )
+        };
+        if rc == 0 && !out.is_null() {
+            // SAFETY: the caller states `out` is writable, and `path` was
+            // found beneath `dirfd`.
+            unsafe { *out = as_seen(&host, Found::At(dirfd, CStr::from_ptr(path), !nofollow)) };
+        }
+        rc
+    }
+
+    /// `unlinkat` beneath `dirfd`, by the host's own flag.
+    ///
+    /// # Safety
+    ///
+    /// `path` is a NUL-terminated host path.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub unsafe fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+        // FreeBSD refuses a last `..` before it checks where it leads, with
+        // `EPERM` or `EINVAL`. Removing one always fails, so asking the way
+        // there first only decides which error an escape is told.
+        #[cfg(target_os = "freebsd")]
+        if ends_in_dot_dot(unsafe { CStr::from_ptr(path) }.to_bytes()) {
+            let mut host: libc::stat = unsafe { std::mem::zeroed() };
+            let flags = HOST_AT_RESOLVE_BENEATH | libc::AT_SYMLINK_NOFOLLOW;
+            // SAFETY: the caller's path and a live `stat`.
+            if unsafe { libc::fstatat(dirfd, path, &mut host, flags) } < 0 {
+                return -1;
+            }
+        }
+        // SAFETY: the caller's path.
+        unsafe { libc::unlinkat(dirfd, path, flags | HOST_AT_RESOLVE_BENEATH) }
+    }
+
+    /// Whether the last component of `path` is `..`, trailing slashes aside.
+    #[cfg(target_os = "freebsd")]
+    fn ends_in_dot_dot(path: &[u8]) -> bool {
+        let end = path.iter().rposition(|b| *b != b'/').map_or(0, |at| at + 1);
+        let path = &path[..end];
+        path == b".." || path.ends_with(b"/..")
+    }
 
     /// `openat2` beneath `dirfd` with host `flags`.
     ///
@@ -827,7 +995,7 @@ mod beneath {
         fd as c_int
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     pub unsafe fn open(_: c_int, _: *const c_char, _: c_int, _: c_int) -> c_int {
         unreachable!("O_SUPPORTED is zero here, so nothing asks for it")
     }
@@ -872,8 +1040,62 @@ mod beneath {
         rc
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     pub unsafe fn fstatat(_: c_int, _: *const c_char, _: *mut Stat, _: bool) -> c_int {
+        unreachable!("SUPPORTED is zero here, so nothing asks for it")
+    }
+
+    /// `unlinkat` beneath `dirfd`: the parent opened with `RESOLVE_BENEATH`,
+    /// then the last component removed from it. The last component is not
+    /// followed, so only the parent's lookup can escape.
+    ///
+    /// # Safety
+    ///
+    /// `path` is a NUL-terminated host path.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+        // SAFETY: the caller's NUL-terminated path.
+        let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+        // Trailing slashes stay on the name, where they mean "a directory".
+        let end = bytes
+            .iter()
+            .rposition(|b| *b != b'/')
+            .map_or(0, |at| at + 1);
+        let start = bytes[..end]
+            .iter()
+            .rposition(|b| *b == b'/')
+            .map(|at| at + 1);
+        let (parent, name) = match start {
+            Some(start) => (&bytes[..start - 1], &bytes[start..]),
+            None => (&b"."[..], bytes),
+        };
+        // An absolute path or a last `..` leaves `dirfd` without a lookup
+        // the host could refuse. FIXME (ACCURACY): EXDEV, as in `fstatat`.
+        if bytes.first() == Some(&b'/') || bytes[start.unwrap_or(0)..end] == *b".." {
+            crate::errno::set(libc::EXDEV);
+            return -1;
+        }
+        let (Ok(parent), Ok(name)) = (CString::new(parent), CString::new(name)) else {
+            crate::errno::set(libc::EINVAL);
+            return -1;
+        };
+        let flags_parent = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: a NUL-terminated path this call built.
+        let fd = unsafe { open(dirfd, parent.as_ptr(), flags_parent, 0) };
+        if fd < 0 {
+            return -1;
+        }
+        // SAFETY: an `O_PATH` directory descriptor this call owns.
+        let rc = unsafe { libc::unlinkat(fd, name.as_ptr(), flags) };
+        let saved = crate::errno::get();
+        // SAFETY: closed exactly once.
+        unsafe { libc::close(fd) };
+        crate::errno::set(saved);
+        rc
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    pub unsafe fn unlinkat(_: c_int, _: *const c_char, _: c_int) -> c_int {
         unreachable!("SUPPORTED is zero here, so nothing asks for it")
     }
 }
@@ -971,6 +1193,12 @@ fn unsigned(count: u64) -> u64 {
     count
 }
 
+/// A host `f_fsid` as Darwin's two words.
+pub(crate) fn fsid_of(host: &libc::statfs) -> [i32; 2] {
+    // SAFETY: two 32-bit halves on both sides.
+    unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(host.f_fsid) }
+}
+
 unsafe fn fill_statfs(host: &libc::statfs, out: *mut Statfs) {
     if out.is_null() {
         return;
@@ -985,7 +1213,7 @@ unsafe fn fill_statfs(host: &libc::statfs, out: *mut Statfs) {
         ffree: unsigned(host.f_ffree),
         // Two 32-bit halves on both sides, and opaque on both: it is only ever
         // compared against another `f_fsid`.
-        fsid: unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(host.f_fsid) },
+        fsid: fsid_of(host),
         owner: 0,
         fstype: 0,
         // This host's `struct statfs` carries no mount-flag word at all - the
@@ -1037,6 +1265,105 @@ pub unsafe extern "C" fn fstatfs(fd: c_int, out: *mut Statfs) -> c_int {
     result
 }
 
+/// Darwin's `struct statvfs`, whose block and file counts are 32 bits wide.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Statvfs {
+    pub bsize: u64,
+    pub frsize: u64,
+    pub blocks: u32,
+    pub bfree: u32,
+    pub bavail: u32,
+    pub files: u32,
+    pub ffree: u32,
+    pub favail: u32,
+    pub fsid: u64,
+    pub flag: u64,
+    pub namemax: u64,
+}
+
+/// Darwin's `ST_RDONLY` and `ST_NOSUID`.
+const ST_RDONLY: u64 = 0x1;
+const ST_NOSUID: u64 = 0x2;
+
+/// A host `statvfs` in Darwin's layout.
+///
+/// The block counts are scaled into 32 bits by growing the fragment size, so
+/// a large volume reports its true capacity in bigger units rather than a
+/// truncated count of small ones; the file counts are clamped.
+fn as_darwin_statvfs(host: &libc::statvfs) -> Statvfs {
+    let mut frsize = match host.f_frsize {
+        0 => host.f_bsize,
+        frsize => frsize,
+    } as u64;
+    let (mut blocks, mut bfree, mut bavail) = (
+        host.f_blocks as u64,
+        host.f_bfree as u64,
+        host.f_bavail as u64,
+    );
+    while blocks > u64::from(u32::MAX) {
+        frsize <<= 1;
+        blocks >>= 1;
+        bfree >>= 1;
+        bavail >>= 1;
+    }
+    let clamp = |count: u64| count.min(u64::from(u32::MAX)) as u32;
+    let mut flag = 0;
+    if host.f_flag as u64 & libc::ST_RDONLY as u64 != 0 {
+        flag |= ST_RDONLY;
+    }
+    if host.f_flag as u64 & libc::ST_NOSUID as u64 != 0 {
+        flag |= ST_NOSUID;
+    }
+    Statvfs {
+        bsize: host.f_bsize as u64,
+        frsize,
+        blocks: blocks as u32,
+        bfree: bfree as u32,
+        bavail: bavail as u32,
+        files: clamp(host.f_files as u64),
+        ffree: clamp(host.f_ffree as u64),
+        favail: clamp(host.f_favail as u64),
+        fsid: host.f_fsid as u64,
+        flag,
+        namemax: host.f_namemax as u64,
+    }
+}
+
+/// `int statvfs(const char *, struct statvfs *)`
+///
+/// # Safety
+///
+/// `path` is NUL-terminated and `out` is a writable Darwin `struct statvfs`.
+pub unsafe extern "C" fn statvfs(path: *const c_char, out: *mut Statvfs) -> c_int {
+    with_fallback(path, |path| {
+        let mut host = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: the caller's path, and a host-layout buffer.
+        let result = unsafe { libc::statvfs(path, host.as_mut_ptr()) };
+        if result == 0 && !out.is_null() {
+            // SAFETY: filled by the host, and the caller's buffer.
+            unsafe { out.write(as_darwin_statvfs(&host.assume_init())) };
+        }
+        (result, result == 0)
+    })
+}
+
+/// `int fstatvfs(int, struct statvfs *)`
+///
+/// # Safety
+///
+/// As [`statvfs`], with `fd` the caller's descriptor.
+pub unsafe extern "C" fn fstatvfs(fd: c_int, out: *mut Statvfs) -> c_int {
+    let mut host = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the caller's descriptor, and a host-layout buffer.
+    let result = unsafe { libc::fstatvfs(fd, host.as_mut_ptr()) };
+    if result == 0 && !out.is_null() {
+        // SAFETY: filled by the host, and the caller's buffer.
+        unsafe { out.write(as_darwin_statvfs(&host.assume_init())) };
+    }
+    result
+}
+
 /// `int getmntinfo(struct statfs **, int)`.
 ///
 /// The prefix is one host filesystem view for now. Keep the result in static
@@ -1052,6 +1379,29 @@ pub unsafe extern "C" fn getmntinfo(out: *mut *mut Statfs, _flags: c_int) -> c_i
     }
     // SAFETY: the caller provided a writable result slot and `root_mount` is static.
     unsafe { out.write(root_mount() as *const Statfs as *mut Statfs) };
+    1
+}
+
+/// `int getmntinfo_r_np(struct statfs **, int)`: [`getmntinfo`], into memory
+/// the caller frees.
+///
+/// # Safety
+///
+/// `out` is a writable pointer slot or null.
+pub unsafe extern "C" fn getmntinfo_r_np(out: *mut *mut Statfs, _flags: c_int) -> c_int {
+    if out.is_null() {
+        crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    // SAFETY: a fresh allocation of the size copied, and the caller's slot.
+    unsafe {
+        let copy = libc::malloc(size_of::<Statfs>()).cast::<Statfs>();
+        if copy.is_null() {
+            return -1;
+        }
+        std::ptr::copy_nonoverlapping(root_mount(), copy, 1);
+        out.write(copy);
+    }
     1
 }
 
@@ -1110,6 +1460,27 @@ pub unsafe extern "C" fn getfsstat(buffer: *mut Statfs, size: c_int, _flags: c_i
     1
 }
 
+/// `int quotactl(const char *, int, int, caddr_t)`.
+///
+/// The guest's volume has no quotas, as APFS has none. XNU looks the path up
+/// before the volume refuses the command, so a bad path's error comes first.
+///
+/// # Safety
+///
+/// `path` is null or NUL-terminated.
+pub unsafe extern "C" fn quotactl(
+    path: *const c_char,
+    _cmd: c_int,
+    _id: c_int,
+    _arg: *mut c_char,
+) -> c_int {
+    // SAFETY: the caller's path.
+    if unsafe { access(path, libc::F_OK) } == 0 {
+        crate::errno::set(libc::ENOTSUP);
+    }
+    -1
+}
+
 /// `char *devname(dev_t, mode_t)`.
 ///
 /// There is no host-wide device database to translate Darwin's device number
@@ -1120,7 +1491,7 @@ pub extern "C" fn devname(_device: i32, _mode: i32) -> *const c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_KERNEL {
         "stat" => stat_unsuffixed,
         // The `64` spellings are the 10.5-era names of the `$INODE64` layout,
         // still exported by libSystem. Unanswered here, they would reach the
@@ -1133,15 +1504,24 @@ exports::exports! {
         "fstatat" | "fstatat$INODE64" => fstatat,
         "statfs" | "statfs$INODE64" | "statfs64" => statfs,
         "fstatfs" | "fstatfs$INODE64" | "fstatfs64" => fstatfs,
-        "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
         "getfsstat" | "getfsstat$INODE64" => getfsstat,
-        "devname" => devname,
+        "quotactl" => quotactl,
         "access" => access,
         "faccessat" => faccessat,
-        "realpath" => realpath,
         "readlink" => readlink,
+        "readlinkat" => readlinkat,
         "open" => open,
+        "open_dprotected_np" => open_dprotected_np,
         "openat" => openat,
+    }
+    functions in crate::library::SYSTEM_C {
+        "statvfs" => statvfs,
+        "fstatvfs" => fstatvfs,
+        "getmntinfo" | "getmntinfo$INODE64" => getmntinfo,
+        "getmntinfo_r_np" | "getmntinfo_r_np$INODE64" => getmntinfo_r_np,
+        "creat" | "creat$NOCANCEL" => creat,
+        "devname" => devname,
+        "realpath" => realpath,
     }
 }
 
@@ -1157,8 +1537,28 @@ fn base(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc::os::fs::PermissionsExt;
     use std::ffi::CString;
-    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn statvfs_is_darwins_sixty_four_bytes() {
+        assert_eq!(std::mem::size_of::<Statvfs>(), 64);
+        assert_eq!(std::mem::offset_of!(Statvfs, fsid), 40);
+    }
+
+    // A macOS host's own counts are already 32 bits wide.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_volume_too_large_for_thirty_two_bits_keeps_its_capacity() {
+        // SAFETY: a plain-data host struct, all zero.
+        let mut host: libc::statvfs = unsafe { std::mem::zeroed() };
+        host.f_frsize = 4096;
+        host.f_blocks = 1 << 33;
+        host.f_bavail = 1 << 32;
+        let ours = as_darwin_statvfs(&host);
+        assert_eq!(ours.frsize * u64::from(ours.blocks), 4096 << 33);
+        assert_eq!(ours.frsize * u64::from(ours.bavail), 4096 << 32);
+    }
 
     /// Except the three whose plain names are the legacy layout on x86-64.
     #[test]
@@ -1175,12 +1575,12 @@ mod tests {
     /// A legacy caller's buffer is 120 bytes, and what follows it is its own.
     #[test]
     fn a_legacy_stat_stays_inside_its_buffer() {
-        let at = std::env::temp_dir().join(format!("rosemary-ostat-{}", std::process::id()));
+        let at = libc::os::fs::temp_dir().join(format!("rosemary-ostat-{}", std::process::id()));
         std::fs::write(&at, vec![0u8; 4321]).expect("a file");
         let file = std::fs::File::open(&at).expect("open");
         let _ = std::fs::remove_file(&at);
         let mut buffer = [0xa5u8; 144];
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let fd = libc::os::fd::AsRawFd::as_raw_fd(&file);
         // SAFETY: an open descriptor and a buffer larger than a `LegacyStat`.
         let rc = unsafe { unsuffixed(buffer.as_mut_ptr().cast(), true, |out| fstat(fd, out)) };
         assert_eq!(rc, 0);
@@ -1195,7 +1595,7 @@ mod tests {
     /// The layout is the guest's, and the size a guest reads is the file's.
     #[test]
     fn a_size_survives_the_conversion() {
-        let at = std::env::temp_dir().join(format!("rosemary-stat-{}", std::process::id()));
+        let at = libc::os::fs::temp_dir().join(format!("rosemary-stat-{}", std::process::id()));
         std::fs::write(&at, vec![0u8; 1234]).expect("a file");
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
         let mut out = Stat::default();
@@ -1210,7 +1610,7 @@ mod tests {
     /// And the case-insensitive fallback reaches through it.
     #[test]
     fn a_lowercased_path_still_stats() {
-        let dir = std::env::temp_dir().join(format!("rosemary-stat-ci-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-stat-ci-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Contents")).expect("a directory");
         std::fs::write(dir.join("Contents").join("Game.ios"), b"xyz").expect("a file");
@@ -1229,8 +1629,23 @@ mod tests {
     }
 
     #[test]
+    fn quotactl_looks_the_path_up_before_refusing_the_command() {
+        const Q_GETQUOTA: c_int = 0x0300;
+        let errno_for = |path: *const c_char| {
+            // SAFETY: null or a NUL-terminated path; the argument is unused.
+            let rc = unsafe { quotactl(path, Q_GETQUOTA, 0, std::ptr::null_mut()) };
+            assert_eq!(rc, -1);
+            crate::errno::get()
+        };
+        assert_eq!(errno_for(c"/".as_ptr()), libc::ENOTSUP);
+        assert_eq!(errno_for(c"/rosemary-no-such".as_ptr()), libc::ENOENT);
+        assert_eq!(errno_for(std::ptr::null()), libc::EFAULT);
+    }
+
+    #[test]
     fn open_translates_darwin_status_flags() {
-        let at = std::env::temp_dir().join(format!("rosemary-open-flags-{}", std::process::id()));
+        let at =
+            libc::os::fs::temp_dir().join(format!("rosemary-open-flags-{}", std::process::id()));
         std::fs::write(&at, b"x").expect("a file");
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
 
@@ -1269,7 +1684,8 @@ mod tests {
 
     #[test]
     fn openat_translates_at_fdcwd_flags_and_mode() {
-        let at = std::env::temp_dir().join(format!("rosemary-openat-cwd-{}", std::process::id()));
+        let at =
+            libc::os::fs::temp_dir().join(format!("rosemary-openat-cwd-{}", std::process::id()));
         let _ = std::fs::remove_file(&at);
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
         let guest_flags = crate::fcntl::oflag::O_WRONLY
@@ -1286,7 +1702,7 @@ mod tests {
         // SAFETY: a descriptor this test just opened.
         unsafe { libc::close(fd) };
 
-        let permissions = std::fs::metadata(&at)
+        let permissions = libc::os::fs::metadata(&at)
             .expect("the created file")
             .permissions()
             .mode()
@@ -1297,7 +1713,8 @@ mod tests {
 
     #[test]
     fn openat_resolves_a_relative_path_against_its_descriptor() {
-        let dir = std::env::temp_dir().join(format!("rosemary-openat-dir-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-openat-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a directory");
         let directory = CString::new(dir.to_str().expect("utf-8")).expect("no NUL");
@@ -1329,7 +1746,8 @@ mod tests {
 
     #[test]
     fn openat_case_folds_relative_to_its_descriptor() {
-        let dir = std::env::temp_dir().join(format!("rosemary-openat-case-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-openat-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Contents")).expect("a directory");
         std::fs::write(dir.join("Contents").join("Game.ios"), b"x").expect("a file");
@@ -1363,7 +1781,8 @@ mod tests {
 
     #[test]
     fn fstatat_translates_at_fdcwd() {
-        let at = std::env::temp_dir().join(format!("rosemary-fstatat-cwd-{}", std::process::id()));
+        let at =
+            libc::os::fs::temp_dir().join(format!("rosemary-fstatat-cwd-{}", std::process::id()));
         std::fs::write(&at, vec![0u8; 321]).expect("a file");
         let path = CString::new(at.to_str().expect("utf-8")).expect("no NUL");
         let mut out = Stat::default();
@@ -1376,11 +1795,12 @@ mod tests {
 
     #[test]
     fn fstatat_resolves_relative_to_its_descriptor_and_honours_nofollow() {
-        let dir = std::env::temp_dir().join(format!("rosemary-fstatat-dir-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-fstatat-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Contents")).expect("a directory");
         std::fs::write(dir.join("Contents").join("Game.ios"), b"xyz").expect("a file");
-        std::os::unix::fs::symlink("Contents/Game.ios", dir.join("link")).expect("a symlink");
+        libc::os::fs::symlink("Contents/Game.ios", dir.join("link")).expect("a symlink");
         let directory = CString::new(dir.to_str().expect("utf-8")).expect("no NUL");
         // SAFETY: a NUL-terminated directory path and Darwin scalar arguments.
         let dirfd = unsafe { open(directory.as_ptr(), crate::fcntl::oflag::O_RDONLY, 0) };
@@ -1395,11 +1815,11 @@ mod tests {
         };
         let (rc, followed) = stat_at(c"link", 0);
         assert_eq!(rc, 0);
-        assert_eq!(followed.mode as u32 & 0o170000, libc::S_IFREG.into());
+        assert_eq!(followed.mode as u32 & 0o170000, libc::S_IFREG as _);
         assert_eq!(followed.size, 3);
         let (rc, link) = stat_at(c"link", DARWIN_AT_SYMLINK_NOFOLLOW);
         assert_eq!(rc, 0);
-        assert_eq!(link.mode as u32 & 0o170000, libc::S_IFLNK.into());
+        assert_eq!(link.mode as u32 & 0o170000, libc::S_IFLNK as _);
         let (rc, folded) = stat_at(c"contents/game.ios", 0);
         assert_eq!(rc, 0, "the case fold stays relative to the descriptor");
         assert_eq!(folded.size, 3);
@@ -1411,12 +1831,12 @@ mod tests {
 
     /// `unzip` looks up and opens every path it extracts beneath its target
     /// directory this way, and refuses to extract when the lookup fails.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     #[test]
     fn resolve_beneath_finds_what_is_inside_and_refuses_what_is_not() {
         const AT_RESOLVE_BENEATH: c_int = 0x2000;
         const O_RESOLVE_BENEATH: c_int = 0x1000;
-        let dir = std::env::temp_dir().join(format!("rosemary-beneath-{}", std::process::id()));
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-beneath-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("inside")).expect("a directory");
         std::fs::write(dir.join("inside").join("file"), b"ab").expect("a file");
@@ -1461,7 +1881,42 @@ mod tests {
         crate::errno::set(0);
     }
 
+    /// The process umask, asked of the kernel where it can say: setting it to
+    /// read it hands that mask to whatever another test creates meanwhile.
+    #[cfg(target_os = "freebsd")]
+    fn umask() -> u32 {
+        let name = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_UMASK,
+            std::process::id() as c_int,
+        ];
+        let mut mask: u16 = 0;
+        let mut size = size_of::<u16>();
+        // SAFETY: a four-word name and a writable `u16` of the size given.
+        let rc = unsafe {
+            libc::sysctl(
+                name.as_ptr(),
+                4,
+                (&raw mut mask).cast(),
+                &mut size,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        u32::from(mask)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn umask() -> u32 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("this process's status");
+        let line = status.lines().find_map(|line| line.strip_prefix("Umask:"));
+        u32::from_str_radix(line.expect("a Umask line").trim(), 8).expect("octal")
+    }
+
     /// The process umask, restored immediately after reading it.
+    #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
     fn umask() -> u32 {
         // SAFETY: `umask` cannot fail and the second call restores the first.
         unsafe {

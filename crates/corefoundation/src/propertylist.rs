@@ -16,7 +16,7 @@ mod mutability {
 }
 
 /// `CFPropertyListFormat`, as `*format` reports it.
-mod format {
+pub(crate) mod format {
     pub const XML_V1_0: i64 = 100;
     pub const BINARY_V1_0: i64 = 200;
 }
@@ -65,11 +65,16 @@ fn build(value: &Value, mutability: u64, depth: usize) -> Result<CFTypeRef, Stri
             return Err("the document holds a null, which is not a property list type".into());
         }
         Value::Array(values) => {
-            let elements = values
-                .iter()
-                .map(|v| build(v, mutability, depth + 1))
-                .collect::<Result<Vec<_>, _>>();
-            let elements = elements?;
+            let mut elements = Vec::with_capacity(values.len());
+            for value in values {
+                match build(value, mutability, depth + 1) {
+                    Ok(element) => elements.push(element),
+                    Err(why) => {
+                        release_each(&elements);
+                        return Err(why);
+                    }
+                }
+            }
             let array =
                 collections::new_array(&elements, Policy::from_type_callbacks(), containers);
             release_each(&elements);
@@ -180,7 +185,7 @@ unsafe fn value_at(object: CFTypeRef, depth: usize) -> Option<Value> {
                 .map(Value::Array);
         }
         if let Some(dictionary) = collections::dictionary(object) {
-            let entries = dictionary.entries.clone();
+            let entries = dictionary.entries().to_vec();
             let mut out = std::collections::BTreeMap::new();
             for (key, value) in entries {
                 let Value::String(key) = value_at(key, depth + 1)? else {
@@ -358,10 +363,88 @@ pub unsafe extern "C" fn CFPropertyListCreateWithData(
     }
 }
 
+/// `CFDataRef CFPropertyListCreateData(CFAllocatorRef, CFPropertyListRef,
+/// CFPropertyListFormat, CFOptionFlags, CFErrorRef *error)`
+///
+/// XML and binary are written; the OpenStep format, which Apple can no
+/// longer write either, and anything that is not a property list type are
+/// errors.
+///
+/// # Safety
+///
+/// `list` is null or an object this runtime allocated; `error` is null or
+/// writable for one value.
+pub unsafe extern "C" fn CFPropertyListCreateData(
+    _allocator: CFAllocatorRef,
+    list: CFTypeRef,
+    format: CFIndex,
+    _options: usize,
+    error: *mut CFTypeRef,
+) -> CFTypeRef {
+    if !error.is_null() {
+        // SAFETY: the caller states it is writable.
+        unsafe { *error = std::ptr::null() };
+    }
+    let fail = |why: &str| {
+        if !error.is_null() {
+            // SAFETY: as above.
+            unsafe { *error = error_object(why) };
+        }
+        std::ptr::null()
+    };
+    // SAFETY: null or an object this runtime allocated.
+    let Some(value) = (unsafe { value_of(list) }) else {
+        return fail("the object is not a property list");
+    };
+    let bytes = match format as i64 {
+        format::XML_V1_0 => crate::plist::write_xml(&value),
+        format::BINARY_V1_0 => crate::plist::write_binary(&value),
+        _ => return fail("this property list format cannot be written"),
+    };
+    collections::new_data(bytes)
+}
+
+/// `CFDataRef CFPropertyListCreateXMLData(CFAllocatorRef, CFPropertyListRef)`
+///
+/// # Safety
+///
+/// As [`CFPropertyListCreateData`].
+pub unsafe extern "C" fn CFPropertyListCreateXMLData(
+    allocator: CFAllocatorRef,
+    list: CFTypeRef,
+) -> CFTypeRef {
+    let format = format::XML_V1_0 as CFIndex;
+    // SAFETY: the caller's list, and no error wanted.
+    unsafe { CFPropertyListCreateData(allocator, list, format, 0, std::ptr::null_mut()) }
+}
+
+/// `CFPropertyListRef CFPropertyListCreateDeepCopy(CFAllocatorRef,
+/// CFPropertyListRef, CFOptionFlags mutabilityOption)`
+///
+/// Every container and leaf is a new object, mutable as `mutability` says, and
+/// anything that is not a property list type makes the whole copy null.
+///
+/// # Safety
+///
+/// `list` is null or an object this runtime allocated or bound.
+pub unsafe extern "C" fn CFPropertyListCreateDeepCopy(
+    _allocator: CFAllocatorRef,
+    list: CFTypeRef,
+    mutability: u64,
+) -> CFTypeRef {
+    // SAFETY: the caller's guarantee.
+    let Some(value) = (unsafe { value_of(list) }) else {
+        return std::ptr::null();
+    };
+    build(&value, mutability, 0).unwrap_or(std::ptr::null())
+}
+
 exports::exports! {
     functions {
         "CFPropertyListCreateWithData" => CFPropertyListCreateWithData,
+        "CFPropertyListCreateDeepCopy" => CFPropertyListCreateDeepCopy,
         "CFPropertyListCreateFromXMLData" => CFPropertyListCreateFromXMLData,
+        "CFPropertyListCreateXMLData" => CFPropertyListCreateXMLData,
     }
 }
 
@@ -390,7 +473,7 @@ mod tests {
         assert_eq!(format, 100);
         // SAFETY: a dictionary this call returned.
         let dictionary = unsafe { collections::dictionary(list) }.expect("a dictionary");
-        assert_eq!(dictionary.entries.len(), 4);
+        assert_eq!(dictionary.len(), 4);
         assert!(!dictionary.mutable);
         unsafe { api::CFRelease(list) };
         unsafe { api::CFRelease(data) };

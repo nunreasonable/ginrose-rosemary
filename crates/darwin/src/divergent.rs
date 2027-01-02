@@ -5,9 +5,11 @@
 mod why {
     pub const STAT: &str = "struct stat is laid out differently";
     pub const PASSWD: &str = "struct passwd is laid out differently";
+    pub const UTMPX: &str = "struct utmpx is laid out differently";
     pub const DIRENT: &str = "struct dirent is laid out differently";
     pub const SIGNAL: &str = "the signal numbers and sigaction layout differ";
     pub const TERMIOS: &str = "struct termios is laid out differently";
+    pub const FENV: &str = "fenv_t is laid out differently";
     pub const MACH: &str = "Mach is a Darwin kernel interface";
     pub const SYSCTL: &str = "reimplemented; see darwin::sysctl";
     pub const XATTR: &str =
@@ -17,6 +19,9 @@ mod why {
     pub const OBJC: &str = "the Objective-C runtime is macOS-only";
     pub const REGEX: &str = "regex_t and regmatch_t are laid out differently, and REG_NEWLINE and REG_NOSUB have \
          each other's values; see darwin::regex";
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    pub const VARIADIC: &str = "Darwin's arm64 variadic arguments are all on the stack and its va_list is a \
+         char *; see darwin::vararg";
     pub const PTHREAD: &str = "no Darwin-compatible implementation; see darwin::pthread for the family this \
          crate does implement";
 }
@@ -35,6 +40,8 @@ pub const NAMES: &[(&str, &str)] = &[
     ("lstat", STAT),
     ("fstatat", STAT),
     ("statfs", STAT),
+    ("statvfs", STAT),
+    ("fstatvfs", STAT),
     ("fstatfs", STAT),
     ("getfsstat", STAT),
     // `struct dirent`: Darwin has a `d_namlen` glibc has not, so `d_type` and
@@ -121,6 +128,11 @@ pub const NAMES: &[(&str, &str)] = &[
     // `RLIMIT_*` are not the same numbers, and `RLIM_INFINITY` is a different
     // sentinel. `crate::rlimit` answers both; the entries are what stop the
     // host's own being bound instead.
+    // `crate::fenv` answers these on x86-64.
+    ("fegetenv", FENV),
+    ("fesetenv", FENV),
+    ("feholdexcept", FENV),
+    ("feupdateenv", FENV),
     ("getrlimit", "the RLIMIT_ resource numbers differ"),
     ("setrlimit", "the RLIMIT_ resource numbers differ"),
     // `fd_set` is the same 128 bytes on both and the *timeout* is not; `crate::select`
@@ -137,10 +149,11 @@ pub const NAMES: &[(&str, &str)] = &[
     ("open", "the O_ flags differ"),
     ("openat", "the O_ flags differ"),
     // Their ABI agrees, but their effect on the emulated per-socket
-    // `SO_NOSIGPIPE` state must be observed. See `crate::net::descriptor`.
-    ("close", "must discard emulated per-descriptor socket state"),
-    ("dup", "must inherit emulated per-descriptor socket state"),
-    ("dup2", "must replace emulated per-descriptor socket state"),
+    // `SO_NOSIGPIPE` state and on the kqueue table must be observed. See
+    // `crate::net::descriptor`.
+    ("close", "must discard emulated per-descriptor state"),
+    ("dup", "must inherit emulated per-descriptor state"),
+    ("dup2", "must replace emulated per-descriptor state"),
     // Darwin's `struct passwd` has BSD's `pw_change` and `pw_class` in the middle,
     // so `pw_dir` is at offset 48 - past the end of this host's whole structure.
     // `crate::passwd` answers the two lookups; the reentrant pair stay denied.
@@ -172,6 +185,7 @@ pub const NAMES: &[(&str, &str)] = &[
     ("inet_pton", SOCKET),
     ("inet_ntop", SOCKET),
     ("connectx", SOCKET),
+    ("disconnectx", SOCKET),
     // Not socket calls, and here for what they do to a socket: `SO_NOSIGPIPE` is a
     // property of the descriptor on Darwin and of the call here, and neither takes
     // flags. See `crate::net::socket`.
@@ -218,9 +232,9 @@ pub const NAMES: &[(&str, &str)] = &[
     ("newlocale", "the LC_*_MASK values differ"),
     ("duplocale", "a null locale has different semantics"),
     ("freelocale", "Darwin returns int and glibc returns void"),
-    // These are still unsupported: `nl_item` is another platform-specific
-    // integer namespace, and passing Darwin's value to glibc asks a different
-    // question (or indexes no item at all).
+    // `nl_item` is another platform-specific integer namespace, and passing
+    // Darwin's value to glibc asks a different question (or indexes no item at
+    // all). `crate::langinfo` translates it.
     ("nl_langinfo", "the nl_item values differ"),
     ("nl_langinfo_l", "the nl_item values differ"),
     ("dladdr", "Dl_info is laid out differently"),
@@ -233,6 +247,12 @@ pub const NAMES: &[(&str, &str)] = &[
     ("sysctl", SYSCTL),
     ("sysctlbyname", SYSCTL),
     ("sysctlnametomib", SYSCTL),
+    ("getutxent", UTMPX),
+    ("getutxid", UTMPX),
+    ("getutxline", UTMPX),
+    ("pututxline", UTMPX),
+    ("setutxent", UTMPX),
+    ("endutxent", UTMPX),
     // `struct utsname`'s fields are 256 bytes on Darwin and 65 under glibc, so the
     // buffer the guest passes is not the size the host would fill.
     ("uname", "struct utsname has different field widths"),
@@ -250,6 +270,124 @@ pub const NAMES: &[(&str, &str)] = &[
         "ioctl",
         "BSD ioctl requests need translation before reaching the host",
     ),
+    (
+        "semctl",
+        "the command numbers and struct semid_ds differ; see darwin::sysvsem",
+    ),
+    // Variadic or `va_list`-taking. The runtime above denies every variadic its
+    // signature table names as well; these are the ones it cannot tell apart.
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("syscall", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("ulimit", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("mq_open", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("strfmon", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("strfmon_l", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("wscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("fwscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vwscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vfwscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("printf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("fprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("sprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("snprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("asprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("dprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vfprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vsprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vsnprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vasprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vdprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("scanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("fscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("sscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vfscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vsscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("wprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("fwprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("swprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vwprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vfwprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vswprintf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("swscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vswscanf", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("syslog", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vsyslog", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("err", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("errx", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("errc", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("verr", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("verrx", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("verrc", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("warn", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("warnx", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("warnc", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vwarn", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vwarnx", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("vwarnc", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("execl", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("execlp", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("execle", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("open", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("openat", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("fcntl", VARIADIC),
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    ("sem_open", VARIADIC),
 ];
 
 #[cfg(target_os = "macos")]
@@ -359,9 +497,8 @@ mod tests {
         // itself was here until `crate::dirent` answered it, and is asserted
         // the other way round below.
         assert_eq!(reason("getdirentries"), Some(DIRENT));
-        // A Mach call that maps another task's memory into this one, which
-        // `crate::mach` does not answer.
-        assert_eq!(reason("mach_vm_remap"), Some(MACH));
+        // A Mach call that `crate::mach` does not answer.
+        assert_eq!(reason("mach_vm_purgable_control"), Some(MACH));
         assert_eq!(
             reason("strlen"),
             None,
@@ -393,6 +530,7 @@ mod tests {
             "mach_vm_read",
             "mach_vm_write",
             "mach_vm_protect",
+            "mach_vm_remap",
             "dispatch_once_f",
             // The libdispatch this crate implements, which the `dispatch_` prefix
             // would otherwise deny along with the rest of the family.
@@ -409,10 +547,10 @@ mod tests {
         }
         // And the families around them are still shut: a member of one that this
         // crate has *not* implemented is refused rather than passed through.
-        assert!(contains("dispatch_source_create"));
-        // The half of Mach that is still refused: mapping another task's
-        // memory, and ending it.
-        assert!(contains("mach_vm_remap"));
+        assert!(contains("dispatch_io_create"));
+        // The half of Mach that is still refused: purgeable memory, and ending
+        // another task.
+        assert!(contains("mach_vm_purgable_control"));
         assert!(contains("task_terminate"));
         for name in ["task_for_pid", "task_threads", "pid_for_task"] {
             assert!(!contains(name), "{name} is answered by the process server");

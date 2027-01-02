@@ -26,14 +26,8 @@ pub struct Application {
     help_menu: Id,
     /// `-dockMenu`, which a program sets and AppKit would ask its delegate for.
     dock_menu: Id,
-    /// The modal window of the innermost session, or nil outside one. See
-    /// [`run_modal_for_window`].
-    modal_window: Id,
-    /// How deep the modal nesting is, so `-stopModal` ends one session rather
-    /// than all of them.
-    modal_depth: usize,
-    /// What the innermost stopped session answers: `-stopModalWithCode:`'s code.
-    modal_code: isize,
+    /// A `termination` state: whether `-terminate:` is waiting on the delegate.
+    termination: usize,
 }
 
 pub const INSTANCE_SIZE: usize = size_of::<Application>();
@@ -94,14 +88,28 @@ unsafe extern "C" fn shared_application(class: Id, _sel: Sel) -> Id {
         return std::ptr::null_mut();
     };
     let app = objc::object::create_instance(class, 0);
+    publish(app);
+    // `[[self alloc] init]`, so a subclass's `-init` runs. `NSApp` is already
+    // set, as Apple sets it inside `-[NSApplication init]`, for an `-init`
+    // that reaches for it.
+    let sel = objc::sel::get("init");
+    // SAFETY: `-init` is `id (id, SEL)`.
+    let initialized = unsafe { objc::msg_send!(app, sel; Id) };
+    if !initialized.is_null() && initialized != app {
+        publish(initialized);
+    }
+    register_application_fonts();
+    shared()
+}
+
+/// Make `app` the shared application and `NSApp`.
+fn publish(app: Id) {
     // Retained forever: `NSApp` is a process-lifetime global, and an application
     // a guest can release is one it can make dangle.
     objc::arc::make_immortal(app);
     SHARED.store(app as usize, std::sync::atomic::Ordering::Release);
     // SAFETY: the cell is this crate's own, and the guest reads it as `NSApp`.
     unsafe { *(crate::ns_app_cell() as *mut u64) = app as usize as u64 };
-    register_application_fonts();
-    app
 }
 
 /// The fonts `ATSApplicationFontsPath` names, which a Mac makes available to
@@ -134,7 +142,78 @@ unsafe extern "C" fn delegate(receiver: Id, _sel: Sel) -> Id {
 /// this one's.
 unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, value: Id) {
     // SAFETY: an application.
-    unsafe { (*(receiver as *mut Application)).delegate = value };
+    let old = std::mem::replace(
+        unsafe { &mut (*(receiver as *mut Application)).delegate },
+        value,
+    );
+    observe_as_delegate(receiver, old, value);
+}
+
+/// The notifications AppKit makes a delegate which implements the method an
+/// observer of. A program may post one itself and expect its delegate to hear.
+const DELEGATE_NOTIFICATIONS: [(&str, &str); 15] = [
+    (WILL_FINISH_LAUNCHING, "applicationWillFinishLaunching:"),
+    (DID_FINISH_LAUNCHING, "applicationDidFinishLaunching:"),
+    (WILL_BECOME_ACTIVE, "applicationWillBecomeActive:"),
+    (DID_BECOME_ACTIVE, "applicationDidBecomeActive:"),
+    (WILL_RESIGN_ACTIVE, "applicationWillResignActive:"),
+    (
+        "NSApplicationDidResignActiveNotification",
+        "applicationDidResignActive:",
+    ),
+    ("NSApplicationWillHideNotification", "applicationWillHide:"),
+    ("NSApplicationDidHideNotification", "applicationDidHide:"),
+    (
+        "NSApplicationWillUnhideNotification",
+        "applicationWillUnhide:",
+    ),
+    (
+        "NSApplicationDidUnhideNotification",
+        "applicationDidUnhide:",
+    ),
+    (
+        "NSApplicationWillUpdateNotification",
+        "applicationWillUpdate:",
+    ),
+    (
+        "NSApplicationDidUpdateNotification",
+        "applicationDidUpdate:",
+    ),
+    (WILL_TERMINATE, "applicationWillTerminate:"),
+    (
+        DID_CHANGE_SCREEN_PARAMETERS,
+        "applicationDidChangeScreenParameters:",
+    ),
+    (
+        "NSApplicationDidChangeOcclusionStateNotification",
+        "applicationDidChangeOcclusionState:",
+    ),
+];
+
+fn observe_as_delegate(app: Id, old: Id, new: Id) {
+    let center = foundation::notification::default_center_object();
+    for (name, selector) in DELEGATE_NOTIFICATIONS {
+        let sel = objc::sel::get(selector);
+        let name = foundation::string::from_str(name);
+        // SAFETY: the center's own methods, with a delegate that is live or nil.
+        unsafe {
+            if !old.is_null() {
+                objc::msg_send!(
+                    center,
+                    objc::sel::get("removeObserver:name:object:"),
+                    old => Id, name => Id, app => Id; ()
+                );
+            }
+            if objc::object::class_of(new).is_some_and(|class| class.method(sel).is_some()) {
+                objc::msg_send!(
+                    center,
+                    objc::sel::get("addObserver:selector:name:object:"),
+                    new => Id, sel => Sel, name => Id, app => Id; ()
+                );
+            }
+        }
+        objc::arc::release(name);
+    }
 }
 
 unsafe extern "C" fn main_menu(receiver: Id, _sel: Sel) -> Id {
@@ -209,10 +288,8 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 /// tracks focus from the notifications instead - Unity does, and drops keyboard
 /// input until it hears - needs them said once.
 ///
-/// The delegate is sent each directly as well as through the notification
-/// center, because AppKit registers a delegate for the notifications it declares
-/// the moment it is set, and a program that only implements the delegate method
-/// never registers as an observer of anything.
+/// The delegate hears each through the notification center, which
+/// `-setDelegate:` registered it with.
 ///
 /// `aevt`/`oapp` is raised where Apple raises it - after the program has had
 /// `applicationWillFinishLaunching:` to install its handlers, and before it is
@@ -222,23 +299,29 @@ unsafe extern "C" fn is_active(receiver: Id, _sel: Sel) -> u8 {
 unsafe extern "C" fn finish_launching(receiver: Id, _sel: Sel) {
     // SAFETY: an application.
     let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    for (name, selector) in [
-        (WILL_FINISH_LAUNCHING, "applicationWillFinishLaunching:"),
-        (DID_FINISH_LAUNCHING, "applicationDidFinishLaunching:"),
-        (WILL_BECOME_ACTIVE, "applicationWillBecomeActive:"),
-        (DID_BECOME_ACTIVE, "applicationDidBecomeActive:"),
+    for name in [
+        WILL_FINISH_LAUNCHING,
+        DID_FINISH_LAUNCHING,
+        WILL_BECOME_ACTIVE,
+        DID_BECOME_ACTIVE,
     ] {
         if name == DID_FINISH_LAUNCHING {
-            // SAFETY: an application, and a delegate the program set.
-            unsafe { open_launch_urls(receiver, delegate) };
-            foundation::appleevent::raise(
-                foundation::appleevent::CORE_EVENT_CLASS,
-                foundation::appleevent::OPEN_APPLICATION,
-            );
+            // A program that reads its own command line turns this off.
+            let opens = !crate::menu::default_is_no("NSTreatUnknownArgumentsAsOpen");
+            if opens {
+                // SAFETY: an application, and a delegate the program set.
+                unsafe { open_launch_urls(receiver, delegate) };
+            }
+            // A launch with documents opens them instead of announcing a bare
+            // launch, which is what would make an untitled document.
+            // SAFETY: as above.
+            if !opens || !unsafe { open_launch_files(receiver, delegate) } {
+                foundation::appleevent::raise(
+                    foundation::appleevent::CORE_EVENT_CLASS,
+                    foundation::appleevent::OPEN_APPLICATION,
+                );
+            }
         }
-        let notification = foundation::notification::make(name, receiver, std::ptr::null_mut());
-        // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
-        unsafe { send_if_implemented(delegate, selector, notification) };
         foundation::notification::post(name, receiver, std::ptr::null_mut());
     }
     // After the delegate has built its menus, and before any key press, so
@@ -278,6 +361,131 @@ unsafe fn open_launch_urls(receiver: Id, delegate: Id) {
     }
     // SAFETY: the caller's.
     unsafe { send_open_urls(receiver, delegate, &urls) };
+}
+
+/// The files named on the command line, as AppKit opens them: every
+/// argument that is not an option (`-Key value` pairs are the argument domain's)
+/// or a URL and names a file that exists, made absolute against the working
+/// directory.
+fn launch_files() -> Vec<String> {
+    let arguments: Vec<String> = foundation::processinfo::guest_arguments()
+        .iter()
+        .skip(1)
+        .filter_map(|argument| argument.to_str().map(str::to_owned))
+        .collect();
+    let manager = {
+        let class = objc::class::lookup(c"NSFileManager").expect("Foundation registered it");
+        // SAFETY: `id (Class, SEL)`.
+        unsafe {
+            objc::msg_send!(objc::class::ptr(class) as Id, objc::sel::get("defaultManager"); Id)
+        }
+    };
+    let directory = {
+        // SAFETY: `NSString * (id, SEL)`.
+        let path = unsafe { objc::msg_send!(manager, objc::sel::get("currentDirectoryPath"); Id) };
+        // SAFETY: a string or nil.
+        String::from_utf8_lossy(&unsafe { foundation::string::bytes(path) }).into_owned()
+    };
+    let exists = |path: &str| {
+        let string = foundation::string::from_str(path);
+        // SAFETY: `BOOL (id, SEL, NSString *)`.
+        let found = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            f(manager, objc::sel::get("fileExistsAtPath:"), string)
+        } != 0;
+        objc::arc::release(string);
+        found
+    };
+    let mut files = Vec::new();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        if argument.starts_with("-psn_") {
+            continue;
+        }
+        if argument.starts_with('-') {
+            arguments.next();
+            continue;
+        }
+        if crate::launch::is_launch_url(&argument) {
+            continue;
+        }
+        let path = match argument.starts_with('/') {
+            true => argument,
+            false => format!("{}/{argument}", directory.trim_end_matches('/')),
+        };
+        if exists(&path) {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// `-[delegate application:openFiles:]`, or `-application:openFile:` for
+/// each, for the files named on the command line. False when there are none
+/// or the delegate takes neither.
+///
+/// # Safety
+///
+/// `receiver` is an application and `delegate` is null or live.
+unsafe fn open_launch_files(receiver: Id, delegate: Id) -> bool {
+    if delegate.is_null() {
+        return false;
+    }
+    let files = launch_files();
+    if files.is_empty() {
+        return false;
+    }
+    // SAFETY: a live delegate.
+    let class = unsafe { objc::object::class_of(delegate) };
+    let responds = |sel: &str| class.is_some_and(|c| c.method(objc::sel::get(sel)).is_some());
+    let strings: Vec<Id> = files
+        .iter()
+        .map(|f| foundation::string::from_str(f))
+        .collect();
+    let opened = if responds("application:openFiles:") {
+        let array = corefoundation::collections::new_array(
+            &strings
+                .iter()
+                .map(|s| *s as corefoundation::base::CFTypeRef)
+                .collect::<Vec<_>>(),
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        // SAFETY: `void (id, SEL, NSApplication *, NSArray<NSString *> *)`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, Id, Id) = std::mem::transmute(objc::msg::entry());
+            f(
+                delegate,
+                objc::sel::get("application:openFiles:"),
+                receiver,
+                array as Id,
+            );
+            corefoundation::api::CFRelease(array);
+        }
+        true
+    } else if responds("application:openFile:") {
+        for string in &strings {
+            // SAFETY: `BOOL (id, SEL, NSApplication *, NSString *)`.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> u8 =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    delegate,
+                    objc::sel::get("application:openFile:"),
+                    receiver,
+                    *string,
+                );
+            }
+        }
+        true
+    } else {
+        false
+    };
+    for string in strings {
+        objc::arc::release(string);
+    }
+    opened
 }
 
 /// The delegate of the shared application, or nil.
@@ -395,6 +603,8 @@ pub(crate) unsafe fn turn(receiver: Id, mode: &str) {
 
 unsafe fn turn_in_pool(receiver: Id, mode: &str) {
     register_common_modes();
+    // The last turn sent its events and ran the loop they may have scheduled.
+    crate::screen::resume_relative_pointer();
     // The window system first, and every turn. A window that is never pumped is
     // one the platform has not been told to show: on macOS SDL's Cocoa backend
     // needs its events drained for the window to appear at all, so this is not
@@ -408,18 +618,17 @@ unsafe fn turn_in_pool(receiver: Id, mode: &str) {
     unsafe { service_run_loop(mode, 0.002) };
 }
 
-/// Drain the main queue and run the main run loop in `mode` for `seconds`.
+/// Run the main run loop in `mode` for `seconds`, which also drains the main
+/// queue in the common modes.
 ///
-/// The main queue is drained here because this is the main thread: a block sent
-/// to it with `dispatch_async` runs nowhere else. The slice is short because the
-/// run loop's timers are what drive a frame - see `corevideo` - and the window
-/// system is pumped between slices, not by the loop.
+/// The slice is short because the run loop's timers are what drive a frame -
+/// see `corevideo` - and the window system is pumped between slices, not by the
+/// loop.
 ///
 /// # Safety
 ///
 /// Called on the main thread, from a place a run loop callback may reenter.
 unsafe fn service_run_loop(mode: &str, seconds: f64) {
-    darwin::dispatch::queue::drain_main();
     // Returning after a source lets an event posted from another thread be sent
     // now rather than when the slice ends - see `POSTED_SOURCE`.
     let result = corefoundation::runloop::main().run_in_mode(mode, seconds, true);
@@ -437,10 +646,7 @@ fn wait_interval(until: Id) -> f64 {
         return 0.0;
     }
     // SAFETY: `-timeIntervalSinceNow` is `double (id, SEL)` on an `NSDate`.
-    let seconds = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
-        f(until, objc::sel::get("timeIntervalSinceNow"))
-    };
+    let seconds = unsafe { objc::msg_send!(until, objc::sel::get("timeIntervalSinceNow"); f64) };
     seconds.max(0.0)
 }
 
@@ -471,6 +677,36 @@ fn queued_event(mask: u64, dequeue: bool) -> Id {
     // A dequeued event transfers the queue's reference to the current
     // autorelease pool. A peek acquired its own reference above.
     objc::arc::autorelease(event)
+}
+
+/// `-discardEventsMatchingMask:beforeEvent:`: drop the queued events `mask`
+/// takes, up to `before` when it is still queued.
+unsafe extern "C" fn discard_events(_receiver: Id, _sel: Sel, mask: u64, before: Id) {
+    let mut queue = posted_events();
+    let end = queue
+        .iter()
+        .position(|event| *event == before as usize)
+        .unwrap_or(queue.len());
+    let mut index = 0;
+    let mut dropped = Vec::new();
+    queue.retain(|event| {
+        let drop = index < end && event_matches_mask(*event as Id, mask);
+        index += 1;
+        if drop {
+            dropped.push(*event);
+        }
+        !drop
+    });
+    // Released outside the lock: a release can run a guest's `-dealloc`.
+    std::mem::drop(queue);
+    for event in dropped {
+        objc::arc::release(event as Id);
+    }
+}
+
+/// `-accessibilityFocusedWindow`: the key window, which is where the focus is.
+unsafe extern "C" fn accessibility_focused_window(_receiver: Id, _sel: Sel) -> Id {
+    crate::window::key_window()
 }
 
 /// `-nextEventMatchingMask:untilDate:inMode:dequeue:`.
@@ -519,6 +755,8 @@ unsafe extern "C" fn next_event(
     dequeue: u8,
 ) -> Id {
     register_common_modes();
+    // Back for more, so done with the last event it was handed.
+    crate::screen::resume_relative_pointer();
     crate::event::pump(receiver);
     let event = queued_event(mask, dequeue != 0);
     if !event.is_null() {
@@ -539,6 +777,23 @@ unsafe extern "C" fn next_event(
     queued_event(mask, dequeue != 0)
 }
 
+/// The next event `mask` takes, or null after a short wait, for a loop of
+/// AppKit's own that tracks the pointer.
+pub(crate) fn tracking_event(mask: u64) -> Id {
+    register_common_modes();
+    crate::event::pump(shared());
+    let event = queued_event(mask, true);
+    if !event.is_null() {
+        return event;
+    }
+    // SAFETY: on the main thread, called from a guest's event handler.
+    unsafe { service_run_loop(EVENT_TRACKING_MODE, 0.002) };
+    queued_event(mask, true)
+}
+
+/// `NSEventTrackingRunLoopMode`, the mode AppKit tracks the pointer in.
+pub(crate) const EVENT_TRACKING_MODE: &str = "NSEventTrackingRunLoopMode";
+
 /// `-stop:`, which ends the loop above after the current turn.
 unsafe extern "C" fn stop(receiver: Id, _sel: Sel, _sender: Id) {
     // SAFETY: an application.
@@ -546,24 +801,110 @@ unsafe extern "C" fn stop(receiver: Id, _sel: Sel, _sender: Id) {
     corefoundation::runloop::main().stop();
 }
 
+/// `NSApplicationTerminateReply`, what `-applicationShouldTerminate:` answers.
+mod terminate_reply {
+    /// `NSTerminateCancel`: the application keeps running.
+    pub const CANCEL: usize = 0;
+    /// `NSTerminateNow`.
+    pub const NOW: usize = 1;
+    /// `NSTerminateLater`: the answer arrives through
+    /// `-replyToApplicationShouldTerminate:`.
+    pub const LATER: usize = 2;
+}
+
+/// Where a termination request stands, in [`Application::termination`].
+mod termination {
+    /// No `-terminate:` is asking the delegate.
+    pub const IDLE: usize = 0;
+    /// The delegate is deciding; `-replyToApplicationShouldTerminate:` records
+    /// its answer.
+    pub const AWAITING_REPLY: usize = 1;
+    pub const APPROVED: usize = 2;
+    pub const CANCELLED: usize = 3;
+}
+
 /// `-terminate:`.
-///
-/// Apple asks the delegate `applicationShouldTerminate:` first and may be told
-/// to wait. That answer is an enumeration whose "later" arm needs a reply the
-/// program sends back asynchronously, so it is not half-implemented here: the
-/// delegate is asked nothing, and the process ends after the notification. A
-/// program that wanted to veto its own exit gets no chance to, which is worth
-/// saying out loud rather than discovering.
 unsafe extern "C" fn terminate(receiver: Id, _sel: Sel, _sender: Id) {
     // SAFETY: an application.
-    let delegate = unsafe { (*(receiver as *const Application)).delegate };
-    let notification =
-        foundation::notification::make(WILL_TERMINATE, receiver, std::ptr::null_mut());
-    // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
-    unsafe { send_if_implemented(delegate, "applicationWillTerminate:", notification) };
+    if !unsafe { should_terminate(receiver) } {
+        return;
+    }
     foundation::notification::post(WILL_TERMINATE, receiver, std::ptr::null_mut());
     darwin::exit::finalize(0);
     std::process::exit(0);
+}
+
+/// Whether `-terminate:` goes ahead, as the delegate's
+/// `-applicationShouldTerminate:` decides; yes when it does not implement one.
+///
+/// An `NSTerminateLater` answer runs the main loop in `NSModalPanelRunLoopMode`,
+/// where a sheet asking to save changes can still be used, until the program
+/// sends `-replyToApplicationShouldTerminate:`. The reply may also come before the
+/// delegate returns, so it is awaited from the moment the delegate is asked.
+/// A `-terminate:` sent while one is already asking is dropped: the first
+/// request's answer decides.
+///
+/// # Safety
+///
+/// `app` must be an application, on the main thread.
+unsafe fn should_terminate(app: Id) -> bool {
+    // SAFETY: an application. Read through the pointer each time because the
+    // delegate and the loop below reenter `-replyToApplicationShouldTerminate:`.
+    let state = unsafe { &raw mut (*(app as *mut Application)).termination };
+    // SAFETY: as above.
+    if unsafe { *state } != termination::IDLE {
+        return false;
+    }
+    // SAFETY: an application.
+    let delegate = unsafe { (*(app as *const Application)).delegate };
+    let sel = objc::sel::get("applicationShouldTerminate:");
+    // SAFETY: null or a live object this runtime allocated.
+    let Some(method) = unsafe { objc::object::class_of(delegate) }.and_then(|c| c.method(sel))
+    else {
+        return true;
+    };
+    // SAFETY: as above.
+    unsafe { *state = termination::AWAITING_REPLY };
+    // SAFETY: the method is `NSApplicationTerminateReply (id, SEL, NSApplication *)`.
+    let reply = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, Id) -> usize =
+            std::mem::transmute(method.implementation());
+        f(delegate, sel, app)
+    };
+    let proceed = match reply {
+        terminate_reply::CANCEL => false,
+        terminate_reply::NOW => true,
+        terminate_reply::LATER => {
+            loop {
+                // SAFETY: as above.
+                let answer = unsafe { *state };
+                if answer != termination::AWAITING_REPLY {
+                    break answer == termination::APPROVED;
+                }
+                // SAFETY: an application, on the main thread.
+                unsafe { turn(app, MODAL_PANEL_MODE) };
+            }
+        }
+        other => objc::fail!(
+            "-applicationShouldTerminate: answered {other}, not an NSApplicationTerminateReply"
+        ),
+    };
+    // SAFETY: as above.
+    unsafe { *state = termination::IDLE };
+    proceed
+}
+
+/// `-replyToApplicationShouldTerminate:`, the answer an `NSTerminateLater`
+/// promised. Ignored when no `-terminate:` is waiting for one.
+unsafe extern "C" fn reply_to_application_should_terminate(receiver: Id, _sel: Sel, approve: u8) {
+    // SAFETY: an application.
+    let state = unsafe { &mut (*(receiver as *mut Application)).termination };
+    if *state == termination::AWAITING_REPLY {
+        *state = match approve != 0 {
+            true => termination::APPROVED,
+            false => termination::CANCELLED,
+        };
+    }
 }
 
 /// Set by `-[NSWindow close]` and taken by the event pump.
@@ -608,8 +949,7 @@ pub(crate) fn check_last_window_closed() {
         // SAFETY: `-terminate:` is `void (id, SEL, id)`; sent so a subclass's
         // override runs.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(app, objc::sel::get("terminate:"), app);
+            objc::msg_send!(app, objc::sel::get("terminate:"), app => Id; ());
         }
     }
 }
@@ -621,8 +961,66 @@ pub(crate) fn check_last_window_closed() {
 /// window to bring forward.
 unsafe extern "C" fn activate(_receiver: Id, _sel: Sel, _flag: u8) {}
 
-/// `-setActivationPolicy:`, which answers that it succeeded.
-unsafe extern "C" fn set_activation_policy(_receiver: Id, _sel: Sel, _policy: isize) -> u8 {
+/// `NSApplicationActivationPolicy`.
+mod activation_policy {
+    pub const REGULAR: isize = 0;
+    pub const ACCESSORY: isize = 1;
+    pub const PROHIBITED: isize = 2;
+}
+
+/// What `-setActivationPolicy:` was last told, or `UNSET` before then.
+static ACTIVATION_POLICY: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(UNSET_POLICY);
+const UNSET_POLICY: isize = -1;
+
+/// The policy Launch Services starts a bundle with, from its `Info.plist`.
+pub(crate) fn initial_activation_policy() -> isize {
+    use corefoundation::plist::Value;
+    let claims = |key: &str| {
+        foundation::bundle::main()
+            .and_then(|bundle| bundle.info.get(key))
+            .is_some_and(|value| match value {
+                Value::Bool(set) => *set,
+                Value::Integer(set) => *set != 0,
+                Value::String(set) => matches!(set.as_str(), "1" | "YES" | "true"),
+                _ => false,
+            })
+    };
+    match (claims("LSBackgroundOnly"), claims("LSUIElement")) {
+        (true, _) => activation_policy::PROHIBITED,
+        (_, true) => activation_policy::ACCESSORY,
+        _ => activation_policy::REGULAR,
+    }
+}
+
+/// `-activationPolicy`, read back as it was set.
+unsafe extern "C" fn activation_policy_of(_receiver: Id, _sel: Sel) -> isize {
+    match ACTIVATION_POLICY.load(std::sync::atomic::Ordering::Acquire) {
+        UNSET_POLICY => initial_activation_policy(),
+        policy => policy,
+    }
+}
+
+/// The host's presentation for an activation policy, or `None` for one
+/// AppKit does not define.
+pub(crate) fn presence(policy: isize) -> Option<sdl3::video::Presence> {
+    use sdl3::video::Presence;
+    match policy {
+        activation_policy::REGULAR => Some(Presence::Regular),
+        activation_policy::ACCESSORY => Some(Presence::Accessory),
+        activation_policy::PROHIBITED => Some(Presence::Prohibited),
+        _ => None,
+    }
+}
+
+/// `-setActivationPolicy:`, kept so it reads back and passed to the host,
+/// whose Dock is the one it changes.
+unsafe extern "C" fn set_activation_policy(_receiver: Id, _sel: Sel, policy: isize) -> u8 {
+    let Some(presence) = presence(policy) else {
+        return 0;
+    };
+    ACTIVATION_POLICY.store(policy, std::sync::atomic::Ordering::Release);
+    sdl3::video::set_presence(presence);
     1
 }
 
@@ -679,6 +1077,27 @@ unsafe extern "C" fn windows(_receiver: Id, _sel: Sel) -> Id {
     unsafe { corefoundation::api::CFAutorelease(array) as Id }
 }
 
+/// `-orderedWindows`: front to back, and without panels, which Apple leaves
+/// out as not scriptable.
+unsafe extern "C" fn ordered_windows(_receiver: Id, _sel: Sel) -> Id {
+    let panel = objc::class::lookup(c"NSPanel");
+    let objects: Vec<corefoundation::base::CFTypeRef> = crate::window::front_to_back()
+        .into_iter()
+        .filter(|w| {
+            // SAFETY: a live window of this crate's.
+            !panel.is_some_and(|p| unsafe { corefoundation::base::is_kind_of(w.cast(), p) })
+        })
+        .map(|w| w as corefoundation::base::CFTypeRef)
+        .collect();
+    let array = corefoundation::collections::new_array(
+        &objects,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: a fresh array.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
 unsafe extern "C" fn enumerate_windows(_receiver: Id, _sel: Sel, options: u64, block: Id) {
     // SAFETY: `void (^)(NSWindow *, BOOL *)`, as the selector declares.
     let Some(invoke) = (unsafe { crate::animation::invoke(block) }) else {
@@ -708,6 +1127,10 @@ unsafe extern "C" fn enumerate_windows(_receiver: Id, _sel: Sel, options: u64, b
 
 unsafe extern "C" fn key_window(_receiver: Id, _sel: Sel) -> Id {
     crate::window::key_window()
+}
+
+unsafe extern "C" fn main_window(_receiver: Id, _sel: Sel) -> Id {
+    crate::event::main_window()
 }
 
 /// The four settable menus, each kept for the program to read back.
@@ -743,6 +1166,67 @@ unsafe extern "C" fn set_menu_for(receiver: Id, sel: Sel, menu: Id) {
     *slot = objc::arc::retain(menu);
 }
 
+/// The Window menu's item for `window`: the one that orders it front.
+fn windows_item(menu: Id, window: Id) -> Id {
+    crate::menu::item_sending(menu, objc::sel::get("makeKeyAndOrderFront:"), window)
+}
+
+/// `-addWindowsItem:title:filename:`. A window already listed keeps its title,
+/// and a file's name is shown as it is given.
+unsafe extern "C" fn add_windows_item(
+    receiver: Id,
+    _sel: Sel,
+    window: Id,
+    title: Id,
+    _is_filename: u8,
+) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    if menu.is_null() || window.is_null() || !windows_item(menu, window).is_null() {
+        return;
+    }
+    let key = foundation::string::from_str("");
+    let action = objc::sel::get("makeKeyAndOrderFront:");
+    // SAFETY: each selector's own prototype, on a menu and the item it made.
+    unsafe {
+        let add = objc::sel::get("addItemWithTitle:action:keyEquivalent:");
+        let item = objc::msg_send!(menu, add, title => Id, action => Sel, key => Id; Id);
+        objc::msg_send!(item, objc::sel::get("setTarget:"), window => Id; ());
+    }
+    objc::arc::release(key);
+}
+
+/// `-changeWindowsItem:title:filename:`, which lists a window that is not yet.
+unsafe extern "C" fn change_windows_item(
+    receiver: Id,
+    sel: Sel,
+    window: Id,
+    title: Id,
+    is_filename: u8,
+) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    let item = windows_item(menu, window);
+    // SAFETY: a menu item, or the caller's obligations unchanged.
+    unsafe {
+        match item.is_null() {
+            true => add_windows_item(receiver, sel, window, title, is_filename),
+            false => objc::msg_send!(item, objc::sel::get("setTitle:"), title => Id; ()),
+        }
+    }
+}
+
+/// `-removeWindowsItem:`
+unsafe extern "C" fn remove_windows_item(receiver: Id, _sel: Sel, window: Id) {
+    // SAFETY: an application.
+    let menu = unsafe { (*(receiver as *const Application)).windows_menu };
+    let item = windows_item(menu, window);
+    if !item.is_null() {
+        // SAFETY: an item of this menu's.
+        unsafe { objc::msg_send!(menu, objc::sel::get("removeItem:"), item => Id; ()) }
+    }
+}
+
 /// `-postEvent:atStart:`. The queue owns the event until it is dequeued or sent.
 unsafe extern "C" fn post_event(_receiver: Id, _sel: Sel, event: Id, at_start: u8) {
     if event.is_null() {
@@ -767,7 +1251,16 @@ pub(crate) fn enqueue_input(event: Id) {
     if event.is_null() {
         return;
     }
-    posted_events().push_back(objc::arc::retain(event) as usize);
+    let mut queue = posted_events();
+    if let Some(merged) = queue
+        .back()
+        .and_then(|&last| crate::nsevent::coalesced(last as Id, event))
+    {
+        objc::arc::release(queue.pop_back().expect("just seen") as Id);
+        queue.push_back(objc::arc::retain(merged) as usize);
+        return;
+    }
+    queue.push_back(objc::arc::retain(event) as usize);
 }
 
 /// Send every queued event through the application's dynamic `-sendEvent:`.
@@ -801,16 +1294,29 @@ pub(crate) unsafe fn send_event_through(receiver: Id, event: Id) {
     let outer = CURRENT_EVENT.swap(event as usize, Ordering::AcqRel);
     // SAFETY: the caller's obligation; `-sendEvent:` is `void (id, SEL, id)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        f(receiver, objc::sel::get("sendEvent:"), event);
+        objc::msg_send!(receiver, objc::sel::get("sendEvent:"), event => Id; ());
     }
     CURRENT_EVENT.store(outer, Ordering::Release);
 }
 
 /// `-currentEvent`, the event inside `-sendEvent:`, and nil outside it.
-unsafe extern "C" fn current_event(_receiver: Id, _sel: Sel) -> Id {
+unsafe extern "C" fn register_services(_receiver: Id, _sel: Sel, _send: Id, _return: Id) {}
+
+unsafe extern "C" fn reply_to_open_or_print(_receiver: Id, _sel: Sel, _reply: usize) {}
+
+pub(crate) unsafe extern "C" fn current_event(_receiver: Id, _sel: Sel) -> Id {
     CURRENT_EVENT.load(Ordering::Acquire) as Id
 }
+
+/// The events that take a tooltip down: any press or scroll.
+const ENDS_TOOL_TIP: u64 = {
+    use crate::nsevent::kind::*;
+    1 << LEFT_MOUSE_DOWN
+        | 1 << RIGHT_MOUSE_DOWN
+        | 1 << OTHER_MOUSE_DOWN
+        | 1 << KEY_DOWN
+        | 1 << SCROLL_WHEEL
+};
 
 /// `-sendEvent:`, the entry point a subclass overrides and then calls up into.
 ///
@@ -818,6 +1324,9 @@ unsafe extern "C" fn current_event(_receiver: Id, _sel: Sel) -> Id {
 /// `SDL3Application` handles the keyboard in its override and nowhere else,
 /// and `QNSApplication` filters before calling `super`.
 unsafe extern "C" fn send_event(_receiver: Id, _sel: Sel, event: Id) {
+    if ENDS_TOOL_TIP & 1 << crate::nsevent::kind_of(event) != 0 {
+        crate::tooltip::dismiss();
+    }
     crate::event::route_from_application(event);
 }
 
@@ -838,6 +1347,13 @@ unsafe extern "C" fn is_full_keyboard_access_enabled(_receiver: Id, _sel: Sel) -
 
 unsafe extern "C" fn ignored_nullary(_receiver: Id, _sel: Sel) {}
 
+/// `-preventWindowOrdering`: cancels the ordering front that AppKit does
+/// after a mouse-down, which this runtime never does in the first place.
+///
+/// FIXME (ACCURACY): the host window manager raises a clicked window before
+/// the event reaches the program, so a drag source's window still comes forward.
+unsafe extern "C" fn prevent_window_ordering(_receiver: Id, _sel: Sel) {}
+
 /// `-requestUserAttention:`, which bounces the Dock icon.
 ///
 /// There is no Dock. The return value is the request identifier a caller passes
@@ -849,9 +1365,46 @@ unsafe extern "C" fn request_user_attention(_receiver: Id, _sel: Sel, _kind: isi
 
 unsafe extern "C" fn cancel_user_attention_request(_receiver: Id, _sel: Sel, _request: isize) {}
 
-unsafe extern "C" fn modal_window(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: an application.
-    unsafe { (*(receiver as *const Application)).modal_window }
+struct ModalSession {
+    /// Retained until the session ends. Also the session's handle.
+    window: usize,
+    /// The code `-stopModalWithCode:` ended it with.
+    stopped: Option<isize>,
+}
+
+/// Innermost last. Sessions run on the main thread, but any thread may stop one.
+static MODAL_SESSIONS: Mutex<Vec<ModalSession>> = Mutex::new(Vec::new());
+
+fn modal_sessions() -> std::sync::MutexGuard<'static, Vec<ModalSession>> {
+    MODAL_SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The modal window of the innermost session, or nil outside one.
+fn innermost_modal_window() -> Id {
+    modal_sessions()
+        .last()
+        .map_or(std::ptr::null_mut(), |session| session.window as Id)
+}
+
+/// Whether a modal session or an attached sheet keeps the user from `window`.
+pub(crate) fn blocked_by_modal(window: Id) -> bool {
+    if window.is_null() {
+        return false;
+    }
+    if crate::sheet::has_sheet(window) {
+        return true;
+    }
+    let modal = innermost_modal_window();
+    if modal.is_null() || crate::event::answers(window, "worksWhenModal") {
+        return false;
+    }
+    // A sheet on the modal window is part of its session.
+    !std::iter::successors(Some(window), |window| crate::sheet::parent_of(*window))
+        .any(|window| window == modal)
+}
+
+unsafe extern "C" fn modal_window(_receiver: Id, _sel: Sel) -> Id {
+    innermost_modal_window()
 }
 
 /// `-_isRunningModal`, private but sent by Gecko: whether a modal session is
@@ -875,22 +1428,22 @@ mod modal_response {
 /// three calls that take one only ever ask which window it is about. A caller
 /// drives the loop itself with `-runModalSession:`, which is the shape that works
 /// without a nested event loop of AppKit's own.
-unsafe extern "C" fn begin_modal_session(receiver: Id, _sel: Sel, window: Id) -> Id {
-    // SAFETY: an application.
-    let app = unsafe { &mut *(receiver as *mut Application) };
-    app.modal_window = objc::arc::retain(window);
-    app.modal_depth += 1;
+unsafe extern "C" fn begin_modal_session(_receiver: Id, _sel: Sel, window: Id) -> Id {
+    let session = ModalSession {
+        window: objc::arc::retain(window) as usize,
+        stopped: None,
+    };
+    modal_sessions().push(session);
     // Beginning a session is what puts the window on screen: Qt shows an
     // application-modal dialog with this call alone and never orders it front.
     if !window.is_null() {
         // SAFETY: `-makeKeyAndOrderFront:` is `void (id, SEL, id)`, sent so a
         // window subclass's override runs.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(
+            objc::msg_send!(
                 window,
                 objc::sel::get("makeKeyAndOrderFront:"),
-                std::ptr::null_mut(),
+                std::ptr::null_mut() => Id; ()
             );
         }
     }
@@ -903,27 +1456,33 @@ unsafe extern "C" fn begin_modal_session(receiver: Id, _sel: Sel, window: Id) ->
 /// events, the main queue and the run loop's timers and sources, which a toolkit
 /// spinning this call depends on - and answers `NSModalResponseContinue` while
 /// the session is still open, so the caller loops; `-stopModal` closes it and the
-/// next turn answers `NSModalResponseStop`. Answering `Stop` straight away would
-/// make every modal dialog close before it was drawn, and answering `Continue`
-/// for ever would make one that never closes.
-unsafe extern "C" fn run_modal_session(receiver: Id, _sel: Sel, _session: Id) -> isize {
+/// next turn answers `NSModalResponseStop`, or `-stopModalWithCode:`'s code.
+/// Answering `Stop` straight away would make every modal dialog close before it
+/// was drawn, and answering `Continue` for ever would make one that never closes.
+unsafe extern "C" fn run_modal_session(receiver: Id, _sel: Sel, session: Id) -> isize {
     // SAFETY: an application.
     unsafe { turn(receiver, MODAL_PANEL_MODE) };
-    // SAFETY: an application.
-    let app = unsafe { &*(receiver as *const Application) };
-    match app.modal_depth > 0 {
-        true => modal_response::CONTINUE,
-        false => modal_response::STOP,
+    let sessions = modal_sessions();
+    match sessions
+        .iter()
+        .rfind(|open| open.window == session as usize)
+    {
+        Some(open) => open.stopped.unwrap_or(modal_response::CONTINUE),
+        None => modal_response::STOP,
     }
 }
 
-unsafe extern "C" fn end_modal_session(receiver: Id, _sel: Sel, _session: Id) {
-    // SAFETY: an application.
-    let app = unsafe { &mut *(receiver as *mut Application) };
-    app.modal_depth = app.modal_depth.saturating_sub(1);
-    if app.modal_depth == 0 {
-        objc::arc::release(app.modal_window);
-        app.modal_window = std::ptr::null_mut();
+unsafe extern "C" fn end_modal_session(_receiver: Id, _sel: Sel, session: Id) {
+    let ended = {
+        let mut sessions = modal_sessions();
+        let at = sessions
+            .iter()
+            .rposition(|open| open.window == session as usize);
+        at.map(|at| sessions.remove(at))
+    };
+    // Unlocked: the last release runs the window's `-dealloc`.
+    if let Some(ended) = ended {
+        objc::arc::release(ended.window as Id);
     }
 }
 
@@ -933,11 +1492,10 @@ unsafe extern "C" fn stop_modal(receiver: Id, sel: Sel) {
     unsafe { stop_modal_with_code(receiver, sel, modal_response::STOP) };
 }
 
-unsafe extern "C" fn stop_modal_with_code(receiver: Id, _sel: Sel, code: isize) {
-    // SAFETY: an application.
-    let app = unsafe { &mut *(receiver as *mut Application) };
-    app.modal_depth = app.modal_depth.saturating_sub(1);
-    app.modal_code = code;
+unsafe extern "C" fn stop_modal_with_code(_receiver: Id, _sel: Sel, code: isize) {
+    if let Some(session) = modal_sessions().last_mut() {
+        session.stopped = Some(code);
+    }
 }
 
 /// `-runModalForWindow:`, the blocking form.
@@ -950,44 +1508,32 @@ unsafe extern "C" fn stop_modal_with_code(receiver: Id, _sel: Sel, code: isize) 
 unsafe extern "C" fn run_modal_for_window(receiver: Id, sel: Sel, window: Id) -> isize {
     // SAFETY: an application and a window of this crate's.
     unsafe { begin_modal_session(receiver, sel, window) };
-    loop {
+    let response = loop {
         // SAFETY: as above; the session handle is the window.
         let response = unsafe { run_modal_session(receiver, sel, window) };
         if response != modal_response::CONTINUE {
-            break;
+            break response;
         }
-    }
+    };
     unsafe { end_modal_session(receiver, sel, window) };
-    // SAFETY: an application.
-    unsafe { (*(receiver as *const Application)).modal_code }
+    response
 }
 
-/// Send `selector` to `target` if it has one, and do nothing if it does not.
-///
-/// An *optional* protocol method, which `applicationDidFinishLaunching:` is - so
-/// a delegate that does not implement one is a program making a choice, not a
-/// program that is broken. Everything else in this tree that cannot find a
-/// method reports it; this is the one place where not finding it is the answer.
-///
-/// # Safety
-///
-/// `target` must be null or live, and `selector` must name a method taking one
-/// object and returning nothing.
-unsafe fn send_if_implemented(target: Id, selector: &str, argument: Id) {
-    if target.is_null() {
-        return;
-    }
-    let sel = objc::sel::get(selector);
-    let Some(method) = (unsafe { objc::object::class_of(target) }).and_then(|c| c.method(sel))
-    else {
-        return;
-    };
-    let f: unsafe extern "C" fn(Id, Sel, Id) = unsafe {
-        std::mem::transmute::<*const c_void, unsafe extern "C" fn(Id, Sel, Id)>(
-            method.implementation(),
+/// `BOOL NSApplicationLoad(void)`: makes sure `NSApp` exists - the program's
+/// own, if it made one - so Cocoa can be used from code that did not start
+/// with `NSApplicationMain`.
+#[expect(non_snake_case, reason = "the C spelling is the interface")]
+pub unsafe extern "C" fn NSApplicationLoad() -> u8 {
+    crate::bootstrap();
+    let class = objc::class::lookup(c"NSApplication").expect("declared during bootstrap");
+    // SAFETY: `+sharedApplication` is `id (Class, SEL)`, installed on this class.
+    let app = unsafe {
+        shared_application(
+            objc::class::ptr(class) as Id,
+            objc::sel::get("sharedApplication"),
         )
     };
-    unsafe { f(target, sel, argument) };
+    u8::from(!app.is_null())
 }
 
 /// `int NSApplicationMain(int argc, const char *argv[])`.
@@ -1072,6 +1618,18 @@ unsafe extern "C" fn effective_appearance(receiver: Id, sel: Sel) -> Id {
     crate::appearance::for_program()
 }
 
+/// `NSUserInterfaceLayoutDirectionLeftToRight`.
+const LEFT_TO_RIGHT: isize = 0;
+
+/// `-[NSApplication userInterfaceLayoutDirection]`, and the window title bar's.
+///
+/// FIXME (ACCURACY): Apple answers from the app's localization's script, so
+/// a right-to-left localization would answer right to left; nothing here
+/// lays out right to left.
+pub(crate) unsafe extern "C" fn layout_direction(_receiver: Id, _sel: Sel) -> isize {
+    LEFT_TO_RIGHT
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSApplication").expect("declared before its methods");
     class_methods!(class, {
@@ -1090,36 +1648,58 @@ pub(crate) fn install() {
         "isActive" => is_active, c"c16@0:8";
         "isFullKeyboardAccessEnabled" => is_full_keyboard_access_enabled, c"c16@0:8";
         "effectiveAppearance" => effective_appearance, c"@16@0:8";
+        "userInterfaceLayoutDirection" => layout_direction, c"q16@0:8";
         "finishLaunching" => finish_launching, c"v16@0:8";
         "run" => run, c"v16@0:8";
         "stop:" => stop, c"v24@0:8@16";
         "terminate:" => terminate, c"v24@0:8@16";
+        "replyToApplicationShouldTerminate:" => reply_to_application_should_terminate, c"v20@0:8c16";
         "activateIgnoringOtherApps:" => activate, c"v20@0:8c16";
         "setActivationPolicy:" => set_activation_policy, c"c24@0:8q16";
+        "activationPolicy" => activation_policy_of, c"q16@0:8";
         "currentSystemPresentationOptions" => presentation_options, c"Q16@0:8";
         "presentationOptions" => presentation_options, c"Q16@0:8";
         "setPresentationOptions:" => set_presentation_options, c"v24@0:8Q16";
         "nextEventMatchingMask:untilDate:inMode:dequeue:" => next_event, c"@48@0:8Q16@24@32B40";
+        "discardEventsMatchingMask:beforeEvent:" => discard_events, c"v32@0:8Q16@24";
+        "accessibilityFocusedWindow" => accessibility_focused_window, c"@16@0:8";
+        // Another program is brought forward by the host's own rules.
+        "yieldActivationToApplicationWithBundleIdentifier:" => ignored_sender, c"v24@0:8@16";
+        // Nothing here relaunches a program at login.
+        "disableRelaunchOnLogin" => ignored_nullary, c"v16@0:8";
+        "enableRelaunchOnLogin" => ignored_nullary, c"v16@0:8";
         "windows" => windows, c"@16@0:8";
+        "orderedWindows" => ordered_windows, c"@16@0:8";
         "enumerateWindowsWithOptions:usingBlock:" => enumerate_windows, c"v32@0:8Q16@?24";
         "windowWithWindowNumber:" => window_with_window_number, c"@24@0:8q16";
         "keyWindow" => key_window, c"@16@0:8";
-        "mainWindow" => key_window, c"@16@0:8";
+        "mainWindow" => main_window, c"@16@0:8";
         "servicesMenu" => menu_for, c"@16@0:8";
         "setServicesMenu:" => set_menu_for, c"v24@0:8@16";
         "windowsMenu" => menu_for, c"@16@0:8";
         "setWindowsMenu:" => set_menu_for, c"v24@0:8@16";
+        "addWindowsItem:title:filename:" => add_windows_item, c"v36@0:8@16@24c32";
+        "changeWindowsItem:title:filename:" => change_windows_item, c"v36@0:8@16@24c32";
+        "removeWindowsItem:" => remove_windows_item, c"v24@0:8@16";
         "helpMenu" => menu_for, c"@16@0:8";
         "setHelpMenu:" => set_menu_for, c"v24@0:8@16";
         "dockMenu" => menu_for, c"@16@0:8";
         "setDockMenu:" => set_menu_for, c"v24@0:8@16";
         "postEvent:atStart:" => post_event, c"v28@0:8@16B24";
         "currentEvent" => current_event, c"@16@0:8";
+        // Documents opened by command-line arguments, not an Apple Event, so
+        // there is no reply to send.
+        "replyToOpenOrPrint:" => reply_to_open_or_print, c"v24@0:8Q16";
+        // There is no Services menu to offer types to.
+        "registerServicesMenuSendTypes:returnTypes:" => register_services, c"v32@0:8@16@24";
         "sendEvent:" => send_event, c"v24@0:8@16";
         // Private: the window server's hit-testing cache, which this runtime
         // has none of. Gecko drops a hidden popup from it.
         "_removeWindowFromCache:" => ignored_sender, c"v24@0:8@16";
         // Private but SDL 1.2's SDLMain calls it for the application menu.
+        // FIXME (ACCURACY): the Help menu has no search field yet.
+        "registerUserInterfaceItemSearchHandler:" => ignored_sender, c"v24@0:8@16";
+        "unregisterUserInterfaceItemSearchHandler:" => ignored_sender, c"v24@0:8@16";
         "setAppleMenu:" => ignored_sender, c"v24@0:8@16";
         "hide:" => ignored_sender, c"v24@0:8@16";
         "hideOtherApplications:" => ignored_sender, c"v24@0:8@16";
@@ -1130,6 +1710,7 @@ pub(crate) fn install() {
         "orderFrontStandardAboutPanelWithOptions:" => crate::about::order_front_with_options, c"v24@0:8@16";
         "unhideWithoutActivation" => ignored_nullary, c"v16@0:8";
         "updateWindows" => ignored_nullary, c"v16@0:8";
+        "preventWindowOrdering" => prevent_window_ordering, c"v16@0:8";
         "requestUserAttention:" => request_user_attention, c"q24@0:8q16";
         "cancelUserAttentionRequest:" => cancel_user_attention_request, c"v24@0:8q16";
         "modalWindow" => modal_window, c"@16@0:8";
@@ -1142,7 +1723,8 @@ pub(crate) fn install() {
         "stopModal" => stop_modal, c"v16@0:8";
         "stopModalWithCode:" => stop_modal_with_code, c"v24@0:8q16";
         "occlusionState" => crate::window::visible_occlusion, c"Q16@0:8";
-        "endSheet:" => ignored_sender, c"v24@0:8@16";
+        "endSheet:" => crate::sheet::application_end_sheet, c"v24@0:8@16";
+        "endSheet:returnCode:" => crate::sheet::application_end_sheet_with_code, c"v32@0:8@16q24";
         "abortModal" => stop_modal, c"v16@0:8";
     });
 }
@@ -1150,6 +1732,73 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn new_window() -> Id {
+        crate::bootstrap();
+        objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0)
+    }
+
+    #[test]
+    fn a_nested_modal_session_ends_back_into_the_outer_one() {
+        // Sessions are the whole process's, and block other tests' windows.
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        const CODE: isize = 7;
+        let (outer, inner) = (new_window(), new_window());
+        let app = objc::object::create_instance(objc::class::lookup(c"NSApplication").unwrap(), 0);
+        let sel = objc::sel::get("runModalSession:");
+        // SAFETY: an application and windows this test made.
+        unsafe {
+            begin_modal_session(app, sel, outer);
+            begin_modal_session(app, sel, inner);
+            stop_modal_with_code(app, sel, CODE);
+            assert_eq!(run_modal_session(app, sel, inner), CODE);
+            end_modal_session(app, sel, inner);
+            assert_eq!(modal_window(app, sel), outer);
+            assert_eq!(run_modal_session(app, sel, outer), modal_response::CONTINUE);
+            end_modal_session(app, sel, outer);
+            assert!(modal_window(app, sel).is_null());
+        }
+    }
+
+    #[test]
+    fn a_modal_session_can_be_stopped_from_another_thread() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        let window = new_window();
+        let app = objc::object::create_instance(objc::class::lookup(c"NSApplication").unwrap(), 0);
+        let sel = objc::sel::get("runModalSession:");
+        // SAFETY: an application and a window this test made.
+        unsafe {
+            begin_modal_session(app, sel, window);
+            let address = app as usize;
+            std::thread::spawn(move || stop_modal(address as Id, objc::sel::get("abortModal")))
+                .join()
+                .unwrap();
+            assert_eq!(run_modal_session(app, sel, window), modal_response::STOP);
+            end_modal_session(app, sel, window);
+        }
+    }
+
+    #[test]
+    fn a_modal_session_blocks_windows_that_do_not_work_when_modal() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        let (main, modal) = (new_window(), new_window());
+        let (app, sel) = (std::ptr::null_mut(), objc::sel::get("modalWindow"));
+        // SAFETY: live windows; `-setWorksWhenModal:` is `void (id, SEL, BOOL)`.
+        unsafe {
+            begin_modal_session(app, sel, modal);
+            assert!(blocked_by_modal(main));
+            assert!(!blocked_by_modal(modal));
+            objc::msg_send!(main, objc::sel::get("setWorksWhenModal:"), 1 => u8; ());
+            assert!(!blocked_by_modal(main));
+            end_modal_session(app, sel, modal);
+        }
+    }
 
     /// No window has the number zero or a number nothing was given, and
     /// asking for one is nil rather than the first window.
@@ -1191,6 +1840,137 @@ mod tests {
         objc::arc::release(first);
         objc::arc::release(second);
         objc::arc::release(app);
+    }
+
+    /// A delegate of a class `name` whose `-applicationShouldTerminate:` is `imp`,
+    /// set on a fresh application.
+    fn application_with_termination_delegate(name: &std::ffi::CStr, imp: *const c_void) -> Id {
+        crate::bootstrap();
+        let class = corefoundation::base::register(
+            name,
+            objc::class::lookup(c"NSObject"),
+            size_of::<usize>(),
+            false,
+        );
+        class.add_method(
+            objc::sel::get("applicationShouldTerminate:"),
+            imp,
+            c"Q24@0:8@16",
+        );
+        let delegate = objc::object::create_instance(class, 0);
+        let app = objc::object::create_instance(
+            objc::class::lookup(c"NSApplication").expect("NSApplication"),
+            0,
+        );
+        // SAFETY: an application this test made.
+        unsafe { set_delegate(app, objc::sel::get("setDelegate:"), delegate) };
+        app
+    }
+
+    /// `NSTerminateCancel` is how a program keeps its unsaved work: `-terminate:`
+    /// returns and the process carries on.
+    #[test]
+    fn a_cancelled_termination_returns_without_exiting() {
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn cancel(_receiver: Id, _sel: Sel, _app: Id) -> usize {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            terminate_reply::CANCEL
+        }
+        let app = application_with_termination_delegate(
+            c"RosemaryTestCancellingTerminationDelegate",
+            cancel as *const c_void,
+        );
+        // SAFETY: `-terminate:` is `void (id, SEL, id)` and `app` is an application.
+        unsafe { terminate(app, objc::sel::get("terminate:"), std::ptr::null_mut()) };
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    }
+
+    /// `NSTerminateNow` ends the process, with status zero.
+    #[test]
+    fn an_approved_termination_exits_the_process() {
+        // Forked from a single-threaded process so the child cannot inherit a
+        // lock another libtest thread held.
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        const TERMINATE_RETURNED: i32 = 3;
+        unsafe extern "C" fn now(_receiver: Id, _sel: Sel, _app: Id) -> usize {
+            terminate_reply::NOW
+        }
+        let app = application_with_termination_delegate(
+            c"RosemaryTestApprovingTerminationDelegate",
+            now as *const c_void,
+        );
+        // SAFETY: the child only terminates or exits.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: as in the test above.
+            unsafe { terminate(app, objc::sel::get("terminate:"), std::ptr::null_mut()) };
+            // SAFETY: leaves the child without running the harness's handlers.
+            unsafe { libc::_exit(TERMINATE_RETURNED) };
+        }
+        let mut status = 0;
+        // SAFETY: a local for the status.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status),
+            "the child did not exit: {status:#x}"
+        );
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    /// `NSTerminateLater` runs the loop in `NSModalPanelRunLoopMode` until
+    /// `-replyToApplicationShouldTerminate:`, whose answer decides.
+    #[test]
+    fn a_later_termination_waits_in_the_modal_panel_mode_for_its_reply() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
+        static APP: AtomicUsize = AtomicUsize::new(0);
+        static SOURCE: std::sync::OnceLock<std::sync::Arc<corefoundation::runloop::Source>> =
+            std::sync::OnceLock::new();
+        unsafe extern "C" fn later(_receiver: Id, _sel: Sel, _app: Id) -> usize {
+            SOURCE.get().expect("the reply source").signal();
+            terminate_reply::LATER
+        }
+        unsafe extern "C" fn reply_no(_info: *mut c_void) {
+            let app = APP.load(Ordering::SeqCst) as Id;
+            let sel = objc::sel::get("replyToApplicationShouldTerminate:");
+            // SAFETY: `app` is the test's application.
+            unsafe { reply_to_application_should_terminate(app, sel, 0) };
+        }
+        let app = application_with_termination_delegate(
+            c"RosemaryTestDeferringTerminationDelegate",
+            later as *const c_void,
+        );
+        APP.store(app as usize, Ordering::SeqCst);
+        let source = SOURCE.get_or_init(|| corefoundation::runloop::new_source(Some(reply_no), 0));
+        corefoundation::runloop::main().add_source(source, MODAL_PANEL_MODE);
+
+        // SAFETY: an application, on this test's main thread.
+        assert!(!unsafe { should_terminate(app) });
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { (*(app as *const Application)).termination },
+            termination::IDLE
+        );
+    }
+
+    /// A reply sent before the delegate returns `NSTerminateLater` is not lost.
+    #[test]
+    fn a_reply_before_the_later_answer_decides_the_termination() {
+        unsafe extern "C" fn reply_then_later(_receiver: Id, _sel: Sel, app: Id) -> usize {
+            let sel = objc::sel::get("replyToApplicationShouldTerminate:");
+            // SAFETY: `app` is the application asking.
+            unsafe { reply_to_application_should_terminate(app, sel, 1) };
+            terminate_reply::LATER
+        }
+        let app = application_with_termination_delegate(
+            c"RosemaryTestEagerTerminationDelegate",
+            reply_then_later as *const c_void,
+        );
+        // SAFETY: an application; the reply is already in, so no loop turns.
+        assert!(unsafe { should_terminate(app) });
     }
 
     /// Tests below temporarily replace the process-wide guest argv.
@@ -1285,12 +2065,8 @@ mod tests {
         unsafe extern "C" fn open_urls(_receiver: Id, _sel: Sel, _app: Id, urls: Id) {
             // SAFETY: an `NSArray` of `NSURL`, which is what is sent.
             let first = unsafe {
-                let f: unsafe extern "C" fn(Id, Sel) -> Id =
-                    std::mem::transmute(objc::msg::entry());
-                f(
-                    f(urls, objc::sel::get("firstObject")),
-                    objc::sel::get("absoluteString"),
-                )
+                let url = objc::msg_send!(urls, objc::sel::get("firstObject"); Id);
+                objc::msg_send!(url, objc::sel::get("absoluteString"); Id)
             };
             // SAFETY: an `NSString` the URL answered with.
             let bytes = unsafe { foundation::string::bytes(first) };
@@ -1343,6 +2119,42 @@ mod tests {
             *SEEN.lock().expect("no panic"),
             ["will", "example-player://experiences/start?id=1", "did"]
         );
+    }
+
+    /// Chromium posts this notification rather than sending `-terminate:`.
+    #[test]
+    fn a_delegate_hears_a_notification_the_program_posts() {
+        crate::bootstrap();
+        static HEARD: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+        unsafe extern "C" fn will_terminate(_receiver: Id, _sel: Sel, _notification: Id) {
+            *HEARD.lock().expect("no panic") += 1;
+        }
+        let class = corefoundation::base::register(
+            c"RosemaryTestTerminateDelegate",
+            objc::class::lookup(c"NSObject"),
+            size_of::<usize>(),
+            false,
+        );
+        class.add_method(
+            objc::sel::get("applicationWillTerminate:"),
+            will_terminate as *const c_void,
+            c"v24@0:8@16",
+        );
+        let delegate = objc::object::create_instance(class, 0);
+        let app = objc::object::create_instance(
+            objc::class::lookup(c"NSApplication").expect("NSApplication"),
+            INSTANCE_SIZE,
+        );
+        let sel = objc::sel::get("setDelegate:");
+        // SAFETY: an application and a delegate this test made.
+        unsafe { set_delegate(app, sel, delegate) };
+        foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+        assert_eq!(*HEARD.lock().expect("no panic"), 1);
+        // SAFETY: as above.
+        unsafe { set_delegate(app, sel, std::ptr::null_mut()) };
+        foundation::notification::post(WILL_TERMINATE, app, std::ptr::null_mut());
+        assert_eq!(*HEARD.lock().expect("no panic"), 1);
+        objc::arc::release(delegate);
     }
 
     #[test]
@@ -1411,6 +2223,9 @@ mod tests {
     /// `-run` turns the run loop, and `-stop:` ends it.
     #[test]
     fn run_services_the_run_loop_until_it_is_stopped() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
         crate::bootstrap();
         static FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static APP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1449,12 +2264,24 @@ mod tests {
 
     #[test]
     fn what_a_turn_autoreleases_is_released_when_it_ends() {
+        if !sdl3::isolated::run_here() {
+            return;
+        }
         crate::bootstrap();
         static OBJECT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        thread_local! {
+            static PERFORMED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        }
 
+        // The main loop is shared with every other test in the process, so
+        // another test's turn may service the source; only this one counts.
         unsafe extern "C" fn perform(_info: *mut std::ffi::c_void) {
+            if PERFORMED.get().is_none() {
+                return;
+            }
             let object = OBJECT.load(std::sync::atomic::Ordering::SeqCst) as Id;
             objc::arc::autorelease(objc::arc::retain(object));
+            PERFORMED.set(Some(true));
         }
 
         let app = objc::object::create_instance(
@@ -1467,14 +2294,23 @@ mod tests {
         let source = corefoundation::runloop::new_source(Some(perform), 0);
         let loop_ = corefoundation::runloop::main();
         loop_.add_source(&source, corefoundation::runloop::DEFAULT_MODE);
-        source.signal();
+        PERFORMED.set(Some(false));
 
         let outer = objc::arc::pool_push();
-        // SAFETY: `app` is an application.
-        unsafe { turn(app, corefoundation::runloop::DEFAULT_MODE) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while PERFORMED.get() != Some(true) && std::time::Instant::now() < deadline {
+            source.signal();
+            // SAFETY: `app` is an application.
+            unsafe { turn(app, corefoundation::runloop::DEFAULT_MODE) };
+        }
+        assert_eq!(PERFORMED.get(), Some(true), "the source never fired here");
         assert_eq!(objc::arc::retain_count(object), 1);
         objc::arc::pool_pop(outer);
         loop_.remove_source(&source, corefoundation::runloop::DEFAULT_MODE);
         objc::arc::release(object);
     }
 }
+
+/// `void NSBeep(void)`: the alert sound. There is no system sound to play.
+#[allow(non_snake_case)]
+pub extern "C" fn NSBeep() {}

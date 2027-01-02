@@ -47,8 +47,20 @@ mod other {
     }
 }
 
+/// A module whose functions are C declarations rather than export rows.
+mod declared {
+    use super::one;
+    use crate::decl::UInt;
+
+    crate::c_functions! {
+        "Declared/Declared.h" {
+            fn declared_one() -> UInt = one;
+        }
+    }
+}
+
 mod group {
-    crate::group! { super::leaf, super::other }
+    crate::group! { super::leaf, super::other, super::declared }
 }
 
 #[test]
@@ -204,6 +216,15 @@ fn a_published_address_is_the_one_symbol_answers() {
 }
 
 #[test]
+fn a_declaration_is_its_own_export_row() {
+    let mut out = Recording::default();
+    declared::provide(&mut out);
+    let address = declared::symbol("declared_one").expect("answered by name");
+    assert_eq!(out.functions, [("_declared_one".into(), address)]);
+    assert_eq!(declared::names(), ["declared_one"]);
+}
+
+#[test]
 fn a_module_row_answers_the_same_as_the_module() {
     let row: Module = leaf::MODULE;
     assert!(row.path.ends_with("leaf"), "{}", row.path);
@@ -213,4 +234,68 @@ fn a_module_row_answers_the_same_as_the_module() {
     // A group is a row too, which is what lets one nest inside another.
     let nested: Module = group::MODULE;
     assert_eq!((nested.symbol)("other_one"), other::symbol("other_one"));
+}
+
+mod spanning {
+    use super::{one, two};
+
+    pub const FIRST: &str = "/usr/lib/libfirst.dylib";
+    pub const SECOND: &str = "/usr/lib/libsecond.dylib";
+
+    crate::exports! {
+        functions in FIRST {
+            "spanning_one" => one,
+        }
+        functions in SECOND {
+            "spanning_two" | "spanning_two_np" => two,
+        }
+        functions {
+            "spanning_unattributed" => one,
+        }
+        constants in SECOND {
+            "spanning_constant" => 0x3000,
+        }
+        groups { super::leaf }
+    }
+}
+
+/// Only its `library` is under test.
+#[allow(dead_code)]
+mod declared_in {
+    use super::one;
+    use crate::decl::UInt;
+
+    pub const LIBRARY: &str = "/usr/lib/libdeclared.dylib";
+
+    crate::c_functions! {
+        in LIBRARY;
+        "Declared/Declared.h" {
+            fn declared_in_one() -> UInt = one;
+        }
+    }
+}
+
+#[test]
+fn declared_functions_record_their_library() {
+    assert_eq!(
+        declared_in::library("declared_in_one"),
+        Some(declared_in::LIBRARY)
+    );
+    assert_eq!(declared_in::library("declared_one"), None);
+    assert_eq!(declared::library("declared_one"), None);
+}
+
+#[test]
+fn each_block_records_the_library_its_names_live_in() {
+    use spanning::{FIRST, SECOND};
+    assert_eq!(spanning::library("spanning_one"), Some(FIRST));
+    assert_eq!(spanning::library("spanning_two_np"), Some(SECOND));
+    assert_eq!(spanning::library("spanning_constant"), Some(SECOND));
+    assert_eq!(spanning::library("spanning_unattributed"), None);
+    assert_eq!(spanning::library("leaf_one"), None);
+    assert_eq!(
+        spanning::symbol("spanning_two"),
+        spanning::symbol("spanning_two_np")
+    );
+    assert!(spanning::names().contains(&"leaf_one"));
 }

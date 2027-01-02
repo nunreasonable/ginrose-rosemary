@@ -1,19 +1,19 @@
 use std::sync::atomic::AtomicU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Scope {
+pub enum Scope {
     Private,
     Shared,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WakeCount {
+pub enum WakeCount {
     One,
     All,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WaitError {
+pub enum WaitError {
     Interrupted,
     TimedOut,
     Changed,
@@ -48,7 +48,7 @@ fn classify(error: i32) -> WaitError {
 /// # Safety
 ///
 /// `word` must remain at a stable, naturally aligned address for the call.
-pub(crate) unsafe fn wait_u32(
+pub unsafe fn wait_u32(
     word: &AtomicU32,
     expected: u32,
     timeout_ns: Option<u64>,
@@ -57,6 +57,26 @@ pub(crate) unsafe fn wait_u32(
     crate::idle::reached(crate::idle::Idle::Wait);
     // SAFETY: the caller's guarantee, passed on.
     unsafe { park_u32(word, expected, timeout_ns, scope) }
+}
+
+/// How many threads of this process are parked on a private word, by a hash of
+/// its address.
+///
+/// Most wakes find nobody waiting, and a futex wake that does is still a system
+/// call. Words that share a slot only cost each other the shortcut, as does a
+/// count left behind by a wait its thread never returned from.
+#[cfg(target_os = "linux")]
+static PARKED: [AtomicU32; PARKED_SLOTS] = [const { AtomicU32::new(0) }; PARKED_SLOTS];
+
+#[cfg(target_os = "linux")]
+const PARKED_SLOTS: usize = 1024;
+
+#[cfg(target_os = "linux")]
+fn parked_on(word: &AtomicU32) -> &'static AtomicU32 {
+    /// 2^64 over the golden ratio, which spreads neighbouring words apart.
+    const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+    let hash = (word.as_ptr() as u64 >> 2).wrapping_mul(SPREAD);
+    &PARKED[(hash >> (u64::BITS - PARKED_SLOTS.ilog2())) as usize]
 }
 
 /// # Safety
@@ -70,6 +90,7 @@ unsafe fn park_u32(
     scope: Scope,
 ) -> Result<(), WaitError> {
     use rustix::thread::futex::{self, Flags, Timespec};
+    use std::sync::atomic::Ordering;
 
     let timeout = timeout_ns.map(|nanoseconds| Timespec {
         tv_sec: (nanoseconds / 1_000_000_000).min(i64::MAX as u64) as i64,
@@ -79,8 +100,19 @@ unsafe fn park_u32(
         Scope::Private => Flags::PRIVATE,
         Scope::Shared => Flags::empty(),
     };
-    futex::wait(word, flags, expected, timeout.as_ref())
-        .map_err(|error| classify(error.raw_os_error()))
+    // Counted before the kernel compares the word; see `wake_u32`.
+    let parked = (scope == Scope::Private).then(|| parked_on(word));
+    if let Some(parked) = parked {
+        parked.fetch_add(1, Ordering::SeqCst);
+    }
+    let result = {
+        let _host = crate::syscall::ScopedHostSyscallContext::new();
+        futex::wait(word, flags, expected, timeout.as_ref())
+    };
+    if let Some(parked) = parked {
+        parked.fetch_sub(1, Ordering::Release);
+    }
+    result.map_err(|error| classify(error.raw_os_error()))
 }
 
 /// Wake up to `count` threads sleeping on `word`.
@@ -89,13 +121,19 @@ unsafe fn park_u32(
 ///
 /// `word` must remain at a stable, naturally aligned address for the call.
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn wake_u32(
-    word: &AtomicU32,
-    count: WakeCount,
-    scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Result<usize, i32> {
     use rustix::thread::futex::{self, Flags};
+    use std::sync::atomic::{Ordering, fence};
 
+    // The caller changed the word first, and the fence keeps that ahead of this
+    // read: either a parking thread is counted here, or the kernel shows it the
+    // new value and it does not sleep. Other processes' waiters are not counted.
+    if scope == Scope::Private {
+        fence(Ordering::SeqCst);
+        if parked_on(word).load(Ordering::Relaxed) == 0 {
+            return Ok(0);
+        }
+    }
     let flags = match scope {
         Scope::Private => Flags::PRIVATE,
         Scope::Shared => Flags::empty(),
@@ -104,6 +142,7 @@ pub(crate) unsafe fn wake_u32(
         WakeCount::One => 1,
         WakeCount::All => i32::MAX as u32,
     };
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
     futex::wake(word, flags, count)
         .map(|woken| woken as usize)
         .map_err(|error| error.raw_os_error())
@@ -163,11 +202,7 @@ unsafe fn park_u32(
 ///
 /// As the Linux form above.
 #[cfg(target_os = "macos")]
-pub(crate) unsafe fn wake_u32(
-    word: &AtomicU32,
-    count: WakeCount,
-    scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Result<usize, i32> {
     let mut operation = ulock_operation(scope) | ulock::NO_ERRNO;
     if count == WakeCount::All {
         operation |= ulock::WAKE_ALL;
@@ -260,11 +295,7 @@ unsafe fn park_u32(
 ///
 /// As the Linux form above.
 #[cfg(target_os = "freebsd")]
-pub(crate) unsafe fn wake_u32(
-    word: &AtomicU32,
-    count: WakeCount,
-    scope: Scope,
-) -> Result<usize, i32> {
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, scope: Scope) -> Result<usize, i32> {
     let operation = match scope {
         Scope::Private => libc::UMTX_OP_WAKE_PRIVATE,
         Scope::Shared => libc::UMTX_OP_WAKE,
@@ -291,6 +322,32 @@ pub(crate) unsafe fn wake_u32(
     }
 }
 
+/// # Safety
+///
+/// As the Linux form above.
+#[cfg(windows)]
+unsafe fn park_u32(
+    word: &AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+    scope: Scope,
+) -> Result<(), WaitError> {
+    let timeout = timeout_ns.map(std::time::Duration::from_nanos);
+    libc::futex_wait(word, expected, timeout, scope == Scope::Shared).map_err(classify)
+}
+
+/// # Safety
+///
+/// As the Linux form above.
+#[cfg(windows)]
+pub unsafe fn wake_u32(word: &AtomicU32, count: WakeCount, _scope: Scope) -> Result<usize, i32> {
+    let count = match count {
+        WakeCount::One => 1,
+        WakeCount::All => usize::MAX,
+    };
+    Ok(libc::futex_wake(word, count))
+}
+
 /// Portability fallback for a host with neither futexes nor ulocks.
 ///
 /// Correct and slow: a waiter polls with a bounded backoff rather than sleeping, so a
@@ -300,7 +357,12 @@ pub(crate) unsafe fn wake_u32(
 /// # Safety
 ///
 /// As the Linux form above.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 unsafe fn park_u32(
     word: &AtomicU32,
     expected: u32,
@@ -338,12 +400,13 @@ unsafe fn park_u32(
 /// # Safety
 ///
 /// As the Linux form above.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
-pub(crate) unsafe fn wake_u32(
-    _word: &AtomicU32,
-    _count: WakeCount,
-    _scope: Scope,
-) -> Result<usize, i32> {
+#[cfg(not(any(
+    target_os = "linux",
+    windows,
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
+pub unsafe fn wake_u32(_word: &AtomicU32, _count: WakeCount, _scope: Scope) -> Result<usize, i32> {
     // Polling waiters need no notification. Report a possible waiter, because this
     // cannot tell whether there was one and a caller that skips work on "nobody was
     // waiting" must not be told that wrongly.
@@ -352,7 +415,12 @@ pub(crate) unsafe fn wake_u32(
 
 #[cfg(all(
     test,
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+    any(
+        target_os = "linux",
+        windows,
+        target_os = "macos",
+        target_os = "freebsd"
+    )
 ))]
 mod tests {
     use super::*;
@@ -441,8 +509,44 @@ mod tests {
         }
     }
 
+    /// Neither thread wakes the other twice, so one wake that wrongly found
+    /// nobody waiting would leave both asleep.
+    #[test]
+    fn no_wake_is_lost_between_threads_handing_a_word_back_and_forth() {
+        const TURNS: u32 = 20_000;
+        let word = Arc::new(AtomicU32::new(0));
+        let play = |word: &AtomicU32, mine: u32| {
+            for turn in (mine..TURNS).step_by(2) {
+                while word.load(Ordering::Acquire) != turn {
+                    let seen = word.load(Ordering::Acquire);
+                    if seen == turn {
+                        break;
+                    }
+                    let waited =
+                        unsafe { wait_u32(word, seen, Some(5_000_000_000), Scope::Private) };
+                    assert_ne!(
+                        waited,
+                        Err(WaitError::TimedOut),
+                        "turn {turn} was never woken"
+                    );
+                }
+                word.store(turn + 1, Ordering::Release);
+                unsafe { wake_u32(word, WakeCount::One, Scope::Private) }.unwrap();
+            }
+        };
+        let theirs = Arc::clone(&word);
+        let other = std::thread::spawn(move || play(&theirs, 1));
+        play(&word, 0);
+        other.join().unwrap();
+        assert_eq!(word.load(Ordering::Acquire), TURNS);
+    }
+
     /// Waking nobody says so, which is what Darwin's `ENOENT` means to its callers.
     #[test]
+    #[cfg_attr(
+        target_os = "freebsd",
+        ignore = "FreeBSD's umtx wake does not say how many it woke"
+    )]
     fn waking_nobody_is_reported_as_nobody() {
         let word = AtomicU32::new(0);
         assert_eq!(

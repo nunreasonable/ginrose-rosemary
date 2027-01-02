@@ -5,6 +5,7 @@ pub mod mount;
 
 pub use guard::{may_write, may_write_at};
 pub use listing::{Listing, Shown, listing, listing_of};
+pub use mount::Mapping;
 use static_init::dynamic;
 
 use std::borrow::Cow;
@@ -48,10 +49,15 @@ fn resolved() -> &'static Resolved {
     static RESOLVED: LazyLock<Resolved> = LazyLock::new(|| {
         let setting = crate::layout::setting_from(std::env::var_os("ROSEMARY_PREFIX"));
         let Setting::At(directory) = setting else {
+            let table = Table::unrooted();
+            let home = host_home_directory();
             return Resolved {
                 prefix: None,
-                table: Table::identity(),
-                home: host_home_directory(),
+                home: table
+                    .to_guest(Path::new(&home))
+                    .and_then(|home| home.into_os_string().into_string().ok())
+                    .unwrap_or(home),
+                table,
             };
         };
         let prefix = Prefix::at(directory);
@@ -64,8 +70,41 @@ fn resolved() -> &'static Resolved {
                 .append(true)
                 .open(console);
         }
-        let table =
-            Table::rooted_with_console(&prefix.drive(), &user, host_home(), console.as_deref());
+        let system_version = published_file(
+            &prefix,
+            "system-version",
+            "plist",
+            crate::release::system_version_plist().as_bytes(),
+        );
+        let system_roots = published_file(
+            &prefix,
+            "keychains",
+            "keychain",
+            &crate::keychain::encode(crate::keychain::host_anchors()),
+        );
+        let system_keychain = published_file(
+            &prefix,
+            "keychains",
+            "keychain",
+            &crate::keychain::encode(&[]),
+        );
+        let files: Vec<(&str, &Path)> = [
+            console.as_deref().map(|host| ("/dev/console", host)),
+            system_version
+                .as_deref()
+                .map(|host| (crate::release::SYSTEM_VERSION_PLIST, host)),
+            system_roots
+                .as_deref()
+                .map(|host| (crate::keychain::SYSTEM_ROOTS, host)),
+            // FIXME (ACCURACY): read-only, where root may add to the real one.
+            system_keychain
+                .as_deref()
+                .map(|host| (crate::keychain::SYSTEM, host)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let table = Table::rooted_with_files(&prefix.drive(), &user, host_home(), &files);
         Resolved {
             home: format!("/Users/{user}"),
             prefix: Some(prefix),
@@ -73,6 +112,32 @@ fn resolved() -> &'static Resolved {
         }
     });
     &RESOLVED
+}
+
+/// A read-only host file holding `contents`, under the control directory's
+/// `directory`, for a mount of a system file the runtime writes itself.
+///
+/// Named for its contents: processes that disagree about them (told different
+/// releases, say) share a prefix without rewriting each other's answer.
+/// Read-only, as the real files are to anyone but root.
+fn published_file(
+    prefix: &Prefix,
+    directory: &str,
+    extension: &str,
+    contents: &[u8],
+) -> Option<PathBuf> {
+    let digest = crate::format::sha256_hex(contents);
+    let directory = prefix.control().join(directory);
+    let path = directory.join(format!("{digest}.{extension}"));
+    if path.is_file() {
+        return Some(path);
+    }
+    std::fs::create_dir_all(&directory).ok()?;
+    let staged = directory.join(format!("{digest}.{}.new", std::process::id()));
+    std::fs::write(&staged, contents).ok()?;
+    libc::os::fs::set_mode(&staged, 0o444).ok()?;
+    std::fs::rename(&staged, &path).ok()?;
+    Some(path)
 }
 
 /// This host's own home directory, which is the guest's too in identity mode.
@@ -85,19 +150,26 @@ fn resolved() -> &'static Resolved {
 /// unset - the order a guest's own `getenv("HOME")` would see, so the two agree
 /// about where a save file goes.
 pub fn host_home_directory() -> String {
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        return home.to_string_lossy().into_owned();
+    known_host_home().unwrap_or_else(|| "/".to_string())
+}
+
+/// [`host_home_directory`], or `None` for a user the host knows no home for.
+pub(crate) fn known_host_home() -> Option<String> {
+    if let Some(home) = libc::os::fs::home() {
+        return Some(home.to_string_lossy().into_owned());
     }
     // SAFETY: `getpwuid` returns a pointer into the library's own storage,
     // valid until the next call to it - which this makes before returning.
     unsafe {
         let passwd = libc::getpwuid(libc::getuid());
         if passwd.is_null() || (*passwd).pw_dir.is_null() {
-            return "/".to_string();
+            return None;
         }
-        std::ffi::CStr::from_ptr((*passwd).pw_dir)
-            .to_string_lossy()
-            .into_owned()
+        Some(
+            std::ffi::CStr::from_ptr((*passwd).pw_dir)
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
@@ -111,9 +183,7 @@ fn host_home() -> Option<&'static Path> {
         if std::env::var("ROSEMARY_PREFIX_HOME").as_deref() != Ok("host") {
             return None;
         }
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
+        libc::os::fs::home().map(PathBuf::from)
     });
     HOME.as_deref()
 }
@@ -149,7 +219,11 @@ pub fn to_host(guest: &CStr) -> Cow<'_, CStr> {
         // is still a perfectly legal path, so it goes through as it came.
         return Cow::Borrowed(guest);
     };
-    match table.to_host(text).and_then(cstring) {
+    let found = match table.names_mount_elsewhere(text) {
+        true => through_links(table, text, 0).or_else(|| table.to_host(text)),
+        false => table.to_host(text),
+    };
+    match found.and_then(cstring) {
         Some(host) => {
             if tracing() {
                 eprintln!("prefix: to_host {text} -> {}", host.to_string_lossy());
@@ -165,25 +239,80 @@ pub fn to_host(guest: &CStr) -> Cow<'_, CStr> {
     }
 }
 
+/// How many symlinks [`through_links`] follows before giving up, as the
+/// kernel's `MAXSYMLINKS` does.
+const MAX_LINKS: usize = 32;
+
+/// The host path `guest` names once every symlink along it is followed in
+/// guest space rather than by the host kernel, which would not see the mounts
+/// a link leads into. `None` where no link is on the way, or one cannot be
+/// spelled in guest terms.
+fn through_links(table: &mount::Table, guest: &str, depth: usize) -> Option<PathBuf> {
+    if depth > MAX_LINKS {
+        return None;
+    }
+    let parts: Vec<&str> = guest.split('/').filter(|p| !p.is_empty()).collect();
+    let mut walked = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let here = format!("{walked}/{part}");
+        let host = table.to_host(&here)?;
+        let link = libc::os::fs::symlink_metadata(&host).is_ok_and(|m| m.file_type().is_symlink());
+        if link {
+            let target = libc::os::fs::read_link(&host).ok()?;
+            let target = match target.has_root() {
+                true => table.to_guest(&target)?.to_str()?.to_owned(),
+                false => format!("{walked}/{}", target.to_str()?),
+            };
+            let rest = parts[i + 1..].join("/");
+            let next = format!("{}/{rest}", target.trim_end_matches('/'));
+            return through_links(table, &next, depth + 1).or_else(|| table.to_host(&next));
+        }
+        walked = here;
+    }
+    None
+}
+
 /// [`to_host`] for a path interpreted against an open directory descriptor.
 ///
-/// A relative path is left alone: the descriptor it is resolved against is
-/// already a host directory, so mapping it would apply the prefix twice.
+/// A relative path is mostly left alone: the descriptor it is resolved against
+/// is already a host directory, so mapping it would apply the prefix twice.
+/// One that leaves the directory's mount - walking into `/Volumes/Host` from
+/// `/`, as Wine looks a path up one component at a time - is answered with the
+/// absolute host path, which the `*at` call then uses in place of `dirfd`.
 pub fn to_host_at(dirfd: libc::c_int, guest: &CStr) -> Cow<'_, CStr> {
     match guest.to_bytes().first() {
         Some(b'/') => to_host(guest),
         _ if dirfd == libc::AT_FDCWD => to_host(guest),
-        _ => Cow::Borrowed(guest),
+        _ => beneath(dirfd, guest).map_or(Cow::Borrowed(guest), Cow::Owned),
     }
+}
+
+/// The absolute host path a relative `guest` names under `dirfd`, where that
+/// is not what the kernel would resolve. See [`to_host_at`].
+fn beneath(dirfd: libc::c_int, guest: &CStr) -> Option<CString> {
+    let table = table();
+    let text = guest.to_str().ok()?;
+    if !table.may_leave_mount(text) {
+        return None;
+    }
+    let dir = starnix::fd::path(dirfd)?;
+    let host = table.to_host_beneath(&dir, text)?;
+    if tracing() {
+        eprintln!(
+            "prefix: to_host_at {} {text} -> {}",
+            dir.display(),
+            host.display()
+        );
+    }
+    cstring(host)
 }
 
 /// The host path `guest` names, as a [`PathBuf`], for the Rust side of the
 /// tree - the framework crates, which deal in `Path` rather than `CStr`.
 pub fn host_path(guest: &str) -> PathBuf {
-    match table().to_host(guest) {
-        Some(host) => host,
-        None => PathBuf::from(guest),
-    }
+    table()
+        .to_host(guest)
+        .unwrap_or_else(|| PathBuf::from(guest))
 }
 
 /// [`host_path`], spelled the way the filesystem spells it when only a
@@ -195,7 +324,7 @@ pub fn host_path(guest: &str) -> PathBuf {
 /// A path that does not exist in any case comes back as `host_path` spells it,
 /// so creating one is unaffected.
 pub fn existing_host_path(guest: &str) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
+    use libc::os::ffi::OsStrExt;
     let host = host_path(guest);
     let folded = CString::new(host.as_os_str().as_bytes())
         .ok()
@@ -220,9 +349,9 @@ pub fn to_guest(host: &Path) -> Option<PathBuf> {
         if tracing() {
             eprintln!("prefix: to_guest {} -> (identity)", host.display());
         }
-        return Some(host.to_path_buf());
+        return Some(slashed(host).map_or_else(|| host.to_path_buf(), PathBuf::from));
     }
-    let spelled = table.to_guest(host);
+    let spelled = table.to_guest(host).or_else(|| unmapped(host));
     if tracing() {
         match &spelled {
             Some(guest) => eprintln!("prefix: to_guest {} -> {}", host.display(), guest.display()),
@@ -230,6 +359,14 @@ pub fn to_guest(host: &Path) -> Option<PathBuf> {
         }
     }
     spelled
+}
+
+/// The guest spelling of what [`host_path`] left alone because no mount claimed it.
+///
+/// A host whose own paths start with a drive has none that look like this.
+fn unmapped(host: &Path) -> Option<PathBuf> {
+    let guest = host.has_root() && !host.is_absolute();
+    guest.then(|| slashed(host).map(PathBuf::from)).flatten()
 }
 
 /// The host path spelled the way the filesystem spells it, or `None` if no
@@ -246,8 +383,13 @@ pub fn fold_at(dirfd: libc::c_int, host: &CStr) -> Option<CString> {
     case::insensitive_at(dirfd, host)
 }
 
+/// `path` as text, with the separators a guest's path has.
+pub(crate) fn slashed(path: &Path) -> Option<String> {
+    Some(path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/"))
+}
+
 fn cstring(path: PathBuf) -> Option<CString> {
-    use std::os::unix::ffi::OsStringExt;
+    use libc::os::ffi::OsStringExt;
     CString::new(path.into_os_string().into_vec()).ok()
 }
 

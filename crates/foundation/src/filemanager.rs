@@ -1,4 +1,5 @@
 use corefoundation::base::CFTypeRef;
+use libc::os::error::ErrorExt;
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -47,9 +48,63 @@ unsafe fn no_error(slot: *mut Id) {
     }
 }
 
+/// YES for `Ok`; otherwise NO, with an `NSCocoaErrorDomain` error naming
+/// `path` and the POSIX cause written through `slot`, as Foundation reports a
+/// failed write. A caller that presents the error has something to show.
+///
+/// # Safety
+///
+/// `slot` must be null or writable.
+pub(crate) unsafe fn report(
+    slot: *mut Id,
+    path: &std::path::Path,
+    result: std::io::Result<()>,
+) -> u8 {
+    let Err(cause) = result else {
+        return 1;
+    };
+    if slot.is_null() {
+        return 0;
+    }
+    // `NSFileNoSuchFileError`, `NSFileWriteNoPermissionError`,
+    // `NSFileWriteFileExistsError`, `NSFileWriteUnknownError`.
+    let code = match cause.kind() {
+        std::io::ErrorKind::NotFound => 4,
+        std::io::ErrorKind::PermissionDenied => 513,
+        std::io::ErrorKind::AlreadyExists => 516,
+        _ => 512,
+    };
+    // A host path is never shown to the guest; see `prefix::ns::to_guest`.
+    let shown = prefix::ns::to_guest(path).map_or_else(
+        || {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        },
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let description = format!("\u{201c}{shown}\u{201d} could not be written: {cause}");
+    let path_value = crate::string::from_str(&shown);
+    let underlying = cause.errno().map(|errno| {
+        crate::error::make(
+            "NSPOSIXErrorDomain",
+            i64::from(darwin::errno::from_host(errno)),
+            &cause.to_string(),
+        )
+    });
+    let mut entries = vec![("NSFilePath", path_value)];
+    entries.extend(underlying.map(|e| ("NSUnderlyingError", e)));
+    let made = crate::error::create("NSCocoaErrorDomain", code, &description, &entries);
+    objc::arc::release(path_value);
+    // SAFETY: writable, the caller's obligation.
+    unsafe { *slot = objc::arc::autorelease(made) };
+    0
+}
+
 unsafe extern "C" fn file_exists(_receiver: Id, _sel: Sel, path: Id) -> u8 {
     // SAFETY: an `NSString`, or nil.
-    unsafe { path_of(path) }.is_some_and(|p| std::fs::metadata(p).is_ok()) as u8
+    unsafe { path_of(path) }.is_some_and(|p| libc::os::fs::metadata(p).is_ok()) as u8
 }
 
 unsafe extern "C" fn file_exists_is_directory(
@@ -62,7 +117,7 @@ unsafe extern "C" fn file_exists_is_directory(
     let Some(path) = (unsafe { path_of(path) }) else {
         return 0;
     };
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    let Ok(metadata) = libc::os::fs::metadata(&path) else {
         return 0;
     };
     if !is_directory.is_null() {
@@ -116,7 +171,8 @@ unsafe extern "C" fn create_directory(
     // Apple's succeeds when the directory is already there and intermediates
     // were asked for, which `create_dir_all` also does - so the two agree
     // without a check here.
-    made.is_ok() as u8
+    // SAFETY: null or writable.
+    unsafe { report(error, &path, made) }
 }
 
 unsafe extern "C" fn remove_item(_receiver: Id, _sel: Sel, path: Id, error: *mut Id) -> u8 {
@@ -126,14 +182,15 @@ unsafe extern "C" fn remove_item(_receiver: Id, _sel: Sel, path: Id, error: *mut
     let Some(path) = (unsafe { path_of(path) }) else {
         return 0;
     };
-    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+    let Ok(metadata) = libc::os::fs::symlink_metadata(&path) else {
         return 0;
     };
     let removed = match metadata.is_dir() {
         true => std::fs::remove_dir_all(&path),
-        false => std::fs::remove_file(&path),
+        false => libc::os::fs::remove_file(&path),
     };
-    removed.is_ok() as u8
+    // SAFETY: null or writable.
+    unsafe { report(error, &path, removed) }
 }
 
 unsafe extern "C" fn copy_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error: *mut Id) -> u8 {
@@ -146,13 +203,14 @@ unsafe extern "C" fn copy_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error
     // Files only. Copying a directory tree is a walk with its own failure modes,
     // and answering "yes" to one this did not copy would leave the guest
     // reading files that are not there.
-    match std::fs::symlink_metadata(&from) {
+    match libc::os::fs::symlink_metadata(&from) {
         Ok(metadata) if metadata.is_dir() => objc::fail!(
             "-[NSFileManager copyItemAtPath:toPath:error:]: this runtime copies files, not \
              directory trees"
         ),
-        Ok(_) => std::fs::copy(&from, &to).is_ok() as u8,
-        Err(_) => 0,
+        // SAFETY: null or writable.
+        Ok(_) => unsafe { report(error, &to, std::fs::copy(&from, &to).map(drop)) },
+        Err(cause) => unsafe { report(error, &from, Err(cause)) },
     }
 }
 
@@ -163,7 +221,8 @@ unsafe extern "C" fn move_item(_receiver: Id, _sel: Sel, from: Id, to: Id, error
     let (Some(from), Some(to)) = (unsafe { path_of(from) }, unsafe { path_of(to) }) else {
         return 0;
     };
-    std::fs::rename(&from, &to).is_ok() as u8
+    // SAFETY: null or writable.
+    unsafe { report(error, &to, libc::os::fs::rename(&from, &to)) }
 }
 
 /// Run `with` on the path a file URL names, spelled as the `NSString` the
@@ -237,6 +296,95 @@ unsafe extern "C" fn copy_item_at_url(
             at_url(to, 0, |to| copy_item(receiver, sel, from, to, error))
         })
     }
+}
+
+/// The user's trash, `~/.Trash`, as a guest path.
+fn trash_directory() -> String {
+    format!("{}/.Trash", crate::home_directory())
+}
+
+/// A name for `name` that nothing in `directory` has yet: `name` itself, else
+/// `stem 2.ext`, `stem 3.ext`, and so on.
+///
+/// FIXME (ACCURACY): Finder names a colliding item after the time it was
+/// trashed rather than with a counter.
+fn free_name(directory: &std::path::Path, name: &str) -> String {
+    let taken = |candidate: &str| libc::os::fs::symlink_metadata(directory.join(candidate)).is_ok();
+    if !taken(name) {
+        return name.to_string();
+    }
+    let path = std::path::Path::new(name);
+    let stem = path
+        .file_stem()
+        .map_or(name, |s| s.to_str().unwrap_or(name));
+    let extension = path.extension().and_then(|e| e.to_str());
+    (2u64..)
+        .map(|n| match extension {
+            Some(extension) => format!("{stem} {n}.{extension}"),
+            None => format!("{stem} {n}"),
+        })
+        .find(|candidate| !taken(candidate))
+        .expect("an unbounded counter finds a free name")
+}
+
+/// `-trashItemAtURL:resultingItemURL:error:`: move the item into `~/.Trash`
+/// and hand back where it landed.
+///
+/// FIXME (ACCURACY): items on another volume fail with a cross-device error
+/// rather than going to that volume's `/.Trashes/<uid>`.
+unsafe extern "C" fn trash_item_at_url(
+    _receiver: Id,
+    _sel: Sel,
+    url: Id,
+    resulting: *mut Id,
+    error: *mut Id,
+) -> u8 {
+    // SAFETY: null or writable.
+    unsafe { no_error(error) };
+    if !resulting.is_null() {
+        // SAFETY: non-null, and writable by the caller's obligation.
+        unsafe { *resulting = std::ptr::null_mut() };
+    }
+    // SAFETY: an `NSURL`, or nil.
+    let Some(guest) =
+        (unsafe { corefoundation::url::as_url(url as CFTypeRef) }).and_then(|u| u.file_path())
+    else {
+        return 0;
+    };
+    let Some(name) = std::path::Path::new(&guest)
+        .file_name()
+        .and_then(|n| n.to_str())
+    else {
+        return 0;
+    };
+    let from = prefix::ns::existing_host_path(&guest);
+    let is_directory = match libc::os::fs::symlink_metadata(&from) {
+        Ok(metadata) => metadata.is_dir(),
+        // SAFETY: null or writable.
+        Err(cause) => return unsafe { report(error, &from, Err(cause)) },
+    };
+    let guest_trash = trash_directory();
+    let trash = prefix::ns::host_path(&guest_trash);
+    // Owner-only, as macOS creates it: the trash holds whatever the user threw
+    // away, including things other users could not read in place.
+    let made = libc::os::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&trash);
+    if made.is_err() {
+        // SAFETY: null or writable.
+        return unsafe { report(error, &trash, made) };
+    }
+    let name = free_name(&trash, name);
+    // SAFETY: null or writable.
+    if unsafe { report(error, &from, libc::os::fs::rename(&from, trash.join(&name))) } == 0 {
+        return 0;
+    }
+    if !resulting.is_null() {
+        let landed =
+            corefoundation::url::new_file_url(&format!("{guest_trash}/{name}"), is_directory);
+        // SAFETY: a URL this call just made; the slot is writable.
+        unsafe { *resulting = corefoundation::api::CFAutorelease(landed) as Id };
+    }
+    1
 }
 
 /// The `NSURLRelationship` between a directory and an item, using Apple's
@@ -358,7 +506,8 @@ unsafe extern "C" fn url_for_directory(
     else {
         return std::ptr::null_mut();
     };
-    if create != 0 && std::fs::create_dir_all(&path).is_err() {
+    // The path is the guest's; it is created at the host's spelling.
+    if create != 0 && std::fs::create_dir_all(prefix::ns::existing_host_path(&path)).is_err() {
         return std::ptr::null_mut();
     }
     directory_url(&path)
@@ -481,20 +630,21 @@ unsafe extern "C" fn contents_of_directory(
 
 /// `-attributesOfItemAtPath:error:`, with the keys a program actually reads.
 ///
-/// Size, type and the two timestamps. A dictionary with only some of an item's
+/// Size, type, permissions, type and creator codes, and the two timestamps. A dictionary with only some of an item's
 /// attributes is the shape this tree refused `-[NSBundle infoDictionary]` over,
 /// and the reason it is allowed here is that these are *this runtime's* answers
 /// to a fixed question rather than a file's own contents: a key that is absent
 /// is one nothing in this tree can answer, and adding one later cannot change
 /// what the present ones mean.
 unsafe extern "C" fn attributes_of_item(_receiver: Id, _sel: Sel, path: Id, error: *mut Id) -> Id {
+    let guest_path = path;
     // SAFETY: null or writable.
     unsafe { no_error(error) };
     // SAFETY: an `NSString`, or nil.
     let Some(path) = (unsafe { path_of(path) }) else {
         return std::ptr::null_mut();
     };
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    let Ok(metadata) = libc::os::fs::metadata(&path) else {
         return std::ptr::null_mut();
     };
     let kind = match metadata.is_dir() {
@@ -517,6 +667,31 @@ unsafe extern "C" fn attributes_of_item(_receiver: Id, _sel: Sel, path: Id, erro
             true,
         ),
     ];
+    let number = |value: i64| {
+        corefoundation::collections::new_number(corefoundation::collections::Number::Integer(value))
+    };
+    {
+        use libc::os::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & PERMISSION_BITS;
+        values.push(("NSFilePosixPermissions", number(i64::from(mode)), true));
+    }
+    // SAFETY: an `NSString`, or nil, as above.
+    let guest = String::from_utf8(unsafe { crate::string::bytes(guest_path) })
+        .ok()
+        .and_then(|guest| std::ffi::CString::new(guest).ok());
+    let info = guest
+        .and_then(|guest| darwin::xattr::read(&guest, FINDER_INFO))
+        .unwrap_or_default();
+    for (key, range) in [
+        ("NSFileHFSTypeCode", FINDER_INFO_TYPE),
+        ("NSFileHFSCreatorCode", FINDER_INFO_CREATOR),
+    ] {
+        let code = info
+            .get(range)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map_or(0, u32::from_be_bytes);
+        values.push((key, number(i64::from(code)), true));
+    }
     let timestamps = [
         ("NSFileModificationDate", metadata.modified()),
         ("NSFileCreationDate", metadata.created()),
@@ -560,6 +735,176 @@ unsafe extern "C" fn attributes_of_item(_receiver: Id, _sel: Sel, path: Id, erro
     unsafe { corefoundation::api::CFAutorelease(dictionary) as Id }
 }
 
+/// The `NSFileAttributeKey`s `-setAttributes:ofItemAtPath:error:` cannot apply
+/// here: file flags, which no host keeps for a guest, and the rest, which this
+/// tree does not model yet. Asking for one is refused rather than dropped.
+const UNSETTABLE_ATTRIBUTES: &[&str] = &[
+    "NSFileOwnerAccountName",
+    "NSFileGroupOwnerAccountName",
+    "NSFileCreationDate",
+    "NSFileExtensionHidden",
+    "NSFileBusy",
+    "NSFileProtectionKey",
+];
+
+/// `S_ISUID | S_ISGID | S_ISVTX` and the permission bits: what
+/// `NSFilePosixPermissions` carries of a mode.
+const PERMISSION_BITS: u32 = 0o7777;
+
+/// The guest's attribute that holds a file's type and creator codes.
+const FINDER_INFO: &std::ffi::CStr = c"com.apple.FinderInfo";
+/// `FileInfo.fileType` and `FileInfo.fileCreator`: the first two big-endian
+/// words of the Finder info.
+const FINDER_INFO_TYPE: std::ops::Range<usize> = 0..4;
+const FINDER_INFO_CREATOR: std::ops::Range<usize> = 4..8;
+const FINDER_INFO_SIZE: usize = 32;
+
+/// The value under `key` in a guest dictionary, or nil.
+///
+/// # Safety
+///
+/// `dictionary` is an `NSDictionary` this runtime allocated.
+unsafe fn entry(dictionary: Id, key: &str) -> Id {
+    let key = corefoundation::string::from_bytes(key.as_bytes(), false);
+    // SAFETY: as the caller states, and a string this function owns.
+    let value = unsafe { corefoundation::api::CFDictionaryGetValue(dictionary as _, key as _) };
+    // SAFETY: the string made above.
+    unsafe { corefoundation::api::CFRelease(key) };
+    value as Id
+}
+
+/// An `NSNumber` attribute value, or `EINVAL` for anything else.
+///
+/// # Safety
+///
+/// `value` is null or an object this runtime allocated.
+unsafe fn integer_attribute(value: Id) -> std::io::Result<i64> {
+    // SAFETY: as the caller states.
+    unsafe { corefoundation::collections::number(value as CFTypeRef) }
+        .map(|number| number.as_i64())
+        .ok_or_else(|| libc::os::error::from_errno(libc::EINVAL))
+}
+
+fn status(rc: i32) -> std::io::Result<()> {
+    match rc {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Apply `attributes` to the guest's `path`, in the order Foundation does.
+///
+/// # Safety
+///
+/// `attributes` is an `NSDictionary` this runtime allocated.
+unsafe fn apply_attributes(path: &std::ffi::CStr, attributes: Id) -> std::io::Result<()> {
+    let refused = || libc::os::error::from_errno(libc::ENOTSUP);
+    // SAFETY: as the caller states, for every lookup below.
+    let get = |key: &str| Some(unsafe { entry(attributes, key) }).filter(|v| !v.is_null());
+    if UNSETTABLE_ATTRIBUTES.iter().any(|key| get(key).is_some()) {
+        return Err(refused());
+    }
+    // There is no flag to clear on a host that keeps none, so only setting one
+    // is refused.
+    for flag in ["NSFileImmutable", "NSFileAppendOnly"] {
+        if let Some(value) = get(flag) {
+            // SAFETY: a value from the guest's dictionary.
+            if unsafe { integer_attribute(value) }? != 0 {
+                return Err(refused());
+            }
+        }
+    }
+    let owner = |key: &str| -> std::io::Result<libc::uid_t> {
+        match get(key) {
+            // SAFETY: a value from the guest's dictionary.
+            Some(value) => Ok(unsafe { integer_attribute(value) }? as libc::uid_t),
+            // `(uid_t)-1`: leave it as it is.
+            None => Ok(libc::uid_t::MAX),
+        }
+    };
+    let (uid, gid) = (
+        owner("NSFileOwnerAccountID")?,
+        owner("NSFileGroupOwnerAccountID")?,
+    );
+    if uid != libc::uid_t::MAX || gid != libc::uid_t::MAX {
+        // SAFETY: a NUL-terminated path.
+        status(unsafe { darwin::fs::chown(path.as_ptr(), uid, gid as libc::gid_t) })?;
+    }
+    if let Some(value) = get("NSFilePosixPermissions") {
+        // SAFETY: a value from the guest's dictionary.
+        let mode = unsafe { integer_attribute(value) }? as libc::mode_t;
+        // SAFETY: a NUL-terminated path.
+        status(unsafe { darwin::fs::chmod(path.as_ptr(), mode) })?;
+    }
+    if let Some(value) = get("NSFileModificationDate") {
+        let seconds = crate::timer::interval_since_1970(value)
+            .ok_or_else(|| libc::os::error::from_errno(libc::EINVAL))?;
+        let time = darwin::stat::Timespec {
+            sec: seconds.floor() as i64,
+            nsec: (seconds.fract().abs() * 1e9) as i64,
+        };
+        darwin::clock::set_modified(path, time)?;
+    }
+    let codes = [
+        ("NSFileHFSTypeCode", FINDER_INFO_TYPE),
+        ("NSFileHFSCreatorCode", FINDER_INFO_CREATOR),
+    ];
+    if codes.iter().any(|(key, _)| get(key).is_some()) {
+        let mut info = darwin::xattr::read(path, FINDER_INFO).unwrap_or_default();
+        info.resize(FINDER_INFO_SIZE, 0);
+        for (key, range) in codes {
+            if let Some(value) = get(key) {
+                // SAFETY: a value from the guest's dictionary.
+                let code = unsafe { integer_attribute(value) }? as u32;
+                info[range].copy_from_slice(&code.to_be_bytes());
+            }
+        }
+        darwin::xattr::write(path, FINDER_INFO, &info)?;
+    }
+    Ok(())
+}
+
+/// `-mountedVolumeURLsIncludingResourceValuesForKeys:options:`: the one mount
+/// `getfsstat` reports, the root. The keys only ask for values to be fetched
+/// ahead, which a later `-getResourceValue:forKey:error:` reads either way.
+unsafe extern "C" fn mounted_volume_urls(_receiver: Id, _sel: Sel, _keys: Id, _options: u64) -> Id {
+    let root = corefoundation::url::new_file_url("/", true);
+    let array = corefoundation::collections::new_array(
+        &[root],
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    // SAFETY: the URL made above, which the array has retained.
+    unsafe { corefoundation::api::CFRelease(root) };
+    // SAFETY: a fresh array.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
+/// `-setAttributes:ofItemAtPath:error:`
+unsafe extern "C" fn set_attributes(
+    _receiver: Id,
+    _sel: Sel,
+    attributes: Id,
+    path: Id,
+    error: *mut Id,
+) -> u8 {
+    // SAFETY: null or writable.
+    unsafe { no_error(error) };
+    // SAFETY: an `NSString`, or nil.
+    let guest = String::from_utf8(unsafe { crate::string::bytes(path) }).ok();
+    let Some(guest) = guest.and_then(|guest| std::ffi::CString::new(guest).ok()) else {
+        return 0;
+    };
+    let host = prefix::ns::existing_host_path(&guest.to_string_lossy());
+    let applied = match attributes.is_null() {
+        true => Ok(()),
+        // SAFETY: an `NSDictionary`, as the method declares.
+        false => unsafe { apply_attributes(&guest, attributes) },
+    };
+    // SAFETY: null or writable.
+    unsafe { report(error, &host, applied) }
+}
+
 unsafe extern "C" fn attributes_of_file_system(
     _receiver: Id,
     _sel: Sel,
@@ -597,8 +942,8 @@ unsafe extern "C" fn attributes_of_file_system(
         // two of them to tell whether paths share a filesystem.
         (
             "NSFileSystemNumber",
-            std::fs::metadata(path.to_str().unwrap_or_default())
-                .map_or(0, |m| std::os::unix::fs::MetadataExt::dev(&m)),
+            libc::os::fs::metadata(path.to_str().unwrap_or_default())
+                .map_or(0, |m| libc::os::fs::MetadataExt::dev(&m)),
         ),
     ];
     let pairs: Vec<(CFTypeRef, CFTypeRef)> = entries
@@ -676,6 +1021,73 @@ unsafe extern "C" fn file_creation_date(receiver: Id, _sel: Sel) -> Id {
     unsafe { attribute(receiver, "NSFileCreationDate") }
 }
 
+/// A numeric attribute, zero when it is absent as the category's accessors
+/// answer.
+///
+/// # Safety
+///
+/// `receiver` is a dictionary.
+unsafe fn integer_or_zero(receiver: Id, key: &str) -> i64 {
+    // SAFETY: as the caller states.
+    let value = unsafe { attribute(receiver, key) };
+    // SAFETY: a number, or nil.
+    unsafe { corefoundation::collections::number(value as CFTypeRef) }.map_or(0, |n| n.as_i64())
+}
+
+macro_rules! file_attribute_accessors {
+    ($($name:ident: $ty:ty = $key:literal;)*) => {
+        $(
+            unsafe extern "C" fn $name(receiver: Id, _sel: Sel) -> $ty {
+                // SAFETY: a dictionary.
+                unsafe { integer_or_zero(receiver, $key) as $ty }
+            }
+        )*
+    };
+}
+
+file_attribute_accessors! {
+    file_posix_permissions: u64 = "NSFilePosixPermissions";
+    file_system_number: i64 = "NSFileSystemNumber";
+    file_system_file_number: u64 = "NSFileSystemFileNumber";
+    file_hfs_creator_code: u32 = "NSFileHFSCreatorCode";
+    file_hfs_type_code: u32 = "NSFileHFSTypeCode";
+}
+
+unsafe extern "C" fn file_is_immutable(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: a dictionary.
+    u8::from(unsafe { integer_or_zero(receiver, "NSFileImmutable") } != 0)
+}
+
+unsafe extern "C" fn file_is_append_only(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: a dictionary.
+    u8::from(unsafe { integer_or_zero(receiver, "NSFileAppendOnly") } != 0)
+}
+
+unsafe extern "C" fn file_extension_hidden(receiver: Id, _sel: Sel) -> u8 {
+    // SAFETY: a dictionary.
+    u8::from(unsafe { integer_or_zero(receiver, "NSFileExtensionHidden") } != 0)
+}
+
+unsafe extern "C" fn file_owner_account_name(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a dictionary.
+    unsafe { attribute(receiver, "NSFileOwnerAccountName") }
+}
+
+unsafe extern "C" fn file_group_owner_account_name(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a dictionary.
+    unsafe { attribute(receiver, "NSFileGroupOwnerAccountName") }
+}
+
+unsafe extern "C" fn file_owner_account_id(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a dictionary.
+    unsafe { attribute(receiver, "NSFileOwnerAccountID") }
+}
+
+unsafe extern "C" fn file_group_owner_account_id(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a dictionary.
+    unsafe { attribute(receiver, "NSFileGroupOwnerAccountID") }
+}
+
 /// `-stringWithFileSystemRepresentation:length:`, the path a `readdir` or a
 /// `getcwd` gave read back as an `NSString`.
 ///
@@ -699,12 +1111,31 @@ unsafe extern "C" fn string_with_file_system_representation(
     }
 }
 
+/// `-fileSystemRepresentationWithPath:`, which is the path's own
+/// `-fileSystemRepresentation`.
+unsafe extern "C" fn file_system_representation_with_path(
+    _receiver: Id,
+    _sel: Sel,
+    path: Id,
+) -> *const std::ffi::c_char {
+    if path.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: `-fileSystemRepresentation` is `const char * (id, SEL)`, and
+    // `path` is a live string.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> *const std::ffi::c_char =
+            std::mem::transmute(objc::msg::entry());
+        f(path, objc::sel::get("fileSystemRepresentation"))
+    }
+}
+
 unsafe extern "C" fn is_writable(_receiver: Id, _sel: Sel, path: Id) -> u8 {
     // SAFETY: an `NSString`, or nil.
     let Some(path) = (unsafe { path_of(path) }) else {
         return 0;
     };
-    std::fs::metadata(&path).is_ok_and(|m| !m.permissions().readonly()) as u8
+    libc::os::fs::metadata(&path).is_ok_and(|m| !m.permissions().readonly()) as u8
 }
 
 /// `-isExecutableFileAtPath:`, which is the question "may I spawn this".
@@ -758,6 +1189,21 @@ unsafe extern "C" fn no_ubiquity(_receiver: Id, _sel: Sel) -> Id {
     std::ptr::null_mut()
 }
 
+/// The key a manager's delegate is associated under.
+static DELEGATE: u8 = 0;
+
+/// `-setDelegate:`, kept unretained as AppKit's managers keep theirs.
+///
+/// FIXME (ACCURACY): copies, moves and removals do not consult the delegate,
+/// which is what a delegate that answers nothing would get.
+unsafe extern "C" fn set_delegate(receiver: Id, _sel: Sel, delegate: Id) {
+    objc::arc::set_associated(receiver, &DELEGATE as *const u8 as *const _, delegate);
+}
+
+unsafe extern "C" fn delegate(receiver: Id, _sel: Sel) -> Id {
+    objc::arc::associated(receiver, &DELEGATE as *const u8 as *const _)
+}
+
 unsafe extern "C" fn no_ubiquity_container(_receiver: Id, _sel: Sel, _identifier: Id) -> Id {
     std::ptr::null_mut()
 }
@@ -788,7 +1234,7 @@ unsafe extern "C" fn contents_equal(_receiver: Id, _sel: Sel, first: Id, second:
 }
 
 fn paths_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+    let (Ok(ma), Ok(mb)) = (libc::os::fs::metadata(a), libc::os::fs::metadata(b)) else {
         return false;
     };
     match (ma.is_dir(), mb.is_dir()) {
@@ -812,7 +1258,7 @@ unsafe extern "C" fn is_deletable(_receiver: Id, _sel: Sel, path: Id) -> u8 {
     let Some(path) = (unsafe { path_of(path) }) else {
         return 0;
     };
-    if std::fs::symlink_metadata(&path).is_err() {
+    if libc::os::fs::symlink_metadata(&path).is_err() {
         return 0;
     }
     let parent = match path.parent() {
@@ -828,26 +1274,245 @@ unsafe extern "C" fn is_deletable(_receiver: Id, _sel: Sel, path: Id) -> u8 {
 
 /// Every descendant of `root`, depth first, as paths relative to it.
 fn subpaths(root: &std::path::Path) -> Option<Vec<String>> {
-    fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<String>) {
-        for name in directory_names(dir).unwrap_or_default() {
+    Some(DirectoryWalk::new(root)?.collect())
+}
+
+/// The descendants of a directory, depth first, as paths relative to it: what
+/// an `NSDirectoryEnumerator` hands out.
+struct DirectoryWalk {
+    /// The directories being listed, innermost last, each with its path
+    /// relative to the root and the names it has yet to hand out.
+    stack: Vec<(std::path::PathBuf, String, std::vec::IntoIter<String>)>,
+    /// The directory last handed out, entered when the next name is asked for
+    /// unless `-skipDescendents` comes first.
+    pending: Option<(std::path::PathBuf, String)>,
+    /// How deep the name last handed out is; one for the root's own entries.
+    level: usize,
+    /// What `-enumeratorAtURL:...` asked for, which `-enumeratorAtPath:` does
+    /// not.
+    options: WalkOptions,
+}
+
+/// The `NSDirectoryEnumerationOptions` a walk honours, and where it is
+/// rooted when it hands out URLs.
+#[derive(Default)]
+struct WalkOptions {
+    skips_subdirectories: bool,
+    skips_packages: bool,
+    skips_hidden: bool,
+    /// The guest's spelling of the root, when the walk hands out URLs under
+    /// it rather than relative paths.
+    urls: Option<String>,
+}
+
+/// `NSDirectoryEnumerationOptions`.
+mod enumeration {
+    pub const SKIPS_SUBDIRECTORY_DESCENDANTS: u64 = 1 << 0;
+    pub const SKIPS_PACKAGE_DESCENDANTS: u64 = 1 << 1;
+    pub const SKIPS_HIDDEN_FILES: u64 = 1 << 2;
+    pub const SUPPORTED: u64 =
+        SKIPS_SUBDIRECTORY_DESCENDANTS | SKIPS_PACKAGE_DESCENDANTS | SKIPS_HIDDEN_FILES;
+}
+
+impl DirectoryWalk {
+    /// `None` when `root` cannot be listed.
+    fn new(root: &std::path::Path) -> Option<Self> {
+        let names = directory_names(root)?;
+        Some(Self {
+            stack: vec![(root.to_path_buf(), String::new(), names.into_iter())],
+            pending: None,
+            level: 0,
+            options: WalkOptions::default(),
+        })
+    }
+
+    /// Nothing to hand out, for a path that is not a directory.
+    fn empty() -> Self {
+        Self {
+            stack: Vec::new(),
+            pending: None,
+            level: 0,
+            options: WalkOptions::default(),
+        }
+    }
+
+    /// Whether the directory at `relative` is a package, which the guest's
+    /// spelling decides.
+    fn is_package(&self, relative: &str) -> bool {
+        let Some(root) = &self.options.urls else {
+            return false;
+        };
+        let guest = format!("{}/{relative}", root.trim_end_matches('/'));
+        corefoundation::urlresource::property(&guest, "NSURLIsPackageKey").is_some_and(|value| {
+            let yes = std::ptr::eq(value, corefoundation::collections::boolean(true));
+            // SAFETY: the property this call was handed.
+            unsafe { corefoundation::api::CFRelease(value) };
+            yes
+        })
+    }
+
+    fn skip_descendants(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl Iterator for DirectoryWalk {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        if let Some((dir, relative)) = self.pending.take()
+            && let Some(names) = directory_names(&dir)
+        {
+            self.stack.push((dir, relative, names.into_iter()));
+        }
+        loop {
+            let (dir, prefix, names) = self.stack.last_mut()?;
+            let Some(name) = names.next() else {
+                self.stack.pop();
+                continue;
+            };
+            if self.options.skips_hidden && name.starts_with('.') {
+                continue;
+            }
             let relative = match prefix.is_empty() {
                 true => name.clone(),
                 false => format!("{prefix}/{name}"),
             };
-            out.push(relative.clone());
             let child = dir.join(&name);
             // A symlink to a directory is listed but not entered, which is how
             // Apple avoids cycles.
-            let is_real_dir = std::fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir());
-            if is_real_dir {
-                walk(&child, &relative, out);
+            let enters = !self.options.skips_subdirectories
+                && libc::os::fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir());
+            self.level = self.stack.len();
+            if enters && !(self.options.skips_packages && self.is_package(&relative)) {
+                self.pending = Some((child, relative.clone()));
             }
+            return Some(relative);
         }
     }
-    directory_names(root)?;
-    let mut out = Vec::new();
-    walk(root, "", &mut out);
-    Some(out)
+}
+
+fn directory_enumerator_class() -> &'static objc::class::Class {
+    crate::boxed::register::<DirectoryWalk>(
+        c"NSDirectoryEnumerator",
+        objc::class::lookup(c"NSEnumerator"),
+    )
+}
+
+/// # Safety
+///
+/// `object` must be null or an object this runtime allocated.
+unsafe fn directory_walk<'a>(object: Id) -> Option<&'a mut DirectoryWalk> {
+    unsafe { crate::boxed::contents(object, directory_enumerator_class()) }
+}
+
+/// `-enumeratorAtPath:`. A path that is not a directory enumerates nothing,
+/// as Apple documents for a file.
+unsafe extern "C" fn enumerator_at_path(_receiver: Id, _sel: Sel, path: Id) -> Id {
+    // SAFETY: an `NSString`, or nil.
+    let walk = (unsafe { path_of(path) })
+        .and_then(|p| DirectoryWalk::new(&p))
+        .unwrap_or_else(DirectoryWalk::empty);
+    objc::arc::autorelease(crate::boxed::make(directory_enumerator_class(), walk))
+}
+
+/// `-enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:`: the
+/// walk `-enumeratorAtPath:` makes, handing out URLs under `url`.
+///
+/// FIXME (ACCURACY): a directory that cannot be read is skipped, where Apple
+/// asks the error handler whether to go on; the keys are not prefetched.
+unsafe extern "C" fn enumerator_at_url(
+    _receiver: Id,
+    _sel: Sel,
+    url: Id,
+    _keys: Id,
+    options: u64,
+    _handler: Id,
+) -> Id {
+    if options & !enumeration::SUPPORTED != 0 {
+        objc::fail!(
+            "-[NSFileManager enumeratorAtURL:...]: the options {:#x} are not implemented",
+            options & !enumeration::SUPPORTED
+        );
+    }
+    // SAFETY: an `NSURL`, or nil.
+    let Some(guest) =
+        (unsafe { corefoundation::url::as_url(url as CFTypeRef) }).and_then(|u| u.file_path())
+    else {
+        return std::ptr::null_mut();
+    };
+    let mut walk = DirectoryWalk::new(&prefix::ns::existing_host_path(&guest))
+        .unwrap_or_else(DirectoryWalk::empty);
+    walk.options = WalkOptions {
+        skips_subdirectories: options & enumeration::SKIPS_SUBDIRECTORY_DESCENDANTS != 0,
+        skips_packages: options & enumeration::SKIPS_PACKAGE_DESCENDANTS != 0,
+        skips_hidden: options & enumeration::SKIPS_HIDDEN_FILES != 0,
+        urls: Some(guest),
+    };
+    objc::arc::autorelease(crate::boxed::make(directory_enumerator_class(), walk))
+}
+
+/// What a walk hands out for `relative`: the path itself, or a URL under the
+/// walk's root. Owned by the caller.
+fn walk_item(walk: &DirectoryWalk, relative: &str) -> Id {
+    let Some(root) = &walk.options.urls else {
+        return crate::string::from_str(relative);
+    };
+    let guest = format!("{}/{relative}", root.trim_end_matches('/'));
+    let directory = libc::os::fs::metadata(prefix::ns::host_path(&guest)).is_ok_and(|m| m.is_dir());
+    corefoundation::url::new_file_url(&guest, directory) as Id
+}
+
+/// `-nextObject`: the next path relative to the enumerated directory, or the
+/// next URL under it.
+unsafe extern "C" fn directory_next_object(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a directory enumerator.
+    let Some(walk) = (unsafe { directory_walk(receiver) }) else {
+        return std::ptr::null_mut();
+    };
+    match walk.next() {
+        Some(relative) => objc::arc::autorelease(walk_item(walk, &relative)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `-allObjects`: what the enumerator has not yet handed out.
+unsafe extern "C" fn directory_all_objects(receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: a directory enumerator.
+    let Some(walk) = (unsafe { directory_walk(receiver) }) else {
+        return string_array(&[]);
+    };
+    let rest: Vec<String> = walk.by_ref().collect();
+    let items: Vec<CFTypeRef> = rest
+        .iter()
+        .map(|relative| walk_item(walk, relative) as CFTypeRef)
+        .collect();
+    let array = corefoundation::collections::new_array(
+        &items,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        false,
+    );
+    for item in items {
+        // SAFETY: each is owned here and now retained by the array.
+        unsafe { corefoundation::api::CFRelease(item) };
+    }
+    // SAFETY: a fresh object.
+    unsafe { corefoundation::api::CFAutorelease(array) as Id }
+}
+
+/// `-skipDescendents`, and its later spelling `-skipDescendants`: do not
+/// enter the directory last handed out.
+unsafe extern "C" fn directory_skip_descendants(receiver: Id, _sel: Sel) {
+    // SAFETY: a directory enumerator.
+    if let Some(walk) = unsafe { directory_walk(receiver) } {
+        walk.skip_descendants();
+    }
+}
+
+/// `-level`.
+unsafe extern "C" fn directory_level(receiver: Id, _sel: Sel) -> usize {
+    // SAFETY: a directory enumerator.
+    unsafe { directory_walk(receiver) }.map_or(0, |walk| walk.level)
 }
 
 fn string_array(strings: &[String]) -> Id {
@@ -928,7 +1593,7 @@ unsafe extern "C" fn destination_of_symlink(
     let Some(path) = (unsafe { path_of(path) }) else {
         return std::ptr::null_mut();
     };
-    match std::fs::read_link(path) {
+    match libc::os::fs::read_link(path) {
         Ok(target) => crate::string::from_str(&target.to_string_lossy()),
         Err(_) => std::ptr::null_mut(),
     }
@@ -952,15 +1617,7 @@ unsafe extern "C" fn create_symlink(
     let Ok(target) = String::from_utf8(unsafe { crate::string::bytes(destination) }) else {
         return 0;
     };
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, path).is_ok() as u8
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, target);
-        0
-    }
+    libc::os::fs::symlink(target, path).is_ok() as u8
 }
 
 /// `-linkItemAtPath:toPath:error:`: a hard link.
@@ -997,6 +1654,9 @@ pub(crate) fn install() {
         "isDeletableFileAtPath:" => is_deletable, c"B24@0:8@16";
         "subpathsOfDirectoryAtPath:error:" => subpaths_of_directory, c"@32@0:8@16^@24";
         "subpathsAtPath:" => subpaths_at_path, c"@24@0:8@16";
+        "enumeratorAtPath:" => enumerator_at_path, c"@24@0:8@16";
+        "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:"
+            => enumerator_at_url, c"@48@0:8@16@24Q32@?40";
         "displayNameAtPath:" => display_name, c"@24@0:8@16";
         "destinationOfSymbolicLinkAtPath:error:"
             => destination_of_symlink, c"@32@0:8@16^@24";
@@ -1004,6 +1664,9 @@ pub(crate) fn install() {
             => create_symlink, c"B40@0:8@16@24^@32";
         "linkItemAtPath:toPath:error:" => link_item, c"B40@0:8@16@24^@32";
         "attributesOfItemAtPath:error:" => attributes_of_item, c"@32@0:8@16^@24";
+        "setAttributes:ofItemAtPath:error:" => set_attributes, c"B40@0:8@16@24^@32";
+        "mountedVolumeURLsIncludingResourceValuesForKeys:options:" => mounted_volume_urls,
+            c"@32@0:8@16Q24";
         "attributesOfFileSystemForPath:error:" => attributes_of_file_system, c"@32@0:8@16^@24";
         "isWritableFileAtPath:" => is_writable, c"B24@0:8@16";
         "isReadableFileAtPath:" => file_exists, c"B24@0:8@16";
@@ -1012,18 +1675,31 @@ pub(crate) fn install() {
         "changeCurrentDirectoryPath:" => change_current_directory, c"B24@0:8@16";
         "stringWithFileSystemRepresentation:length:"
             => string_with_file_system_representation, c"@32@0:8*16Q24";
+        "fileSystemRepresentationWithPath:" => file_system_representation_with_path,
+            c"r*24@0:8@16";
         "createDirectoryAtURL:withIntermediateDirectories:attributes:error:"
             => create_directory_at_url, c"B44@0:8@16c24@32^@40";
         "removeItemAtURL:error:" => remove_item_at_url, c"B32@0:8@16^@24";
         "moveItemAtURL:toURL:error:" => move_item_at_url, c"B40@0:8@16@24^@32";
         "copyItemAtURL:toURL:error:" => copy_item_at_url, c"B40@0:8@16@24^@32";
+        "trashItemAtURL:resultingItemURL:error:"
+            => trash_item_at_url, c"B40@0:8@16^@24^@32";
         "URLsForDirectory:inDomains:" => urls_for_directory, c"@32@0:8Q16Q24";
         "URLForDirectory:inDomain:appropriateForURL:create:error:"
             => url_for_directory, c"@52@0:8Q16Q24@32c40^@44";
         "getRelationship:ofDirectoryAtURL:toItemAtURL:error:"
             => get_relationship, c"B48@0:8^q16@24@32^@40";
         "URLForUbiquityContainerIdentifier:" => no_ubiquity_container, c"@24@0:8@16";
+        "setDelegate:" => set_delegate, c"v24@0:8@16";
+        "delegate" => delegate, c"@16@0:8";
         "ubiquityIdentityToken" => no_ubiquity, c"@16@0:8";
+    });
+    methods!(directory_enumerator_class(), {
+        "nextObject" => directory_next_object, c"@16@0:8";
+        "allObjects" => directory_all_objects, c"@16@0:8";
+        "skipDescendents" => directory_skip_descendants, c"v16@0:8";
+        "skipDescendants" => directory_skip_descendants, c"v16@0:8";
+        "level" => directory_level, c"Q16@0:8";
     });
 
     // Foundation's `NSFileAttributes` category: how a program reads the result
@@ -1035,6 +1711,18 @@ pub(crate) fn install() {
         "fileType" => file_type, c"@16@0:8";
         "fileModificationDate" => file_modification_date, c"@16@0:8";
         "fileCreationDate" => file_creation_date, c"@16@0:8";
+        "filePosixPermissions" => file_posix_permissions, c"Q16@0:8";
+        "fileSystemNumber" => file_system_number, c"q16@0:8";
+        "fileSystemFileNumber" => file_system_file_number, c"Q16@0:8";
+        "fileHFSCreatorCode" => file_hfs_creator_code, c"I16@0:8";
+        "fileHFSTypeCode" => file_hfs_type_code, c"I16@0:8";
+        "fileIsImmutable" => file_is_immutable, c"c16@0:8";
+        "fileIsAppendOnly" => file_is_append_only, c"c16@0:8";
+        "fileExtensionHidden" => file_extension_hidden, c"c16@0:8";
+        "fileOwnerAccountName" => file_owner_account_name, c"@16@0:8";
+        "fileGroupOwnerAccountName" => file_group_owner_account_name, c"@16@0:8";
+        "fileOwnerAccountID" => file_owner_account_id, c"@16@0:8";
+        "fileGroupOwnerAccountID" => file_group_owner_account_id, c"@16@0:8";
     });
 }
 
@@ -1045,7 +1733,7 @@ mod tests {
     #[test]
     fn file_system_attributes_report_available_space() {
         let manager = manager();
-        let root = std::env::temp_dir().join(format!("rosemary-fs-{}", std::process::id()));
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-fs-{}", std::process::id()));
         let path = crate::string::from_str(&root.to_string_lossy());
         // SAFETY: the manager and path are Foundation objects; no error slot is needed.
         assert_eq!(
@@ -1128,7 +1816,7 @@ mod tests {
     #[test]
     fn a_directory_is_created_seen_and_removed() {
         let manager = manager();
-        let root = std::env::temp_dir().join(format!("rosemary-fm-{}", std::process::id()));
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-fm-{}", std::process::id()));
         let nested = root.join("a/b");
         let path = crate::string::from_str(&nested.to_string_lossy());
 
@@ -1184,14 +1872,16 @@ mod tests {
     #[test]
     fn contents_at_path_reads_and_relatives_agree() {
         let manager = manager();
-        let root = std::env::temp_dir().join(format!("rosemary-fc-{}", std::process::id()));
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-fc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("d/sub")).unwrap();
         std::fs::write(root.join("a.txt"), b"hello").unwrap();
         std::fs::write(root.join("b.txt"), b"hello").unwrap();
         std::fs::write(root.join("c.txt"), b"world").unwrap();
         std::fs::write(root.join("d/sub/f"), b"x").unwrap();
-        let s = |name: &str| crate::string::from_str(&root.join(name).to_string_lossy());
+        let s = |name: &str| {
+            crate::string::from_str(&libc::os::fs::slashed(&root.join(name).to_string_lossy()))
+        };
         let sel = objc::sel::get;
         let null = std::ptr::null_mut();
 
@@ -1249,9 +1939,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A directory enumerator walks depth first, does not enter a directory
+    /// it was told to skip, and enumerates nothing for a file.
+    #[test]
+    fn a_directory_enumerator_skips_the_descendants_it_is_told_to() {
+        let manager = manager();
+        let root = libc::os::fs::temp_dir().join(format!("rosemary-enum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("kept/inner")).unwrap();
+        std::fs::create_dir_all(root.join("skipped/inner")).unwrap();
+        std::fs::write(root.join("file"), b"").unwrap();
+        let s = |name: &str| {
+            crate::string::from_str(&libc::os::fs::slashed(&root.join(name).to_string_lossy()))
+        };
+        let sel = objc::sel::get;
+
+        // SAFETY: each prototype is the one its selector declares.
+        unsafe {
+            let enumerator = enumerator_at_path(manager, sel("enumeratorAtPath:"), s(""));
+            let mut seen = Vec::new();
+            loop {
+                let next = directory_next_object(enumerator, sel("nextObject"));
+                if next.is_null() {
+                    break;
+                }
+                let name = String::from_utf8(crate::string::bytes(next)).unwrap();
+                if name == "skipped" {
+                    directory_skip_descendants(enumerator, sel("skipDescendents"));
+                }
+                let level = directory_level(enumerator, sel("level"));
+                assert_eq!(level, name.split('/').count(), "{name}");
+                seen.push(name);
+            }
+            seen.sort();
+            assert_eq!(seen, ["file", "kept", "kept/inner", "skipped"]);
+
+            let file = enumerator_at_path(manager, sel("enumeratorAtPath:"), s("file"));
+            assert!(directory_next_object(file, sel("nextObject")).is_null());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// One manager, which is what `+defaultManager` promises.
     #[test]
     fn the_default_manager_is_one_object() {
         assert_eq!(manager(), manager());
+    }
+
+    #[test]
+    fn trash_names_avoid_items_already_trashed() {
+        let trash = libc::os::fs::temp_dir().join(format!("rosemary-trash-{}", std::process::id()));
+        std::fs::create_dir_all(&trash).unwrap();
+        assert_eq!(free_name(&trash, "notes.txt"), "notes.txt");
+        std::fs::write(trash.join("notes.txt"), b"").unwrap();
+        assert_eq!(free_name(&trash, "notes.txt"), "notes 2.txt");
+        std::fs::create_dir(trash.join("folder")).unwrap();
+        assert_eq!(free_name(&trash, "folder"), "folder 2");
+        std::fs::remove_dir_all(&trash).unwrap();
     }
 }

@@ -76,9 +76,10 @@ pub struct Usage {
     pub virtual_size: u64,
     pub resident_size: u64,
     pub resident_peak: u64,
-    /// Resident memory shared with another process; what is not shared is
-    /// the closest thing to Mach's `phys_footprint`.
-    pub shared_size: u64,
+    /// The memory charged to the process, as Mach's `phys_footprint` counts it:
+    /// what the host cannot get back by dropping clean file pages. It holds
+    /// swapped-out memory too, so it can be larger than `resident_size`.
+    pub phys_footprint: u64,
     pub user_ns: u64,
     pub system_ns: u64,
     pub minor_faults: u64,
@@ -93,6 +94,27 @@ pub struct Usage {
     /// When the process started, on the host's monotonic clock, in
     /// nanoseconds.
     pub start_ns: u64,
+}
+
+/// What a process has mapped and resident: the memory figures of [`Usage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Footprint {
+    pub virtual_size: u64,
+    pub resident_size: u64,
+    pub resident_peak: u64,
+    /// As [`Usage::phys_footprint`].
+    pub phys_footprint: u64,
+}
+
+impl From<&Usage> for Footprint {
+    fn from(usage: &Usage) -> Footprint {
+        Footprint {
+            virtual_size: usage.virtual_size,
+            resident_size: usage.resident_size,
+            resident_peak: usage.resident_peak,
+            phys_footprint: usage.phys_footprint,
+        }
+    }
 }
 
 /// One thread of a process.
@@ -148,8 +170,10 @@ pub struct Audit {
 }
 
 /// This process's pid.
+#[inline]
+#[must_use]
 pub fn me() -> i32 {
-    rustix::process::getpid().as_raw_pid()
+    std::process::id() as i32
 }
 
 pub fn identity(pid: i32) -> Option<Identity> {
@@ -175,11 +199,23 @@ pub fn usage(pid: i32) -> Option<Usage> {
     sys::usage(pid)
 }
 
+/// `pid`'s [`Footprint`], which costs far less than [`usage`] where the host
+/// makes the rest expensive: Linux counts threads by reading each one's `stat`,
+/// milliseconds in a process with a hundred of them.
+pub fn footprint(pid: i32) -> Option<Footprint> {
+    sys::footprint(pid)
+}
+
 /// `pid`'s threads, in tid order.
 pub fn threads(pid: i32) -> Option<Vec<Thread>> {
     let mut threads = sys::threads(pid)?;
     threads.sort_by_key(|thread| thread.tid);
     Some(threads)
+}
+
+/// One of `pid`'s threads, without reading the others.
+pub fn thread(pid: i32, tid: i32) -> Option<Thread> {
+    sys::thread(pid, tid)
 }
 
 /// Whether `tid` is one of this process's threads.
@@ -195,7 +231,13 @@ pub fn command_line(pid: i32) -> Option<Vec<u8>> {
 
 /// This process's open descriptors, in fd order.
 pub fn descriptors() -> io::Result<Vec<Descriptor>> {
-    let mut fds = sys::descriptors()?;
+    descriptors_of(me())
+}
+
+/// `pid`'s open descriptors, in fd order. A host that shows only this
+/// process's refuses any other with `Unsupported`.
+pub fn descriptors_of(pid: i32) -> io::Result<Vec<Descriptor>> {
+    let mut fds = sys::descriptors(pid)?;
     fds.sort_by_key(|entry| entry.fd);
     Ok(fds)
 }
@@ -203,6 +245,12 @@ pub fn descriptors() -> io::Result<Vec<Descriptor>> {
 /// This process's mappings, in address order.
 pub fn regions() -> io::Result<Vec<Region>> {
     regions_of(me())
+}
+
+/// How many mappings `pid` has, which costs far less than [`regions_of`] where the
+/// host can count without listing.
+pub fn region_count(pid: i32) -> Option<u32> {
+    sys::region_count(pid)
 }
 
 /// `pid`'s mappings, in address order. Reading another process's map is a
@@ -216,6 +264,15 @@ pub fn regions_of(pid: i32) -> io::Result<Vec<Region>> {
 
 pub fn audit() -> Audit {
     sys::audit()
+}
+
+/// Renames this process as the host's process listings show it.
+///
+/// The host keeps as much of `name` as it has room for: 15 bytes on Linux,
+/// where the process's name is its main thread's, so that thread is renamed
+/// too. Hosts that fix the name at `exec` refuse with `Unsupported`.
+pub fn set_name(name: &std::ffi::CStr) -> io::Result<()> {
+    sys::set_name(name)
 }
 
 /// A file by the host's device and inode for it, as `stat` gives them.
@@ -233,6 +290,32 @@ pub struct InUse {
     pub mapped: Vec<FileId>,
 }
 
+/// Whether a process here can `fork`.
+pub const CAN_FORK: bool = sys::CAN_FORK;
+
+/// Runs `command`, a program that calls [`detach`], and returns once it has
+/// left this process's session.
+///
+/// Its first half has exited by then, so no zombie is left behind in a guest
+/// that never reaps children it did not make.
+pub fn start_detached(command: &mut std::process::Command) -> io::Result<()> {
+    sys::start_detached(command)
+}
+
+/// Leaves the caller's session and process group, as a daemon does: one started
+/// from a terminal must not die with it or take its signals.
+///
+/// Returns in the daemon only. Call it before this process starts a thread.
+pub fn detach() -> io::Result<()> {
+    sys::detach()
+}
+
+/// Puts this process in the background, or restores normal scheduling where
+/// the host supports reversing that change.
+pub fn set_background(background: bool) -> io::Result<()> {
+    sys::set_background(background)
+}
+
 /// The files `pid` is using, or `None` for a process the host does not show
 /// this one. Where the host shows only this process's own, its mappings are
 /// left out.
@@ -243,11 +326,11 @@ pub fn in_use(pid: i32) -> Option<InUse> {
 /// What a host that does not show other processes' files can still tell about
 /// this one's.
 fn own_in_use() -> InUse {
-    use std::os::unix::fs::MetadataExt;
-    let id = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    use libc::os::fs::MetadataExt;
+    let id = |meta: libc::os::fs::Metadata| (meta.dev(), meta.ino());
     let directories = [".", "/"]
         .iter()
-        .filter_map(|path| std::fs::metadata(path).ok().map(id))
+        .filter_map(|path| libc::os::fs::metadata(path).ok().map(id))
         .collect();
     let open = descriptors()
         .unwrap_or_default()
@@ -281,14 +364,16 @@ mod tests {
     /// file, and on Linux the executable this test runs from.
     #[test]
     fn a_process_shows_the_files_it_is_using() {
-        use std::os::unix::fs::MetadataExt;
+        use libc::os::fs::MetadataExt;
         let id = |path: &std::path::Path| {
-            let meta = std::fs::metadata(path).unwrap();
+            let meta = libc::os::fs::metadata(path).unwrap();
             (meta.dev(), meta.ino())
         };
         let path = std::env::temp_dir().join(format!("starnix-in-use-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
         let _cleanup = Cleanup(path.clone());
+        // On Windows a file has a descriptor once it is asked for one.
+        assert!(libc::os::fd::AsRawFd::as_raw_fd(&file) >= 0);
         let used = in_use(me()).unwrap();
         assert!(
             used.directories
@@ -298,6 +383,44 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(used.mapped.contains(&id(&std::env::current_exe().unwrap())));
         drop(file);
+    }
+
+    /// Hosts that show another process's files find what it has open.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn another_process_shows_the_files_it_has_open() {
+        use libc::os::fs::MetadataExt;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        /// How long the child gets to open the file before it is looked at.
+        const ATTEMPTS: u32 = 20;
+        const INTERVAL: Duration = Duration::from_millis(100);
+
+        let path = std::env::temp_dir().join(format!("starnix-in-use-ext-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap();
+        let _cleanup = Cleanup(path.clone());
+        let meta = libc::os::fs::metadata(&path).unwrap();
+        let expected = (meta.dev(), meta.ino());
+
+        let mut child = Command::new("sh")
+            .args(["-c", "exec 3< \"$1\"; IFS= read -r line", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let found = (0..ATTEMPTS).any(|_| {
+            let open = in_use(pid).is_some_and(|used| used.open.contains(&expected));
+            if !open {
+                std::thread::sleep(INTERVAL);
+            }
+            open
+        });
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(found);
     }
 
     /// Removes the file even when an assertion fails first.
@@ -349,6 +472,58 @@ mod tests {
         // threads that way, outlives any test.
         assert!(threads.iter().any(|thread| has_thread(thread.tid)));
         assert!(!has_thread(i32::MAX));
+    }
+
+    #[test]
+    fn one_thread_reads_back_as_the_listing_has_it() {
+        let blocker = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let held = blocker.clone();
+        let other = std::thread::Builder::new()
+            .name("starnix-single".into())
+            .spawn(move || {
+                held.wait();
+                held.wait();
+            })
+            .unwrap();
+        blocker.wait();
+        let listed = threads(me())
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.name == "starnix-single");
+        let alone = listed.as_ref().and_then(|listed| thread(me(), listed.tid));
+        blocker.wait();
+        other.join().unwrap();
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd"
+        )) {
+            let (listed, alone) = (listed.unwrap(), alone.unwrap());
+            assert_eq!(alone.tid, listed.tid);
+            assert_eq!(alone.name, listed.name);
+        }
+        assert!(thread(me(), i32::MAX).is_none());
+    }
+
+    #[test]
+    fn renaming_this_process_renames_its_main_thread() {
+        let main_name = || {
+            threads(me())
+                .unwrap()
+                .into_iter()
+                .find(|thread| thread.tid == me())
+                .map(|thread| thread.name)
+        };
+        let before = main_name();
+        let renamed = set_name(c"starnix-renamed-process");
+        if cfg!(target_os = "linux") {
+            renamed.unwrap();
+            // Linux keeps the first 15 bytes.
+            assert_eq!(main_name().as_deref(), Some("starnix-renamed"));
+            set_name(&std::ffi::CString::new(before.unwrap()).unwrap()).unwrap();
+        } else {
+            assert_eq!(renamed.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
     }
 
     #[test]

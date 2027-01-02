@@ -7,8 +7,12 @@ pub(crate) struct ComputePipeline {
     pub name: std::ffi::CString,
     pub layouts: Layouts,
     pub resources: Vec<ResourceBinding>,
+    /// Parallel to `resources`.
+    pub inline_samplers: Vec<vk::Sampler>,
+    /// The most threads one of its threadgroups may have.
+    max_total_threads: u32,
     /// One Vulkan pipeline per threadgroup size the guest has dispatched.
-    variants: Mutex<HashMap<[u32; 3], vk::Pipeline>>,
+    variants: Mutex<crate::hash::FastMap<[u32; 3], vk::Pipeline>>,
     /// `ROSEMARY_METAL_PROFILE`: what its dispatches are totalled under.
     pub profile_label: Option<std::sync::Arc<str>>,
 }
@@ -19,6 +23,14 @@ impl ComputePipeline {
         device: objc::object::Id,
         entry: &EntryArtifact,
     ) -> Result<Self, String> {
+        let supported = gpu.limits.max_compute_work_group_invocations;
+        let max_total_threads = entry.max_total_threads.unwrap_or(supported);
+        if max_total_threads > supported {
+            return Err(format!(
+                "Specified total max threads per threadgroup ({max_total_threads}) exceeds the \
+                 maximum total threads per threadgroup supported ({supported})"
+            ));
+        }
         let module = gpu.create_shader_module(&entry.words, &entry.name)?;
         let layouts = layouts_for(gpu, &[&entry.resources])?;
         Ok(Self {
@@ -29,15 +41,24 @@ impl ComputePipeline {
                 .map_err(|_| "entry point name contains a NUL".to_string())?,
             layouts,
             resources: entry.resources.clone(),
-            variants: Mutex::new(HashMap::new()),
+            inline_samplers: inline_samplers(gpu, &entry.resources),
+            max_total_threads,
+            variants: Mutex::new(Default::default()),
             profile_label: crate::profile::pipeline_label(&[entry]),
         })
     }
 
     /// The Vulkan pipeline for one Metal threadgroup size.
     pub fn variant(&self, size: [u32; 3]) -> Result<vk::Pipeline, String> {
-        let mut cache = self.variants.lock().expect("compute pipeline cache");
-        if let Some(pipeline) = cache.get(&size) {
+        // Compiled without the lock held: a driver can take tens of
+        // milliseconds, and other encoders drawing with this state must not
+        // wait on a variant they do not need.
+        if let Some(pipeline) = self
+            .variants
+            .lock()
+            .expect("compute pipeline cache")
+            .get(&size)
+        {
             return Ok(*pipeline);
         }
         let entries = metal_translate::WORKGROUP_SIZE_SPEC_IDS
@@ -72,27 +93,36 @@ impl ComputePipeline {
         let pipeline = crate::stats::pipeline(|| unsafe {
             self.gpu
                 .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+                .create_compute_pipelines(self.gpu.pipeline_cache(), &[info], None)
         })
         .map_err(|(_, error)| format!("vkCreateComputePipelines failed with {error:?}"))?[0];
-        cache.insert(size, pipeline);
-        Ok(pipeline)
+        self.gpu.pipeline_created();
+        let mut cache = self.variants.lock().expect("compute pipeline cache");
+        match cache.entry(size) {
+            std::collections::hash_map::Entry::Occupied(made) => {
+                // Another thread compiled it first; this one was never recorded.
+                // SAFETY: a pipeline of this device's which nothing refers to.
+                unsafe { self.gpu.device.destroy_pipeline(pipeline, None) };
+                Ok(*made.get())
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => Ok(*slot.insert(pipeline)),
+        }
     }
 }
 
 pub(super) unsafe extern "C" fn compute_pipeline_device(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: a compute pipeline state of this crate's.
-    unsafe { object::body::<ComputePipeline>(receiver) }.device
+    unsafe { object::body_ref::<ComputePipeline>(receiver) }.device
 }
 
 pub(super) unsafe extern "C" fn compute_pipeline_thread_width(receiver: Id, _sel: Sel) -> u64 {
-    let state = unsafe { object::body::<ComputePipeline>(receiver) };
+    let state = unsafe { object::body_ref::<ComputePipeline>(receiver) };
     u64::from(state.gpu.limits.max_compute_work_group_invocations.min(32))
 }
 
 pub(super) unsafe extern "C" fn compute_pipeline_max_threads(receiver: Id, _sel: Sel) -> u64 {
-    let state = unsafe { object::body::<ComputePipeline>(receiver) };
-    u64::from(state.gpu.limits.max_compute_work_group_invocations)
+    let state = unsafe { object::body_ref::<ComputePipeline>(receiver) };
+    u64::from(state.max_total_threads)
 }
 
 /// `-[MTLComputePipelineState dealloc]`.

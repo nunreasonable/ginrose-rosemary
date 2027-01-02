@@ -17,6 +17,31 @@ pub(super) unsafe extern "C" fn new_command_queue_with_count(
     unsafe { new_command_queue(receiver, sel) }
 }
 
+/// `-newCommandQueueWithDescriptor:`; see [`new_command_queue_with_count`].
+pub(super) unsafe extern "C" fn new_command_queue_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    _descriptor: Id,
+) -> Id {
+    // SAFETY: as above.
+    unsafe { new_command_queue(receiver, sel) }
+}
+
+pub(super) unsafe extern "C" fn new_buffer_no_copy(
+    receiver: Id,
+    _sel: Sel,
+    bytes: *mut u8,
+    length: usize,
+    options: u64,
+    deallocator: Id,
+) -> Id {
+    let Some(gpu) = gpu_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the guest keeps the bytes until its deallocator is called.
+    unsafe { resource::new_borrowed_buffer(gpu, bytes, length, options, deallocator) }
+}
+
 pub(super) unsafe extern "C" fn new_buffer(
     receiver: Id,
     _sel: Sel,
@@ -26,7 +51,7 @@ pub(super) unsafe extern "C" fn new_buffer(
     let Some(gpu) = gpu_of(receiver) else {
         return std::ptr::null_mut();
     };
-    resource::new_buffer(gpu, length, options)
+    resource::new_buffer(gpu, length, options, gpu::Fill::Zero)
 }
 
 pub(super) unsafe extern "C" fn new_buffer_with_bytes(
@@ -39,7 +64,11 @@ pub(super) unsafe extern "C" fn new_buffer_with_bytes(
     let Some(gpu) = gpu_of(receiver) else {
         return std::ptr::null_mut();
     };
-    let buffer = resource::new_buffer(gpu, length, options);
+    let fill = match bytes.is_null() {
+        true => gpu::Fill::Zero,
+        false => gpu::Fill::Overwritten,
+    };
+    let buffer = resource::new_buffer(gpu, length, options, fill);
     if !buffer.is_null() && !bytes.is_null() {
         // SAFETY: a buffer this call just made.
         let inner = unsafe { &object::body::<resource::Buffer>(buffer).inner };
@@ -229,6 +258,10 @@ pub(super) unsafe extern "C" fn recommended_working_set(receiver: Id, _sel: Sel)
     unsafe { object::body::<Device>(receiver) }.recommended_working_set
 }
 
+pub(super) unsafe extern "C" fn has_unified_memory(receiver: Id, _sel: Sel) -> bool {
+    gpu_of(receiver).is_some_and(|gpu| gpu.unified_memory)
+}
+
 pub(super) unsafe extern "C" fn max_buffer_length(receiver: Id, _sel: Sel) -> u64 {
     gpu_of(receiver).map_or(256 << 20, |gpu| {
         u64::from(gpu.limits.max_storage_buffer_range)
@@ -279,13 +312,93 @@ pub(super) unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
 /// `-supportsBCTextureCompression`, which the pixel-format table needs in
 /// order to answer a BC format at all.
 pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {
-    gpu_of(receiver).is_some()
+    gpu_of(receiver).map_or(false, |gpu| gpu.supports_bc)
 }
 
 /// `-argumentBuffersSupport`: `MTLArgumentBuffersTier1`, which is the tier
 /// whose argument buffers this runtime could lower to descriptor sets.
 pub(super) unsafe extern "C" fn argument_buffers_tier(_receiver: Id, _sel: Sel) -> u64 {
     MTL_ARGUMENT_BUFFERS_TIER_1
+}
+
+/// `-readWriteTextureSupport`: tier 1, the single-channel 32-bit formats
+/// every Vulkan device can read and write as storage images.
+pub(super) unsafe extern "C" fn read_write_texture_tier(_receiver: Id, _sel: Sel) -> u64 {
+    MTL_READ_WRITE_TEXTURE_TIER_1
+}
+
+pub(super) unsafe extern "C" fn max_threads_per_threadgroup(
+    receiver: Id,
+    _sel: Sel,
+) -> encoder::MtlSize {
+    let [width, height, depth] =
+        gpu_of(receiver).map_or([0; 3], |gpu| gpu.limits.max_compute_work_group_size);
+    encoder::MtlSize {
+        width: u64::from(width),
+        height: u64::from(height),
+        depth: u64::from(depth),
+    }
+}
+
+/// `-maxArgumentBufferSamplerCount`: the number of distinct sampler objects
+/// the device can hold at once.
+pub(super) unsafe extern "C" fn max_argument_buffer_samplers(receiver: Id, _sel: Sel) -> u64 {
+    gpu_of(receiver).map_or(0, |gpu| u64::from(gpu.limits.max_sampler_allocation_count))
+}
+
+/// `-minimumTextureBufferAlignmentForPixelFormat:` and its linear-texture
+/// sibling: a texture over buffer memory is a Vulkan texel buffer.
+pub(super) unsafe extern "C" fn texel_buffer_alignment(
+    receiver: Id,
+    _sel: Sel,
+    _format: u64,
+) -> u64 {
+    gpu_of(receiver).map_or(0, |gpu| gpu.limits.min_texel_buffer_offset_alignment)
+}
+
+/// `-counterSets`: no GPU counters are exposed, so there is no set to sample.
+pub(super) unsafe extern "C" fn counter_sets(_receiver: Id, _sel: Sel) -> Id {
+    // SAFETY: an empty array.
+    unsafe {
+        corefoundation::api::CFAutorelease(corefoundation::collections::new_array(
+            &[],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        )) as Id
+    }
+}
+
+/// `-location`: Vulkan does not say how an adapter is attached.
+pub(super) unsafe extern "C" fn location(_receiver: Id, _sel: Sel) -> u64 {
+    MTL_DEVICE_LOCATION_UNSPECIFIED
+}
+
+/// `-sampleTimestamps:gpuTimestamp:`: the CPU stamp in `mach_absolute_time`
+/// nanoseconds, the GPU stamp in the device's own ticks.
+pub(super) unsafe extern "C" fn sample_timestamps(
+    receiver: Id,
+    _sel: Sel,
+    cpu_timestamp: *mut u64,
+    gpu_timestamp: *mut u64,
+) {
+    let Some((cpu, gpu)) = gpu_of(receiver).and_then(Gpu::sample_timestamps) else {
+        // FIXME (ACCURACY): without calibrated timestamps the device clock
+        // cannot be read on demand, so both stamps are zero, which callers
+        // take as "no sample".
+        // SAFETY: Metal writes both through the guest's pointers.
+        unsafe { (cpu_timestamp.write(0), gpu_timestamp.write(0)) };
+        return;
+    };
+    // SAFETY: Metal writes both through the guest's pointers.
+    unsafe { (cpu_timestamp.write(cpu), gpu_timestamp.write(gpu)) };
+}
+
+pub(super) unsafe extern "C" fn supports_counter_sampling(
+    _receiver: Id,
+    _sel: Sel,
+    _sampling_point: u64,
+) -> bool {
+    false
 }
 
 pub(super) unsafe extern "C" fn supports_sample_count(receiver: Id, _sel: Sel, count: u64) -> bool {
@@ -296,4 +409,28 @@ pub(super) unsafe extern "C" fn supports_sample_count(receiver: Id, _sel: Sel, c
         return false;
     };
     gpu.limits.framebuffer_color_sample_counts.contains(samples)
+}
+
+/// Drawing each vertex once is all there is: no encoder here takes the calls
+/// that set up more.
+pub(super) unsafe extern "C" fn supports_vertex_amplification(
+    _receiver: Id,
+    _sel: Sel,
+    count: u64,
+) -> bool {
+    count == 1
+}
+
+pub(super) unsafe extern "C" fn new_event(receiver: Id, _sel: Sel) -> Id {
+    let Some(gpu) = gpu_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    event::new_event(gpu, receiver, c"RosemaryMTLEvent")
+}
+
+pub(super) unsafe extern "C" fn new_shared_event(receiver: Id, _sel: Sel) -> Id {
+    let Some(gpu) = gpu_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    event::new_event(gpu, receiver, c"RosemaryMTLSharedEvent")
 }

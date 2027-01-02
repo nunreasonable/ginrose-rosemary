@@ -88,9 +88,7 @@ unsafe extern "C" fn authorization_status_for_media_type(
     _sel: Sel,
     media_type: Id,
 ) -> isize {
-    let status = authorization_status(media_type);
-    eprintln!("DEBUG avfoundation: authorizationStatus -> {status}");
-    status
+    authorization_status(media_type)
 }
 
 /// A `void (^)(BOOL granted)` waiting to be called with its answer.
@@ -113,10 +111,6 @@ unsafe extern "C" fn request_access_for_media_type(
     media_type: Id,
     handler: Id,
 ) {
-    eprintln!(
-        "DEBUG avfoundation: requestAccess granted={}",
-        authorized(media_type)
-    );
     if handler.is_null() {
         return;
     }
@@ -148,7 +142,6 @@ unsafe extern "C" fn answer(context: *mut std::ffi::c_void) {
             .add(BLOCK_INVOKE_OFFSET)
             .cast::<Option<unsafe extern "C" fn(Id, i8)>>()
     };
-    eprintln!("DEBUG avfoundation: answering {}", pending.granted);
     if let Some(invoke) = invoke {
         // SAFETY: the guest passed this block as a `void (^)(BOOL)`.
         unsafe { invoke(pending.handler, i8::from(pending.granted)) };
@@ -176,6 +169,27 @@ const NAMED_STRINGS: &[&str] = &[
     "AVPlayerItemFailedToPlayToEndTimeErrorKey",
     "AVPlayerItemPlaybackStalledNotification",
     "AVURLAssetPreferPreciseDurationAndTimingKey",
+    // The keys of the audio and video settings dictionaries.
+    "AVChannelLayoutKey",
+    "AVEncoderBitRateKey",
+    "AVFormatIDKey",
+    "AVLinearPCMBitDepthKey",
+    "AVLinearPCMIsBigEndianKey",
+    "AVLinearPCMIsFloatKey",
+    "AVLinearPCMIsNonInterleaved",
+    "AVNumberOfChannelsKey",
+    "AVSampleRateKey",
+    "AVVideoCodecKey",
+    "AVVideoCompressionPropertiesKey",
+    "AVVideoHeightKey",
+    "AVVideoScalingModeKey",
+    "AVVideoScalingModeResizeAspect",
+    "AVVideoWidthKey",
+    "AVOutputSettingsPreset640x480",
+    "AVOutputSettingsPreset960x540",
+    "AVOutputSettingsPreset1280x720",
+    "AVOutputSettingsPreset1920x1080",
+    "AVOutputSettingsPreset3840x2160",
 ];
 
 /// AVFoundation's string constants whose text differs from their name.
@@ -183,6 +197,28 @@ const STRINGS: &[(&str, &str)] = &[
     ("_AVAudioTimePitchAlgorithmSpectral", "Spectral"),
     ("_AVAudioTimePitchAlgorithmTimeDomain", "TimeDomain"),
     ("_AVAudioTimePitchAlgorithmVarispeed", "Varispeed"),
+    ("_AVFileTypeAppleM4V", "com.apple.m4v-video"),
+    ("_AVFileTypeMPEG4", "public.mpeg-4"),
+    ("_AVFileTypeQuickTimeMovie", "com.apple.quicktime-movie"),
+    ("_AVVideoAverageBitRateKey", "AverageBitRate"),
+    ("_AVVideoCodecTypeH264", "avc1"),
+    ("_AVVideoExpectedSourceFrameRateKey", "ExpectedFrameRate"),
+    // Capture device and media types.
+    (
+        "_AVCaptureDeviceTypeBuiltInWideAngleCamera",
+        "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+    ),
+    (
+        "_AVCaptureDeviceTypeExternalUnknown",
+        "AVCaptureDeviceTypeExternal",
+    ),
+    ("_AVLayerVideoGravityResize", "AVLayerVideoGravityResize"),
+    ("_AVMediaTypeMuxed", "muxx"),
+    ("_AVVideoCodecTypeJPEG", "jpeg"),
+    (
+        "_AVVideoScalingModeResizeAspectFill",
+        "AVVideoScalingModeResizeAspectFill",
+    ),
 ];
 
 /// The Objective-C class objects and constants exported by AVFoundation.framework.

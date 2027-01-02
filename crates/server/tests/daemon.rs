@@ -60,6 +60,7 @@ fn processes(client: &mut Client) -> Vec<server::protocol::Process> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no fork")]
 fn a_forked_child_is_listed_under_its_parent_and_dropped_once_collected() {
     let _serial = serial();
     let directory = scratch("fork");
@@ -207,6 +208,7 @@ fn serve_reads(socket: &Path, fill: u8, reads: u64, ready: i32, go: i32) -> bool
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no fork")]
 fn a_task_answers_through_the_server_until_it_is_gone() {
     let _serial = serial();
     let directory = scratch("task");
@@ -379,6 +381,7 @@ fn start_with(directory: &Path, init: daemon::Init) -> std::thread::JoinHandle<O
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no fork")]
 fn shutdown_kills_a_process_outside_launchd_that_ignores_sigterm() {
     let _serial = serial();
     let directory = scratch("stubborn");
@@ -426,6 +429,7 @@ fn shutdown_kills_a_process_outside_launchd_that_ignores_sigterm() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "no shell")]
 fn launchd_is_started_first_and_asked_to_stop_last() {
     let _serial = serial();
     let directory = scratch("launchd");
@@ -463,4 +467,55 @@ fn launchd_is_started_first_and_asked_to_stop_last() {
     assert!(starnix::process::process(launchd).is_none_or(|p| p.state == State::Zombie));
     assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "stopped");
     let _ = std::fs::remove_file(&marker);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "no shell")]
+fn a_guest_that_meets_an_idle_server_leaving_is_told_to_wait_for_the_next() {
+    let _serial = serial();
+    let directory = scratch("leaving");
+    // A launchd that takes its time, which is how long the server is leaving.
+    let script = "trap 'sleep 2; exit 0' TERM; while :; do sleep 0.02; done";
+    let options = Options {
+        directory: directory.clone(),
+        linger: Duration::from_millis(50),
+        init: Some(daemon::Init {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            current_dir: std::env::temp_dir(),
+            console: None,
+            ready: None,
+        }),
+    };
+    let server = std::thread::spawn(move || daemon::run(&options).unwrap());
+    let socket = location::socket_in(&directory);
+    let told = (0..50).any(|_| {
+        // Long enough for the server to have been idle.
+        std::thread::sleep(Duration::from_millis(400));
+        let reply = Client::connect(&socket).and_then(|mut client| client.call(&checkin("/a")));
+        matches!(reply, Ok(Reply::Leaving))
+    });
+    assert!(told);
+    assert!(matches!(server.join().unwrap(), Outcome::Finished));
+}
+
+#[test]
+fn a_server_started_while_the_last_one_leaves_takes_its_place() {
+    use libc::os::fd::AsRawFd;
+    let _serial = serial();
+    let directory = scratch("handover");
+    location::prepare(&directory).unwrap();
+    // A server past listening, which holds the lock a little longer.
+    let last = std::fs::File::create(location::lock_in(&directory)).unwrap();
+    // SAFETY: a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(last.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let options = Options {
+        directory: directory.clone(),
+        linger: Duration::ZERO,
+        init: None,
+    };
+    let next = std::thread::spawn(move || daemon::run(&options).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    drop(last);
+    assert!(matches!(next.join().unwrap(), Outcome::Finished));
 }

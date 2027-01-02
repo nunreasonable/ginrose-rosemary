@@ -3,6 +3,7 @@ mod common;
 mod depth_stencil;
 mod heap;
 pub(crate) mod sampler;
+pub(crate) mod surface;
 mod texture;
 mod vertex;
 
@@ -22,29 +23,39 @@ use vertex::*;
 
 pub(crate) use buffer::leaking;
 
-pub(crate) use buffer::new_buffer;
+pub(crate) use buffer::{new_borrowed_buffer, new_buffer, take_modified};
 pub(crate) use depth_stencil::{DepthStencilState, StencilState, new_depth_stencil_state};
 pub(crate) use heap::new_heap;
+#[cfg(test)]
+pub(crate) use heap::placement_of;
 pub(crate) use heap::{heap_buffer_size_and_align, heap_texture_size_and_align};
 pub(crate) use sampler::{SamplerDescriptor, SamplerState, compare_op, new_sampler};
-pub(crate) use texture::{Texture, TextureDescriptor, drawable_texture, new_texture};
+#[cfg(test)]
+pub(crate) use texture::Region;
+pub(crate) use texture::{
+    Texture, TextureDescriptor, drawable_texture, new_internal_attachment, new_texture,
+};
 pub(crate) use vertex::{
     Element, IndexedCollection, VERTEX_SLOTS, VertexAttribute, VertexDescriptor, VertexLayout,
-    orphan, orphan_element,
+    copy_vertex_descriptor, new_empty_vertex_descriptor, orphan, orphan_element,
 };
 
 pub(crate) struct Buffer {
+    pub argument: crate::argument::Token,
     pub gpu: &'static Gpu,
     /// For a buffer with host pages, `buffer` is null: the device reaches
     /// the bytes through [`Buffer::device_buffer`] and [`Buffer::device_range`].
     pub inner: GpuBuffer,
     pub options: u64,
     host: Option<gpu::HostPages>,
+    /// A managed buffer's copy in device memory; see [`Mirror`].
+    mirror: Option<Mirror>,
 }
 
 impl Default for SamplerDescriptor {
     fn default() -> Self {
         Self {
+            support_argument_buffers: false,
             min_filter: 0,
             mag_filter: 0,
             mip_filter: 0,
@@ -89,11 +100,13 @@ impl Default for DepthStencilState {
 pub(crate) fn install() {
     let buffer = object::register::<Buffer>(c"RosemaryMTLBuffer");
     methods!(buffer, {
+        "newTextureWithDescriptor:offset:bytesPerRow:" => texture::buffer_new_texture,
+            c"@40@0:8@16Q24Q32";
         "dealloc" => buffer_dealloc, c"v16@0:8";
         "contents" => buffer_contents, c"^v16@0:8";
         "length" => buffer_length, c"Q16@0:8";
         "storageMode" => buffer_storage_mode, c"Q16@0:8";
-        "didModifyRange:" => crate::no_op, c"v32@0:8{_NSRange=QQ}16";
+        "didModifyRange:" => buffer_did_modify_range, c"v32@0:8{_NSRange=QQ}16";
         "addDebugMarker:range:" => crate::no_op, c"v40@0:8@16{_NSRange=QQ}24";
     });
 
@@ -101,18 +114,25 @@ pub(crate) fn install() {
     let texture = object::register::<Texture>(c"RosemaryMTLTexture");
     methods!(descriptor, {
         "init" => descriptor_init, c"@16@0:8";
+        "copyWithZone:" => descriptor_copy, c"@24@0:8^{_NSZone=}16";
         "resourceOptions" => texture::descriptor_resource_options, c"Q16@0:8";
         "setResourceOptions:" => texture::set_descriptor_resource_options, c"v24@0:8Q16";
         "cpuCacheMode" => crate::zero, c"Q16@0:8";
         "setCpuCacheMode:" => crate::no_op, c"v24@0:8Q16";
         "hazardTrackingMode" => crate::zero, c"Q16@0:8";
         "setHazardTrackingMode:" => crate::no_op, c"v24@0:8Q16";
+        // How a texture's memory is laid out is the Vulkan driver's choice,
+        // as it is Metal's when this is left at its default.
+        "allowGPUOptimizedContents" => crate::device::yes, c"B16@0:8";
+        "setAllowGPUOptimizedContents:" => crate::no_op, c"v20@0:8c16";
     });
     methods!(descriptor.metaclass(), {
         "texture2DDescriptorWithPixelFormat:width:height:mipmapped:"
             => texture::texture_2d_descriptor, c"@44@0:8Q16Q24Q32B40";
         "textureCubeDescriptorWithPixelFormat:size:mipmapped:"
             => texture::texture_cube_descriptor, c"@36@0:8Q16Q24B32";
+        "textureBufferDescriptorWithPixelFormat:width:resourceOptions:usage:"
+            => texture::texture_buffer_descriptor, c"@48@0:8Q16Q24Q32Q40";
     });
     for selector in [
         "setTextureType:",
@@ -175,6 +195,9 @@ pub(crate) fn install() {
         "newTextureViewWithPixelFormat:" => new_texture_view, c"@24@0:8Q16";
         "newTextureViewWithPixelFormat:textureType:levels:slices:" => new_texture_view_range,
             c"@64@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48";
+        "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:"
+            => texture::new_texture_view_swizzled,
+            c"@68@0:8Q16Q24{_NSRange=QQ}32{_NSRange=QQ}48{MTLTextureSwizzleChannels=CCCC}64";
     });
     methods!(texture, {
         "parentTexture" => texture_parent, c"@16@0:8";
@@ -192,6 +215,8 @@ pub(crate) fn install() {
         "setLodMinClamp:" => set_sampler_clamp, c"v20@0:8f16";
         "setLodMaxClamp:" => set_sampler_clamp, c"v20@0:8f16";
         "setLabel:" => crate::no_op, c"v24@0:8@16";
+        "supportArgumentBuffers" => sampler::supports_arguments, c"B16@0:8";
+        "setSupportArgumentBuffers:" => sampler::set_support_arguments, c"v20@0:8B16";
     });
     for selector in [
         "setMinFilter:",
@@ -250,6 +275,7 @@ pub(crate) fn install() {
     let element = object::register::<VertexElement>(c"RosemaryMTLVertexElement");
     methods!(vertex, {
         "init" => vertex_descriptor_init, c"@16@0:8";
+        "reset" => vertex_descriptor_init, c"@16@0:8";
         "layouts" => vertex_layouts, c"@16@0:8";
         "attributes" => vertex_attributes, c"@16@0:8";
         "dealloc" => vertex_descriptor_dealloc, c"v16@0:8";

@@ -167,7 +167,7 @@ impl Dialog {
         }
 
         let transparent = sdl3::video::is_wayland();
-        let alert = Alert {
+        let mut alert = Alert {
             message: request.message.clone(),
             informative: request.informative.clone(),
             rich_informative: request.rich_informative.clone(),
@@ -210,6 +210,10 @@ impl Dialog {
             }
             return None;
         };
+        if !transparent {
+            alert.rounded =
+                sdl3::video::round_corners(window, f64::from(theme.alert_corner_radius));
+        }
         let parent = parent();
         if modal && !parent.is_null() {
             sdl3::video::set_window_modal_for(window, parent);
@@ -369,7 +373,9 @@ impl Dialog {
                     return Outcome::Answered(answer);
                 }
             }
-            Event::WindowResized { window, .. } | Event::WindowBackingChanged { window }
+            Event::WindowResized { window, .. }
+            | Event::WindowBackingChanged { window }
+            | Event::WindowExposed { window }
                 if ours(window) =>
             {
                 self.paint();
@@ -387,14 +393,11 @@ impl Dialog {
             | Event::TextEditing { window, .. }
             | Event::MouseButton { window, .. }
             | Event::MouseWheel { window, .. }
+            | Event::Pinch { window, .. }
             | Event::WindowFocus { window, .. }
             | Event::WindowState { window }
             | Event::WindowHitTest { window }
                 if ours(window) => {}
-            Event::Other(sdl3::video::event_type::WINDOW_EXPOSED) => {
-                self.paint();
-                return Outcome::Passed;
-            }
             Event::Other(sdl3::video::event_type::SYSTEM_THEME_CHANGED) => {
                 self.theme = theme();
                 self.paint();
@@ -441,9 +444,10 @@ fn dump(id: u32, surface: &sdl3::video::Presentation, pixels: &[u8]) {
 }
 
 /// The window a dialog is modal for: the key window, or any of the program's.
-fn parent() -> sdl3::Window {
+pub(crate) fn parent() -> sdl3::Window {
     // SDL leaves a child of a hidden window unmapped, so a program that
-    // ordered its only window out before alerting would get no dialog at all.
+    // ordered its only window out before alerting would get no dialog at all,
+    // and a Cocoa sheet on a hidden window shows the window again.
     let shown = |window: sdl3::Window| {
         !window.is_null() && sdl3::video::window_flags(window) & sdl3::video::flags::HIDDEN == 0
     };
@@ -522,7 +526,7 @@ pub fn run_with_accessories(request: &Request) -> Option<(usize, bool, Vec<bool>
 /// A dialog up without a caller waiting on it, and what to do with its answer.
 struct Modeless {
     dialog: Dialog,
-    answered: Box<dyn FnOnce(usize)>,
+    answered: Box<dyn FnOnce(usize, Vec<bool>)>,
 }
 
 thread_local! {
@@ -531,12 +535,12 @@ thread_local! {
 }
 
 /// Show `request` and return at once; `answered` is called with the button
-/// chosen, from the program's event pump. The window's id, or `None` when no
-/// dialog could be shown.
+/// chosen and the accessory checkboxes' states, from the program's event pump.
+/// The window's id, or `None` when no dialog could be shown.
 ///
 /// The program's other windows go on taking input, as an `NSPanel` ordered
 /// front rather than run modally does.
-pub fn show(request: &Request, answered: impl FnOnce(usize) + 'static) -> Option<u32> {
+pub fn show(request: &Request, answered: impl FnOnce(usize, Vec<bool>) + 'static) -> Option<u32> {
     let dialog = Dialog::open(request, false)?;
     let id = dialog.id;
     MODELESS.with_borrow_mut(|open| {
@@ -546,6 +550,18 @@ pub fn show(request: &Request, answered: impl FnOnce(usize) + 'static) -> Option
         })
     });
     Some(id)
+}
+
+/// Close the modeless dialog `id` unanswered, as a program taking its sheet
+/// down itself does.
+pub fn dismiss(id: u32) {
+    let gone = MODELESS.with_borrow_mut(|open| {
+        let at = open.iter().position(|m| m.dialog.id == id)?;
+        Some(open.remove(at))
+    });
+    if let Some(modeless) = gone {
+        modeless.dialog.close();
+    }
 }
 
 /// Bring the modeless dialog `id` back to the front; false when it has been
@@ -574,8 +590,15 @@ pub(crate) fn deliver(event: &sdl3::video::Event) -> bool {
     });
     // Out of the borrow: the answer may well open another dialog.
     if let Some((modeless, answer)) = answered {
+        let states = modeless
+            .dialog
+            .alert
+            .accessories
+            .iter()
+            .map(|item| item.checked)
+            .collect();
         modeless.dialog.close();
-        (modeless.answered)(answer);
+        (modeless.answered)(answer, states);
     }
     taken
 }
@@ -610,6 +633,9 @@ fn modal_loop(dialog: &mut Dialog) -> (usize, bool) {
         // for as long as the dialog is up.
         crate::opengl::release_for_other_threads();
         crate::script::run();
+        // Modal input restrictions do not suspend SDL surface creation or
+        // completion of Metal readbacks on the video thread.
+        crate::event::service_presentation_only();
         let scripted = MODAL.with_borrow_mut(|modal| modal.as_mut()?.1.pop_front());
         let Some(event) = scripted.or_else(|| sdl3::video::wait(50)) else {
             continue;
@@ -634,7 +660,8 @@ fn modal_loop(dialog: &mut Dialog) -> (usize, bool) {
             | Event::TextEditing { .. }
             | Event::MouseMotion { .. }
             | Event::MouseButton { .. }
-            | Event::MouseWheel { .. } => {}
+            | Event::MouseWheel { .. }
+            | Event::Pinch { .. } => {}
             Event::WindowClosed { .. } | Event::WindowHitTest { .. } => {}
             other => crate::event::deliver_past_modal(other),
         }

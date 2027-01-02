@@ -1,11 +1,11 @@
 use core::ffi::c_void;
 
-use microlift::arch::x86_64::context::RegisterContext;
-
 use crate::abi::{AbiError, Callbacks, GuestMemory, Result};
+use crate::guest::GuestContext;
 
 use super::bad_pointer;
 use super::host::host_or_refuse;
+use crate::shims::bind;
 
 /// Byte offset of `invoke` in a `Block_layout`: `isa`, `flags`, `reserved`.
 const INVOKE_OFFSET: u64 = 16;
@@ -19,6 +19,33 @@ const COPY_OFFSET: u64 = 16;
 const DISPOSE_OFFSET: u64 = 24;
 /// `BLOCK_HAS_COPY_DISPOSE`: the descriptor carries the two helper pointers.
 const BLOCK_HAS_COPY_DISPOSE: u32 = 1 << 25;
+/// `BLOCK_SMALL_DESCRIPTOR`: the descriptor holds 32-bit offsets instead.
+const BLOCK_SMALL_DESCRIPTOR: u32 = 1 << 22;
+/// `BLOCK_HAS_SIGNATURE`: a type encoding follows the helpers, or the size
+/// where there are none.
+const BLOCK_HAS_SIGNATURE: u32 = 1 << 30;
+const SIGNATURE_OFFSET: u64 = 16;
+const SIGNATURE_AFTER_HELPERS_OFFSET: u64 = 32;
+/// Byte offsets in a `Block_byref`: `isa`, `forwarding`, then `flags` and
+/// `size`, then the `keep` and `destroy` helpers when the flags say so.
+const BYREF_FLAGS_OFFSET: u64 = 16;
+const BYREF_KEEP_OFFSET: u64 = 24;
+const BYREF_DESTROY_OFFSET: u64 = 32;
+/// `BLOCK_BYREF_HAS_COPY_DISPOSE`: the byref carries `keep` and `destroy`.
+const BLOCK_BYREF_HAS_COPY_DISPOSE: u32 = 1 << 25;
+/// `_Block_object_assign`'s field kinds, from libclosure's `Block_private.h`.
+const BLOCK_FIELD_IS_OBJECT: u32 = 3;
+const BLOCK_FIELD_IS_BLOCK: u32 = 7;
+const BLOCK_FIELD_IS_BYREF: u32 = 8;
+const BLOCK_FIELD_IS_WEAK: u32 = 16;
+const BLOCK_BYREF_CALLER: u32 = 128;
+/// A `__weak __block` variable, which is still copied with its helpers.
+const BLOCK_FIELD_IS_WEAK_BYREF: u32 = BLOCK_FIELD_IS_BYREF | BLOCK_FIELD_IS_WEAK;
+const BLOCK_FIELD_MASK: u32 = BLOCK_FIELD_IS_OBJECT
+    | BLOCK_FIELD_IS_BLOCK
+    | BLOCK_FIELD_IS_BYREF
+    | BLOCK_FIELD_IS_WEAK
+    | BLOCK_BYREF_CALLER;
 
 /// Replace every guest code pointer reachable from the block at `block` with a thunk,
 /// in place.
@@ -85,9 +112,9 @@ fn block_classes() -> &'static [u64] {
 
 /// Whether `object` is a block literal, judged by its `isa`.
 ///
-/// For an argument typed as a plain `id`: the runtime copies a block it is
-/// asked to retain, which runs the block's copy helper, so the helpers must be
-/// thunked before the host sees it - see [`substitute_block`].
+/// For an argument typed as a plain `id`: the host may copy the block, which
+/// runs the block's copy helper, so the helpers must be thunked before the host
+/// sees it - see [`substitute_block`].
 pub(crate) fn is_block(object: u64, mem: &dyn GuestMemory) -> bool {
     // Objects are aligned; a tagged pointer or a misaligned value is not one,
     // and is not worth the mapping check a read would cost.
@@ -98,8 +125,39 @@ pub(crate) fn is_block(object: u64, mem: &dyn GuestMemory) -> bool {
     if mem.read(object, &mut isa).is_err() {
         return false;
     }
-    let isa = u64::from_le_bytes(isa);
-    isa != 0 && block_classes().contains(&isa)
+    is_block_class(u64::from_le_bytes(isa))
+}
+
+/// Whether `class` is one of the block literal classes, which is what a block's `isa`
+/// holds: [`is_block`] for a caller that already has the object's class.
+pub(crate) fn is_block_class(class: u64) -> bool {
+    class != 0 && block_classes().contains(&class)
+}
+
+/// The address of the type encoding in `block`'s descriptor, if `block` is a
+/// block that carries one and whose `invoke` is `invoke`.
+pub(crate) fn signature_invoked_at(
+    symbol: &str,
+    block: u64,
+    invoke: u64,
+    mem: &mut dyn GuestMemory,
+) -> Option<u64> {
+    if !is_block(block, mem)
+        || read_u64(symbol, mem, block.wrapping_add(INVOKE_OFFSET)).ok()? != invoke
+    {
+        return None;
+    }
+    let flags = read_u32(symbol, mem, block.wrapping_add(FLAGS_OFFSET)).ok()?;
+    if flags & BLOCK_HAS_SIGNATURE == 0 || flags & BLOCK_SMALL_DESCRIPTOR != 0 {
+        return None;
+    }
+    let descriptor = read_u64(symbol, mem, block.wrapping_add(DESCRIPTOR_OFFSET)).ok()?;
+    let offset = match flags & BLOCK_HAS_COPY_DISPOSE {
+        0 => SIGNATURE_OFFSET,
+        _ => SIGNATURE_AFTER_HELPERS_OFFSET,
+    };
+    let signature = read_u64(symbol, mem, descriptor.wrapping_add(offset)).ok()?;
+    (signature != 0).then_some(signature)
 }
 
 fn read_u64(symbol: &str, mem: &mut dyn GuestMemory, at: u64) -> Result<u64> {
@@ -131,6 +189,9 @@ fn call_block(symbol: &str, host: u64, args: &[u64]) {
             [a, b, c] => {
                 core::mem::transmute::<u64, extern "C" fn(u64, u64, u64)>(host)(*a, *b, *c)
             }
+            [a, b, c, d] => {
+                core::mem::transmute::<u64, extern "C" fn(u64, u64, u64, u64)>(host)(*a, *b, *c, *d)
+            }
             _ => unreachable!("unsupported block dispatch arity for {symbol}"),
         }
     }
@@ -139,11 +200,11 @@ fn call_block(symbol: &str, host: u64, args: &[u64]) {
 /// `void dispatch_async(dispatch_queue_t queue, dispatch_block_t block)`
 fn dispatch_async(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (queue, block) = (ctx.rdi, ctx.rsi);
+    let (queue, block) = (ctx.arg(0), ctx.arg(1));
     if block == 0 {
         return Err(bad_pointer(symbol, 0));
     }
@@ -156,16 +217,17 @@ fn dispatch_async(
 /// `void dispatch_sync(dispatch_queue_t queue, dispatch_block_t block)`
 fn dispatch_sync(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (queue, block) = (ctx.rdi, ctx.rsi);
+    let (queue, block) = (ctx.arg(0), ctx.arg(1));
     if block == 0 {
         return Err(bad_pointer(symbol, 0));
     }
     substitute_block(symbol, block, mem, callbacks)?;
-    call_block(symbol, host_or_refuse(symbol)?, &[queue, block]);
+    let host = host_or_refuse(symbol)?;
+    crate::siginfo::during_host_call(|| call_block(symbol, host, &[queue, block]));
     Ok(())
 }
 
@@ -173,11 +235,11 @@ fn dispatch_sync(
 /// dispatch_block_t block)`
 fn dispatch_after(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (when, queue, block) = (ctx.rdi, ctx.rsi, ctx.rdx);
+    let (when, queue, block) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     if block == 0 {
         return Err(bad_pointer(symbol, 0));
     }
@@ -189,11 +251,11 @@ fn dispatch_after(
 /// `void dispatch_once(dispatch_once_t *predicate, dispatch_block_t block)`
 fn dispatch_once(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (predicate, block) = (ctx.rdi, ctx.rsi);
+    let (predicate, block) = (ctx.arg(0), ctx.arg(1));
     if predicate == 0 || block == 0 {
         return Err(bad_pointer(
             symbol,
@@ -205,17 +267,50 @@ fn dispatch_once(
     Ok(())
 }
 
-/// `void *_Block_copy(const void *block)`
-fn block_copy(
+/// `void qsort_b(void *base, size_t nel, size_t width, int (^compar)(const
+/// void *, const void *))`: the block is called before the sort returns.
+fn qsort_b(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let block = ctx.rdi;
+    let (base, nel, width, block) = (ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3));
+    if block == 0 {
+        return Err(bad_pointer(symbol, 0));
+    }
+    substitute_block(symbol, block, mem, callbacks)?;
+    call_block(symbol, host_or_refuse(symbol)?, &[base, nel, width, block]);
+    Ok(())
+}
+
+/// `void dyld_get_image_versions(const struct mach_header *, void (^)(dyld_platform_t,
+/// uint32_t, uint32_t))`: the block is called before the function returns.
+fn dyld_get_image_versions(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (header, block) = (ctx.arg(0), ctx.arg(1));
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    call_block(symbol, host_or_refuse(symbol)?, &[header, block]);
+    Ok(())
+}
+
+/// `void *_Block_copy(const void *block)`
+fn block_copy(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let block = ctx.arg(0);
     // A null block is legal here in a way it is not for `dispatch_async`.
     if block == 0 {
-        ctx.rax = 0;
+        ctx.set_ret(0);
         return Ok(());
     }
     substitute_block(symbol, block, mem, callbacks)?;
@@ -232,7 +327,59 @@ fn block_copy(
     // so the copy helper this call runs is native.
     let f: extern "C" fn(u64) -> u64 =
         unsafe { core::mem::transmute::<u64, extern "C" fn(u64) -> u64>(host) };
-    ctx.rax = f(block);
+    ctx.set_ret(f(block));
+    Ok(())
+}
+
+/// Replace a `__block` variable's `keep` and `destroy` helpers with thunks, in
+/// place.
+fn substitute_byref(
+    symbol: &str,
+    byref: u64,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let flags = read_u32(symbol, mem, byref.wrapping_add(BYREF_FLAGS_OFFSET))?;
+    if flags & BLOCK_BYREF_HAS_COPY_DISPOSE == 0 {
+        return Ok(());
+    }
+    for offset in [BYREF_KEEP_OFFSET, BYREF_DESTROY_OFFSET] {
+        substitute_pointer(symbol, byref.wrapping_add(offset), mem, callbacks)?;
+    }
+    Ok(())
+}
+
+/// `void _Block_object_assign(void *destination, const void *object, int flags)`
+///
+/// A guest copy helper hands the host the blocks and `__block` variables its
+/// block captured, and copying those runs *their* helpers, which no other
+/// boundary has thunked.
+fn block_object_assign(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (destination, object, flags) = (ctx.arg(0), ctx.arg(1), ctx.arg(2) as u32);
+    if object != 0 {
+        match flags & BLOCK_FIELD_MASK {
+            BLOCK_FIELD_IS_BLOCK => substitute_block(symbol, object, mem, callbacks)?,
+            BLOCK_FIELD_IS_BYREF | BLOCK_FIELD_IS_WEAK_BYREF => {
+                substitute_byref(symbol, object, mem, callbacks)?
+            }
+            // An object, or a field a byref's own helper assigns: no helper runs.
+            _ => {}
+        }
+    }
+    // The selected runtime's, for [`block_copy`]'s reason.
+    let host = crate::objc::host::symbol(symbol).ok_or_else(|| AbiError::NoShim {
+        symbol: symbol.to_string(),
+    })?;
+    // SAFETY: `host` is a `_Block_object_assign`, two pointers and an `int`
+    // in, nothing out; any helper it runs is a thunk by the lines above.
+    let f: extern "C" fn(u64, u64, i32) =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, i32)>(host) };
+    f(destination, object, flags as i32);
     Ok(())
 }
 
@@ -240,11 +387,11 @@ fn block_copy(
 /// dispatch_block_t block)`
 fn dispatch_group_notify(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (group, queue, block) = (ctx.rdi, ctx.rsi, ctx.rdx);
+    let (group, queue, block) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     if block == 0 {
         return Err(bad_pointer(symbol, 0));
     }
@@ -256,11 +403,11 @@ fn dispatch_group_notify(
 /// `void dispatch_group_async(dispatch_group_t, dispatch_queue_t, dispatch_block_t)`
 fn dispatch_group_async(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (group, queue, block) = (ctx.rdi, ctx.rsi, ctx.rdx);
+    let (group, queue, block) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
     if block == 0 {
         return Err(bad_pointer(symbol, 0));
     }
@@ -274,11 +421,11 @@ fn dispatch_group_async(
 /// (^block)(CFRunLoopObserverRef, CFRunLoopActivity))`
 fn run_loop_observer_create_with_handler(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let block = ctx.r8;
+    let block = ctx.arg(4);
     if block == 0 {
         return Err(bad_pointer(symbol, 0));
     }
@@ -290,7 +437,13 @@ fn run_loop_observer_create_with_handler(
     // thunks by the line above.
     let f: extern "C" fn(u64, u64, u8, i64, u64) -> u64 =
         unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, u8, i64, u64) -> u64>(host) };
-    ctx.rax = f(ctx.rdi, ctx.rsi, ctx.rdx as u8, ctx.rcx as i64, block);
+    ctx.set_ret(f(
+        ctx.arg(0),
+        ctx.arg(1),
+        ctx.arg(2) as u8,
+        ctx.arg(3) as i64,
+        block,
+    ));
     Ok(())
 }
 
@@ -298,11 +451,11 @@ fn run_loop_observer_create_with_handler(
 /// dispatch_queue_t queue, dispatch_block_t destructor)`
 fn dispatch_data_create(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let destructor = ctx.rcx;
+    let destructor = ctx.arg(3);
     if destructor != 0
         && !(darwin::libc_backend::using_builtin()
             && destructor == darwin::dispatch::data::destructor_free())
@@ -316,7 +469,12 @@ fn dispatch_data_create(
     let f: extern "C" fn(*const c_void, u64, u64, u64) -> u64 = unsafe {
         core::mem::transmute::<u64, extern "C" fn(*const c_void, u64, u64, u64) -> u64>(host)
     };
-    ctx.rax = f(ctx.rdi as *const c_void, ctx.rsi, ctx.rdx, destructor);
+    ctx.set_ret(f(
+        ctx.arg(0) as *const c_void,
+        ctx.arg(1),
+        ctx.arg(2),
+        destructor,
+    ));
     Ok(())
 }
 
@@ -326,15 +484,97 @@ fn dispatch_data_create(
 /// the call returns. A nil block is legal for the two setters.
 fn object_and_block(
     symbol: &str,
-    ctx: &mut RegisterContext,
+    ctx: &mut dyn GuestContext,
     mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    let (object, block) = (ctx.rdi, ctx.rsi);
+    let (object, block) = (ctx.arg(0), ctx.arg(1));
     if block != 0 {
         substitute_block(symbol, block, mem, callbacks)?;
     }
     call_block(symbol, host_or_refuse(symbol)?, &[object, block]);
+    Ok(())
+}
+
+/// `uint32_t notify_register_dispatch(const char *name, int *out_token,
+/// dispatch_queue_t queue, void (^handler)(int token))`
+fn notify_register_dispatch(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let handler = ctx.arg(3);
+    if handler != 0 {
+        substitute_block(symbol, handler, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: the symbol [`shim_for`] matched, whose declaration is the one
+    // above: four pointers, and a 32-bit status.
+    let f: extern "C" fn(u64, u64, u64, u64) -> u32 =
+        unsafe { core::mem::transmute::<u64, extern "C" fn(u64, u64, u64, u64) -> u32>(host) };
+    ctx.set_ret(f(ctx.arg(0), ctx.arg(1), ctx.arg(2), handler).into());
+    Ok(())
+}
+
+/// `bool xpc_dictionary_apply(xpc_object_t, applier)` and `xpc_array_apply`:
+/// an object and a block run before the call returns, whose answer is the
+/// call's.
+fn object_and_applier(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (object, block) = (ctx.arg(0), ctx.arg(1));
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    let host = host_or_refuse(symbol)?;
+    // SAFETY: both appliers' entry points take an object and a block and
+    // answer a `bool`.
+    let completed = unsafe {
+        core::mem::transmute::<u64, extern "C" fn(u64, u64) -> bool>(host)(object, block)
+    };
+    ctx.set_ret(completed as u64);
+    Ok(())
+}
+
+/// `void xpc_connection_send_message_with_reply(xpc_connection_t, xpc_object_t,
+/// dispatch_queue_t, xpc_handler_t)`: the block is the fourth argument.
+fn xpc_send_with_reply(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (connection, message, queue, block) = (ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3));
+    if block == 0 {
+        return Err(bad_pointer(symbol, 0));
+    }
+    substitute_block(symbol, block, mem, callbacks)?;
+    call_block(
+        symbol,
+        host_or_refuse(symbol)?,
+        &[connection, message, queue, block],
+    );
+    Ok(())
+}
+
+/// `void CFRunLoopPerformBlock(CFRunLoopRef, CFTypeRef mode, block)`: two
+/// objects, then a block the run loop copies.
+fn run_loop_perform_block(
+    symbol: &str,
+    ctx: &mut dyn GuestContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let (run_loop, mode, block) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
+    if block == 0 {
+        return Err(bad_pointer(symbol, 0));
+    }
+    substitute_block(symbol, block, mem, callbacks)?;
+    call_block(symbol, host_or_refuse(symbol)?, &[run_loop, mode, block]);
     Ok(())
 }
 
@@ -348,19 +588,66 @@ pub type Shim = crate::signal::Shim;
 /// libdispatch.
 pub fn shim_for(name: &str) -> Option<Shim> {
     match name {
-        "dispatch_async" => Some(dispatch_async),
-        "dispatch_sync" => Some(dispatch_sync),
-        "dispatch_after" => Some(dispatch_after),
-        "dispatch_once" => Some(dispatch_once),
-        "dispatch_data_create" => Some(dispatch_data_create),
-        "dispatch_group_notify" => Some(dispatch_group_notify),
-        "dispatch_group_async" => Some(dispatch_group_async),
-        "CFRunLoopObserverCreateWithHandler" => Some(run_loop_observer_create_with_handler),
-        "nw_path_monitor_set_update_handler"
-        | "nw_path_monitor_set_cancel_handler"
-        | "nw_path_enumerate_interfaces" => Some(object_and_block),
+        "dispatch_async" => Some(bind!(callback "dispatch_async" => dispatch_async)),
+        "dispatch_sync" => Some(bind!(callback "dispatch_sync" => dispatch_sync)),
+        "dispatch_after" => Some(bind!(callback "dispatch_after" => dispatch_after)),
+        "dispatch_once" => Some(bind!(callback "dispatch_once" => dispatch_once)),
+        "dispatch_data_create" => {
+            Some(bind!(callback "dispatch_data_create" => dispatch_data_create))
+        }
+        "dispatch_group_notify" => {
+            Some(bind!(callback "dispatch_group_notify" => dispatch_group_notify))
+        }
+        "dispatch_group_async" => {
+            Some(bind!(callback "dispatch_group_async" => dispatch_group_async))
+        }
+        "CFRunLoopPerformBlock" => {
+            Some(bind!(callback "CFRunLoopPerformBlock" => run_loop_perform_block))
+        }
+        "CFRunLoopObserverCreateWithHandler" => Some(
+            bind!(callback "CFRunLoopObserverCreateWithHandler" => run_loop_observer_create_with_handler),
+        ),
+        "notify_register_dispatch" => {
+            Some(bind!(callback "notify_register_dispatch" => notify_register_dispatch))
+        }
+        "nw_path_monitor_set_update_handler" => {
+            Some(bind!(callback "nw_path_monitor_set_update_handler" => object_and_block))
+        }
+        "nw_path_monitor_set_cancel_handler" => {
+            Some(bind!(callback "nw_path_monitor_set_cancel_handler" => object_and_block))
+        }
+        "dispatch_source_set_event_handler" => {
+            Some(bind!(callback "dispatch_source_set_event_handler" => object_and_block))
+        }
+        "dispatch_source_set_cancel_handler" => {
+            Some(bind!(callback "dispatch_source_set_cancel_handler" => object_and_block))
+        }
+        "nw_path_enumerate_interfaces" => {
+            Some(bind!(callback "nw_path_enumerate_interfaces" => object_and_block))
+        }
+        "xpc_connection_set_event_handler" => {
+            Some(bind!(callback "xpc_connection_set_event_handler" => object_and_block))
+        }
+        "xpc_connection_send_barrier" => {
+            Some(bind!(callback "xpc_connection_send_barrier" => object_and_block))
+        }
+        "xpc_connection_send_message_with_reply" => {
+            Some(bind!(callback "xpc_connection_send_message_with_reply" => xpc_send_with_reply))
+        }
+        "xpc_dictionary_apply" => {
+            Some(bind!(callback "xpc_dictionary_apply" => object_and_applier))
+        }
+        "xpc_array_apply" => Some(bind!(callback "xpc_array_apply" => object_and_applier)),
+        "qsort_b" => Some(bind!(callback "qsort_b" => qsort_b)),
+        "dyld_get_image_versions" => {
+            Some(bind!(callback "dyld_get_image_versions" => dyld_get_image_versions))
+        }
         // Both spellings.
-        "_Block_copy" | "Block_copy" => Some(block_copy),
+        "_Block_copy" => Some(bind!(callback "_Block_copy" => block_copy)),
+        "Block_copy" => Some(bind!(callback "Block_copy" => block_copy)),
+        "_Block_object_assign" => {
+            Some(bind!(callback "_Block_object_assign" => block_object_assign))
+        }
         _ => None,
     }
 }

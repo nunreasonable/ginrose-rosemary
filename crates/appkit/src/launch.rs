@@ -38,7 +38,8 @@ pub enum Outcome {
 fn describe(bundle: &Path) -> Option<Application> {
     let layout = foundation::bundle::Layout::at(bundle)?;
     // One application however its path is spelled.
-    let canonical = std::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
+    let canonical =
+        libc::os::fs::canonicalize(&layout.root).unwrap_or_else(|_| layout.root.clone());
     let guest = prefix::ns::to_guest(&canonical).unwrap_or(canonical);
     let name = layout
         .display_name()
@@ -79,6 +80,7 @@ fn truthy(value: &Value) -> bool {
 /// Without a process server every launch is a new instance, as it was before
 /// there was one to ask.
 pub fn launch(bundle: &Path, launch: Launch, urls: &[String]) -> Result<Outcome, String> {
+    let _host = darwin::syscall::ScopedHostSyscallContext::new();
     if !server::client::configured() {
         return Ok(Outcome::Run);
     }
@@ -118,6 +120,7 @@ pub fn is_launch_url(argument: &str) -> bool {
 
 /// The instance a launch of the host path `bundle` would be handed to.
 pub(crate) fn running_instance(bundle: &Path, launch: Launch) -> Option<Application> {
+    let _host = darwin::syscall::ScopedHostSyscallContext::new();
     let wanted = describe(bundle)?;
     server::client::applications(None)?
         .into_iter()
@@ -354,11 +357,10 @@ fn reopen() {
     if let Some(window) = crate::window::all().into_iter().find(|w| miniaturized(*w)) {
         // SAFETY: `-deminiaturize:` is `void (id, SEL, id)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-            f(
+            objc::msg_send!(
                 window,
                 objc::sel::get("deminiaturize:"),
-                std::ptr::null_mut(),
+                std::ptr::null_mut() => Id; ()
             );
         }
         return;

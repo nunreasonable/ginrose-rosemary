@@ -28,9 +28,42 @@ pub struct CpuTicks {
     pub idle: u64,
 }
 
-pub fn page_size() -> u64 {
+/// Swap space, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Swap {
+    pub total: u64,
+    pub free: u64,
+}
+
+/// The sysctl through which the Rosemary hypervisor companion says what its
+/// kernel maps and protects memory in, an `int`. Any other kernel answers `ENOENT`.
+pub const HV_PAGE_SIZE_SYSCTL: &core::ffi::CStr = c"rosemary.hv.page_size";
+
+#[static_init::dynamic]
+static PROTECTION_GRANULE: u64 = sys::protection_granule().unwrap_or_else(page_size);
+
+/// The smallest range the kernel maps and protects, which may be finer than
+/// the [`page_size`] processes are told to lay themselves out by.
+#[inline(always)]
+pub fn protection_granule() -> u64 {
+    *PROTECTION_GRANULE
+}
+
+#[static_init::dynamic]
+static PAGE_SIZE: u64 = {
     // SAFETY: `sysconf` only reads its argument.
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as u64
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    // Every supported host fixes this at exec; guessing would misalign every mapping.
+    u64::try_from(size)
+        .ok()
+        .filter(|size| size.is_power_of_two())
+        .expect("sysconf(_SC_PAGESIZE) did not give a page size")
+};
+
+/// The page size processes lay themselves out by.
+#[inline(always)]
+pub fn page_size() -> u64 {
+    *PAGE_SIZE
 }
 
 pub fn memory() -> Memory {
@@ -39,6 +72,11 @@ pub fn memory() -> Memory {
 
 pub fn cpu_ticks() -> CpuTicks {
     sys::cpu_ticks()
+}
+
+/// The same for each processor, where the host keeps them apart.
+pub fn cpu_ticks_each() -> Option<Vec<CpuTicks>> {
+    sys::cpu_ticks_each()
 }
 
 /// Physical cores, where the host can tell them from SMT threads.
@@ -51,13 +89,38 @@ pub fn cpu_brand() -> Option<String> {
     sys::cpu_brand()
 }
 
+/// Processor packages - sockets - however many cores each carries.
+pub fn packages() -> Option<u32> {
+    sys::packages()
+}
+
+/// The CPU's nominal clock in hertz, or its highest where the host does not
+/// say which is nominal.
+pub fn cpu_frequency() -> Option<u64> {
+    sys::cpu_frequency()
+}
+
+/// When the machine booted, on the wall clock.
+pub fn boot_time() -> Option<std::time::SystemTime> {
+    sys::booted()
+}
+
+pub fn swap() -> Option<Swap> {
+    sys::swap()
+}
+
+/// The most processes the system runs at once.
+pub fn max_processes() -> Option<u32> {
+    sys::max_processes()
+}
+
 /// A UUID that names this machine and stays the same across boots.
 pub fn host_uuid() -> Option<[u8; 16]> {
     sys::host_uuid()
 }
 
 /// Sixteen bytes from 32 hex digits, with or without a UUID's dashes.
-#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let mut digits = text.trim().bytes().filter(|&b| b != b'-');
     let mut out = [0u8; 16];
@@ -94,5 +157,17 @@ mod tests {
     #[test]
     fn there_is_at_least_one_core() {
         assert!(physical_cores().is_none_or(|cores| cores >= 1));
+        assert!(packages().is_none_or(|packages| packages >= 1));
+    }
+
+    #[test]
+    fn the_machine_booted_in_the_past() {
+        let now = std::time::SystemTime::now();
+        assert!(boot_time().is_none_or(|booted| booted < now));
+    }
+
+    #[test]
+    fn free_swap_fits_in_the_total() {
+        assert!(swap().is_none_or(|swap| swap.free <= swap.total));
     }
 }

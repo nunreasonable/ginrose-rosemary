@@ -27,6 +27,12 @@ pub(crate) fn install() {
     add(meta, "superclass", superclass as Imp, c"#16@0:8");
     add(
         meta,
+        "isSubclassOfClass:",
+        is_subclass_of as Imp,
+        c"B24@0:8#16",
+    );
+    add(
+        meta,
         "instancesRespondToSelector:",
         instances_respond as Imp,
         c"B24@0:8:16",
@@ -67,6 +73,7 @@ pub(crate) fn install() {
     add(class, "class", class_of as Imp, c"#16@0:8");
     add(class, "superclass", instance_superclass as Imp, c"#16@0:8");
     add(class, "isEqual:", is_equal as Imp, c"B24@0:8@16");
+    add(class, "isEqualTo:", is_equal_to as Imp, c"B24@0:8@16");
     add(class, "hash", hash as Imp, c"Q16@0:8");
     add(class, "isKindOfClass:", is_kind_of as Imp, c"B24@0:8#16");
     add(
@@ -109,7 +116,136 @@ pub(crate) fn install() {
         does_not_recognize as Imp,
         c"v24@0:8:16",
     );
+    add(
+        meta,
+        "resolveInstanceMethod:",
+        resolve_nothing as Imp,
+        c"B24@0:8:16",
+    );
+    add(
+        meta,
+        "resolveClassMethod:",
+        resolve_nothing as Imp,
+        c"B24@0:8:16",
+    );
+    add(
+        class,
+        "forwardingTargetForSelector:",
+        no_forwarding_target as Imp,
+        c"@24@0:8:16",
+    );
 
+    crate::class::register_pair(class);
+    install_proxy();
+    install_protocol(class);
+}
+
+/// `Protocol`, the class every protocol is an instance of. Its behaviour is
+/// `NSObject`'s: what a program asks of a protocol goes through the
+/// `protocol_*` functions.
+fn install_protocol(object: &'static crate::class::Class) {
+    if let Some(class) = crate::class::allocate_pair(Some(object), c"Protocol", 0) {
+        crate::class::register_pair(class);
+    }
+}
+
+/// `+resolveInstanceMethod:` and `+resolveClassMethod:` as `NSObject` has
+/// them: nothing added. The lookup skips a class whose resolver is this.
+unsafe extern "C" fn resolve_nothing(_receiver: Id, _sel: Sel, _selector: Sel) -> bool {
+    false
+}
+
+pub(crate) fn default_resolver() -> *const c_void {
+    resolve_nothing as *const c_void
+}
+
+/// `-forwardingTargetForSelector:` as `NSObject` has it: none.
+unsafe extern "C" fn no_forwarding_target(_receiver: Id, _sel: Sel, _selector: Sel) -> Id {
+    std::ptr::null_mut()
+}
+
+pub(crate) fn default_forwarding_target() -> *const c_void {
+    no_forwarding_target as *const c_void
+}
+
+unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
+    true
+}
+
+/// `NSProxy`, Foundation's other root class: an object that stands in for
+/// another and forwards what it does not answer itself. Declared here rather
+/// than in Foundation because a root class's memory management is the
+/// runtime's.
+///
+/// FIXME (ACCURACY): forwarding reaches a target through
+/// `-forwardingTargetForSelector:` only; `-forwardInvocation:` needs
+/// `NSInvocation`, which this runtime does not have.
+fn install_proxy() {
+    let Some(class) = crate::class::allocate_pair(None, c"NSProxy", 0) else {
+        return;
+    };
+    let meta = class.metaclass();
+    add(meta, "alloc", alloc as Imp, c"@16@0:8");
+    add(
+        meta,
+        "allocWithZone:",
+        alloc_with_zone as Imp,
+        c"@24@0:8^v16",
+    );
+    add(meta, "class", class_of_class as Imp, c"#16@0:8");
+    add(meta, "initialize", initialize as Imp, c"v16@0:8");
+    add(meta, "load", initialize as Imp, c"v16@0:8");
+    add(meta, "respondsToSelector:", responds as Imp, c"B24@0:8:16");
+    add(
+        meta,
+        "resolveInstanceMethod:",
+        resolve_nothing as Imp,
+        c"B24@0:8:16",
+    );
+    add(
+        meta,
+        "resolveClassMethod:",
+        resolve_nothing as Imp,
+        c"B24@0:8:16",
+    );
+    add(class, "dealloc", dealloc as Imp, c"v16@0:8");
+    add(class, "retain", retain as Imp, c"@16@0:8");
+    add(class, "release", release as Imp, c"v16@0:8");
+    add(class, "autorelease", autorelease as Imp, c"@16@0:8");
+    add(class, "retainCount", retain_count as Imp, c"Q16@0:8");
+    add(class, "self", itself as Imp, c"@16@0:8");
+    add(class, "class", class_of as Imp, c"#16@0:8");
+    add(class, "superclass", instance_superclass as Imp, c"#16@0:8");
+    add(class, "isEqual:", is_equal as Imp, c"B24@0:8@16");
+    add(class, "hash", hash as Imp, c"Q16@0:8");
+    add(class, "isKindOfClass:", is_kind_of as Imp, c"B24@0:8#16");
+    add(
+        class,
+        "isMemberOfClass:",
+        is_member_of as Imp,
+        c"B24@0:8#16",
+    );
+    add(class, "respondsToSelector:", responds as Imp, c"B24@0:8:16");
+    add(class, "isProxy", yes as Imp, c"B16@0:8");
+    add(class, "zone", zone as Imp, c"^{_NSZone=}16@0:8");
+    add(
+        class,
+        "conformsToProtocol:",
+        instance_conforms as Imp,
+        c"B24@0:8@16",
+    );
+    add(
+        class,
+        "forwardingTargetForSelector:",
+        no_forwarding_target as Imp,
+        c"@24@0:8:16",
+    );
+    add(
+        class,
+        "doesNotRecognizeSelector:",
+        does_not_recognize as Imp,
+        c"v24@0:8:16",
+    );
     crate::class::register_pair(class);
 }
 
@@ -228,6 +364,14 @@ unsafe extern "C" fn superclass(receiver: Id, _sel: Sel) -> Id {
         .map_or(std::ptr::null_mut(), |c| crate::class::ptr(c) as Id)
 }
 
+/// `+isSubclassOfClass:`, which a class answers yes to for itself.
+unsafe extern "C" fn is_subclass_of(receiver: Id, _sel: Sel, class: Id) -> bool {
+    // SAFETY: a class.
+    unsafe { as_class(receiver) }
+        .chain()
+        .any(|c| std::ptr::eq(crate::class::ptr(c), class as *const Class))
+}
+
 unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
     // SAFETY: an instance.
     unsafe { crate::object::class_of(receiver) }
@@ -237,6 +381,19 @@ unsafe extern "C" fn instance_superclass(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn is_equal(receiver: Id, _sel: Sel, other: Id) -> bool {
     receiver == other
+}
+
+/// `-isEqualTo:`, of `NSComparisonMethods`: the receiver's own `-isEqual:`.
+unsafe extern "C" fn is_equal_to(receiver: Id, _sel: Sel, other: Id) -> bool {
+    let Some(method) = (unsafe { crate::object::class_of(receiver) })
+        .and_then(|class| class.method(crate::sel::get("isEqual:")))
+    else {
+        return false;
+    };
+    // SAFETY: `-isEqual:` is `BOOL (id, SEL, id)`.
+    let f: unsafe extern "C" fn(Id, Sel, Id) -> bool =
+        unsafe { std::mem::transmute(method.implementation()) };
+    unsafe { f(receiver, crate::sel::get("isEqual:"), other) }
 }
 
 unsafe extern "C" fn hash(receiver: Id, _sel: Sel) -> usize {
@@ -263,10 +420,16 @@ unsafe extern "C" fn is_kind_of(receiver: Id, _sel: Sel, class: Id) -> bool {
     mine.chain().any(|c| std::ptr::eq(c, theirs))
 }
 
+/// `[self class] == class`, as Apple has it: sent, so an object that answers
+/// `-class` with a class other than its `isa` (a KVO-notifying object, a
+/// proxy) is a member of the class it answers.
 unsafe extern "C" fn is_member_of(receiver: Id, _sel: Sel, class: Id) -> bool {
-    // SAFETY: an instance.
-    unsafe { crate::object::class_of(receiver) }
-        .is_some_and(|c| std::ptr::eq(c, class as *const Class))
+    // SAFETY: `Class (id, SEL)`.
+    let mine = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(crate::msg::entry());
+        f(receiver, crate::sel::get("class"))
+    };
+    !mine.is_null() && mine == class
 }
 
 unsafe extern "C" fn responds(receiver: Id, _sel: Sel, selector: Sel) -> bool {
@@ -362,15 +525,9 @@ fn protocol_of(protocol: Id) -> Option<&'static crate::protocol::Protocol> {
 }
 
 unsafe extern "C" fn does_not_recognize(receiver: Id, _sel: Sel, selector: Sel) {
-    // SAFETY: an instance.
-    let class = unsafe { crate::object::class_of(receiver) };
-    let name = class.map_or("nil", |c| c.name_str());
-    let selector = match selector.is_null() {
-        true => std::borrow::Cow::Borrowed("<null selector>"),
-        // SAFETY: a registered selector is its own NUL-terminated name.
-        false => unsafe { CStr::from_ptr(selector) }.to_string_lossy(),
-    };
-    crate::fail!("unrecognized selector sent to instance of {name}: {selector}");
+    // SAFETY: the receiver of a message, so a live object.
+    let line = unsafe { crate::msg::describe_unrecognised(receiver, selector) };
+    crate::fail!("{line}");
 }
 
 /// `-copy` is `[self copyWithZone:nil]`, sent rather than looked up here.
@@ -490,6 +647,41 @@ mod tests {
         assert_eq!(DESTRUCTED.with(|d| d.borrow().clone()), ["derived", "base"]);
     }
 
+    /// Allocated by the host and by `+alloc` alike.
+    #[test]
+    fn an_instance_has_its_cxx_ivars_constructed_once_from_the_root_down() {
+        thread_local!(static CONSTRUCTED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) });
+        unsafe extern "C" fn base(receiver: Id, _sel: Sel) -> Id {
+            CONSTRUCTED.with(|c| c.borrow_mut().push("base"));
+            receiver
+        }
+        unsafe extern "C" fn derived(receiver: Id, _sel: Sel) -> Id {
+            CONSTRUCTED.with(|c| c.borrow_mut().push("derived"));
+            receiver
+        }
+        let construct = sel::get(".cxx_construct");
+        let root = crate::class::lookup(c"NSObject").expect("NSObject");
+        let mut class = root;
+        for (name, imp) in [
+            (c"RosemaryConstructBase", Some(base as Imp)),
+            (c"RosemaryConstructMiddle", None),
+            (c"RosemaryConstructDerived", Some(derived as Imp)),
+        ] {
+            class = crate::class::allocate_pair(Some(class), name, 0).expect("a fresh name");
+            if let Some(imp) = imp {
+                assert!(class.add_method(construct, imp, c"@16@0:8"));
+            }
+            crate::class::register_pair(class);
+        }
+
+        crate::object::create_instance(class, 0);
+        assert_eq!(CONSTRUCTED.take(), ["base", "derived"]);
+        // SAFETY: a registered class, whose `+alloc` is `NSObject`'s.
+        unsafe { alloc(crate::class::ptr(class) as Id, sel::get("alloc")) };
+        assert_eq!(CONSTRUCTED.take(), ["base", "derived"]);
+    }
+
     #[test]
     fn method_for_selector_answers_the_installed_imp() {
         let object = instance(c"RosemaryMethodForA");
@@ -562,5 +754,43 @@ mod tests {
         // SAFETY: `+copy` is `id (Class, SEL)`.
         let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(imp) };
         unsafe { f(class, sel::get("copy")) }
+    }
+
+    thread_local! {
+        static INITIALIZED: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn record_initialize(receiver: Id, _sel: Sel) {
+        // SAFETY: the receiver is a class.
+        let name = unsafe { crate::class::from_ptr(receiver as *const Class) }
+            .expect("a class")
+            .name_str()
+            .to_string();
+        INITIALIZED.with(|i| i.borrow_mut().push(name));
+    }
+
+    /// `+initialize` runs once per class before its first message, superclass
+    /// first; a subclass without its own runs the inherited one as itself.
+    #[test]
+    fn initialize_is_sent_once_per_class_superclass_first() {
+        crate::bootstrap();
+        let nsobject = crate::class::lookup(c"NSObject").expect("NSObject");
+        let base = crate::class::allocate_pair(Some(nsobject), c"RosemaryInitBase", 0)
+            .expect("a fresh name");
+        base.metaclass()
+            .add_method(sel::get("initialize"), record_initialize as Imp, c"v16@0:8");
+        crate::class::register_pair(base);
+        let derived = crate::class::allocate_pair(Some(base), c"RosemaryInitDerived", 0)
+            .expect("a fresh name");
+        crate::class::register_pair(derived);
+
+        crate::class::ensure_initialized(derived);
+        crate::class::ensure_initialized(derived.metaclass());
+        crate::class::ensure_initialized(base);
+        assert_eq!(
+            INITIALIZED.with(|i| i.borrow().clone()),
+            ["RosemaryInitBase", "RosemaryInitDerived"]
+        );
     }
 }

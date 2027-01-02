@@ -12,12 +12,13 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
-use microlift::arch::x86_64::context::RegisterContext;
 use microlift::backend::CraneliftBackend;
+use microlift::core::aggregate::{Layout, Place, Where};
 use microlift::os::get_host_calling_conv;
 
 use crate::abi::ArgType as T;
-use crate::abi::aggregate::{Aggregate, Eightbyte, GuestClass, HostClass, Shape};
+use crate::abi::aggregate::{Aggregate, Eightbyte, HostClass, Shape};
+use crate::guest::{Guest, GuestContext, VECTOR_ARGS, with_guest};
 use crate::vm::{Vm, VmError};
 
 /// The result slot a trampoline gives [`typed_entry`] to fill: four doubles, the
@@ -25,10 +26,14 @@ use crate::vm::{Vm, VmError};
 /// runtime will carry back through a SysV host's hidden buffer.
 const RESULT_BYTES: usize = 32;
 
+/// Whether the host passes an aggregate no register holds as a pointer to a copy,
+/// rather than on the stack.
+const INDIRECT_BY_POINTER: bool = cfg!(any(target_arch = "aarch64", windows));
+
 /// Integer argument registers the guest's convention uses.
-const GUEST_INT_ARGS: usize = 6;
-/// Vector argument registers the guest's convention uses.
-const GUEST_FP_ARGS: usize = 8;
+fn int_args() -> usize {
+    with_guest!(C => C::new().int_arg_count())
+}
 
 /// One compiled trampoline.
 pub struct Thunk {
@@ -36,13 +41,24 @@ pub struct Thunk {
     pub guest: u64,
     /// Its own address - what the host is given.
     pub host: u64,
-    /// Keeps the JIT module, and therefore `host`'s pages, mapped.
-    _backend: CraneliftBackend,
+    /// Keeps `host` callable.
+    _code: Code,
+    /// Typed callbacks keep their signature at a stable address until this thunk dies.
+    _signature: Option<Box<ThunkSignature>>,
+}
+
+/// What `host` is.
+enum Code {
+    /// A trampoline compiled for this guest address alone; the module keeps its
+    /// pages mapped.
+    Compiled { _backend: CraneliftBackend },
+    /// A stub entering a shared [`Template`], which lives for the process.
+    Stub { _stub: crate::thunk_stub::Stub },
 }
 
 // SAFETY: as for `Translation` in `crate::cache`, and for the same reason. A
 // thunk is immutable once compiled; `host` is an address the *host* calls, from
-// whichever thread it likes, which is the entire point of it. `_backend` is held
+// whichever thread it likes, which is the entire point of it. `code` is held
 // to keep that address mapped and is never read again.
 unsafe impl Send for Thunk {}
 unsafe impl Sync for Thunk {}
@@ -50,6 +66,9 @@ unsafe impl Sync for Thunk {}
 /// Every thunk handed out, both ways round.
 pub struct ThunkTable {
     by_guest: BTreeMap<u64, Thunk>,
+    // One guest entry can be registered with different callback prototypes.
+    // Neither a generic thunk nor a differently typed one may be reused.
+    typed_by_guest: BTreeMap<u64, Vec<(ThunkSignature, Thunk)>>,
     by_host: BTreeMap<u64, u64>,
 }
 
@@ -57,6 +76,7 @@ impl ThunkTable {
     pub fn new() -> Self {
         ThunkTable {
             by_guest: BTreeMap::new(),
+            typed_by_guest: BTreeMap::new(),
             by_host: BTreeMap::new(),
         }
     }
@@ -66,25 +86,57 @@ impl ThunkTable {
         self.by_guest.get(&guest).map(|t| t.host)
     }
 
+    /// A typed thunk for the exact guest address and callback signature.
+    pub fn typed_host_for(&self, guest: u64, signature: &ThunkSignature) -> Option<u64> {
+        self.typed_by_guest
+            .get(&guest)?
+            .iter()
+            .find(|(s, _)| s == signature)
+            .map(|(_, t)| t.host)
+    }
+
     /// The guest address behind a thunk, if this is one.
     pub fn guest_for(&self, host: u64) -> Option<u64> {
         self.by_host.get(&host).copied()
     }
 
-    /// How many distinct guest pointers have crossed outward.
+    /// How many native thunks this table owns, including typed variants.
     pub fn len(&self) -> usize {
-        self.by_guest.len()
+        self.by_host.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_guest.is_empty()
+        self.by_host.is_empty()
     }
 
-    pub fn insert(&mut self, thunk: Thunk) -> u64 {
+    /// Add a typed thunk, unless one for the same guest and signature already exists.
+    ///
+    /// Returns the host address to hand out and whether `thunk` was the one kept. The
+    /// first thunk wins: its address may already be in host hands, so it must stay
+    /// mapped, and a racing duplicate that never left this table is the one dropped.
+    pub fn insert_typed(&mut self, signature: ThunkSignature, thunk: Thunk) -> (u64, bool) {
+        if let Some(existing) = self.typed_host_for(thunk.guest, &signature) {
+            return (existing, false);
+        }
+        let (guest, host) = (thunk.guest, thunk.host);
+        self.by_host.insert(host, guest);
+        self.typed_by_guest
+            .entry(guest)
+            .or_default()
+            .push((signature, thunk));
+        (host, true)
+    }
+
+    /// Add a generic thunk, unless the guest address already has one. As for
+    /// [`ThunkTable::insert_typed`], the first thunk wins.
+    pub fn insert(&mut self, thunk: Thunk) -> (u64, bool) {
+        if let Some(existing) = self.host_for(thunk.guest) {
+            return (existing, false);
+        }
         let (guest, host) = (thunk.guest, thunk.host);
         self.by_host.insert(host, guest);
         self.by_guest.insert(guest, thunk);
-        host
+        (host, true)
     }
 
     /// A snapshot of both directions, for [`ThunkView`].
@@ -92,7 +144,7 @@ impl ThunkTable {
         ThunkView {
             by_guest: self.by_guest.iter().map(|(g, t)| (*g, t.host)).collect(),
             by_host: self.by_host.iter().map(|(h, g)| (*h, *g)).collect(),
-            count: self.by_guest.len(),
+            count: self.by_host.len(),
         }
     }
 }
@@ -158,6 +210,15 @@ pub(crate) fn with_current<R>(vm: &Vm, f: impl FnOnce() -> R) -> R {
 /// thunk on a thread that has never been inside [`with_current`].
 pub fn publish(vm: &'static Vm) {
     PUBLISHED.store(vm as *const Vm as *mut Vm, Ordering::Release);
+    crate::fork::guard();
+    vm.start_tiering();
+}
+
+/// The VM published for the whole process, if any.
+pub(crate) fn published() -> Option<&'static Vm> {
+    let p = PUBLISHED.load(Ordering::Acquire);
+    // SAFETY: only `publish` stores here, and it takes a `&'static Vm`.
+    (!p.is_null()).then(|| unsafe { &*p })
 }
 
 /// The VM this thread is executing, if any.
@@ -179,6 +240,7 @@ pub(crate) fn current() -> Option<&'static Vm> {
 
 /// A callback whose argument and return types are known, as the emitted trampoline and
 /// the Rust entry both need them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ThunkSignature {
     /// `self` and `_cmd` included: these are the arguments the guest really
     /// takes, in order.
@@ -188,6 +250,8 @@ pub struct ThunkSignature {
     /// How each parameter arrives from the *host*, flattened to the scalars the
     /// trampoline's own signature declares.
     host_leaves: Vec<Vec<T>>,
+    /// Where the guest's convention puts them.
+    guest: Layout,
 }
 
 /// Why a callback's shape cannot be carried, in the register a refusal uses.
@@ -196,11 +260,10 @@ type Unsupported = &'static str;
 impl ThunkSignature {
     /// Decide the host-side shape of every argument, or say what stopped it.
     ///
-    /// An aggregate's host placement is indistinguishable from its leaves' - an HFA of
-    /// *n* occupies the same registers as *n* floating-point arguments, and a composite
-    /// of at most sixteen bytes the same as one or two integer ones - which is what
-    /// lets the trampoline declare a signature of plain scalars and still be called
-    /// correctly by AAPCS64.
+    /// An HFA occupies the same registers as its floating-point members and a
+    /// composite of at most sixteen bytes as one or two integers. Larger AAPCS64
+    /// composites arrive as pointers to a caller-owned copy; SysV composites
+    /// instead occupy the incoming stack argument area.
     pub fn new(params: Vec<Shape>, returns: Option<Shape>) -> Result<Self, Unsupported> {
         let mut host_leaves = Vec::with_capacity(params.len());
         for shape in &params {
@@ -222,19 +285,11 @@ impl ThunkSignature {
                             Eightbyte::Integer => T::UnsignedDoubleword,
                         })
                         .collect(),
-                    // AAPCS64 copies an argument this large to the *caller's*
-                    // stack, and the trampoline would have to find it there.
-                    // SysV puts it in the callee's own incoming stack area,
-                    // which Cranelift declares as a `StructArgument` - so the
-                    // trampoline is handed its address and this shape is
-                    // carried. The leaves here are the spill slot's words and
-                    // not declared parameters; see [`build_typed`].
-                    HostClass::Indirect => {
-                        if cfg!(target_arch = "aarch64") {
-                            return Err("takes an aggregate too large for AAPCS64's registers");
-                        }
-                        vec![T::UnsignedDoubleword; agg.size.div_ceil(8)]
-                    }
+                    // Both hosts deliver an address for a large composite.
+                    // AAPCS64 passes a pointer in the next integer argument
+                    // slot; SysV uses the incoming stack argument area.
+                    // These leaves describe the spill words, not ABI parameters.
+                    HostClass::Indirect => vec![T::UnsignedDoubleword; agg.size.div_ceil(8)],
                 },
             });
         }
@@ -253,14 +308,23 @@ impl ThunkSignature {
             if cfg!(target_arch = "aarch64") {
                 return Err("returns an aggregate too large for AAPCS64's registers");
             }
-            if agg.size > RESULT_BYTES {
-                return Err("returns an aggregate larger than this runtime buffers");
-            }
         }
+        if let Some(Shape::Struct(agg)) = &returns
+            && agg.size > RESULT_BYTES
+        {
+            return Err("returns an aggregate larger than this runtime buffers");
+        }
+        let result = returns.clone().unwrap_or(Shape::Scalar(T::None));
+        let shapes: Vec<Shape> = std::iter::once(result)
+            .chain(params.iter().cloned())
+            .collect();
+        let guest = crate::abi::marshal::guest_layout(&shapes)
+            .ok_or("the guest ABI cannot place its arguments")?;
         Ok(ThunkSignature {
             params,
             returns,
             host_leaves,
+            guest,
         })
     }
 
@@ -398,18 +462,205 @@ fn copy_out(
 /// Compile a trampoline that re-enters the guest at `guest_va`, placing arguments by
 /// `signature` rather than by the generic shape.
 ///
-/// The generic thunk takes six integer and eight floating-point registers because it
-/// has no types to work from.
+/// The generic thunk takes every argument register the guest has because it has no types
+/// to work from.
 pub(crate) fn build_typed(guest_va: u64, signature: ThunkSignature) -> Result<Thunk, VmError> {
-    let conv = get_host_calling_conv();
+    build_typed_with_entry(
+        guest_va,
+        signature,
+        typed_entry as *const () as usize as u64,
+    )
+}
+
+fn build_typed_with_entry(
+    guest_va: u64,
+    signature: ThunkSignature,
+    host_entry: u64,
+) -> Result<Thunk, VmError> {
     let fail = |reason: String| VmError::Thunk {
         guest: guest_va,
         reason,
     };
+    if let Some(stub) = from_template(Some(&signature), host_entry, guest_va).map_err(fail)? {
+        return Ok(stub);
+    }
+    let descriptor = Box::new(signature);
+    let func = typed_function(&descriptor, host_entry, GuestAddress::Constant(guest_va))
+        .map_err(fail)?
+        .0;
+    let (backend, host) = compile(func).map_err(fail)?;
+    Ok(Thunk {
+        guest: guest_va,
+        host,
+        _code: Code::Compiled { _backend: backend },
+        _signature: Some(descriptor),
+    })
+}
+
+/// Compile a trampoline that re-enters the guest at `guest_va`.
+pub(crate) fn build(guest_va: u64) -> Result<Thunk, VmError> {
+    let fail = |reason: String| VmError::Thunk {
+        guest: guest_va,
+        reason,
+    };
+    let entry = thunk_entry as *const () as usize as u64;
+    if let Some(stub) = from_template(None, entry, guest_va).map_err(fail)? {
+        return Ok(stub);
+    }
+    let func = generic_function(GuestAddress::Constant(guest_va))
+        .map_err(fail)?
+        .0;
+    let (backend, host) = compile(func).map_err(fail)?;
+    Ok(Thunk {
+        guest: guest_va,
+        host,
+        _code: Code::Compiled { _backend: backend },
+        _signature: None,
+    })
+}
+
+/// Where a trampoline gets the guest address it re-enters.
+#[derive(Clone, Copy)]
+enum GuestAddress {
+    /// Compiled in: a trampoline for one guest function.
+    Constant(u64),
+    /// One integer argument after the declared ones: a [`Template`].
+    Argument,
+}
+
+/// One trampoline per signature and Rust entry, entered through a
+/// [`crate::thunk_stub`] stub per guest function.
+struct Template {
+    /// `None` for the generic shape.
+    signature: Option<Box<ThunkSignature>>,
+    host_entry: u64,
+    /// The integer argument register the guest address arrives in.
+    register: usize,
+    code: u64,
+    _backend: CraneliftBackend,
+}
+
+// SAFETY: as for `Thunk`: immutable once compiled, and the module is held only to
+// keep `code` mapped.
+unsafe impl Send for Template {}
+
+/// Every template compiled, kept for the life of the process because stubs
+/// handed to the host name them.
+static TEMPLATES: std::sync::Mutex<Vec<Template>> = std::sync::Mutex::new(Vec::new());
+
+/// A stub thunk for `guest_va` through the template for `signature` and
+/// `host_entry`, compiling the template the first time; `Ok(None)` when the
+/// signature leaves no integer argument register for the guest address.
+fn from_template(
+    signature: Option<&ThunkSignature>,
+    host_entry: u64,
+    guest_va: u64,
+) -> Result<Option<Thunk>, String> {
+    let mut templates = TEMPLATES.lock().unwrap_or_else(|e| e.into_inner());
+    let found = templates
+        .iter()
+        .find(|t| t.host_entry == host_entry && t.signature.as_deref() == signature);
+    let (register, code) = match found {
+        Some(template) => (template.register, template.code),
+        None => {
+            let signature = signature.map(|s| Box::new(s.clone()));
+            let built = match signature.as_deref() {
+                Some(sig) => typed_function(sig, host_entry, GuestAddress::Argument),
+                None => generic_function(GuestAddress::Argument),
+            };
+            let (func, Some(register)) = built? else {
+                return Ok(None);
+            };
+            let (backend, code) = compile(func)?;
+            templates.push(Template {
+                signature,
+                host_entry,
+                register,
+                code,
+                _backend: backend,
+            });
+            (register, code)
+        }
+    };
+    drop(templates);
+    let Some(stub) = crate::thunk_stub::allocate(register, guest_va, code) else {
+        return Ok(None);
+    };
+    Ok(Some(Thunk {
+        guest: guest_va,
+        host: stub.address(),
+        _code: Code::Stub { _stub: stub },
+        _signature: None,
+    }))
+}
+
+/// Which integer argument register comes after `sig`'s parameters, or `None` if
+/// none is left or a parameter's placement is not one this can count.
+fn next_integer_register(sig: &Signature) -> Option<usize> {
+    let mut used = 0;
+    for param in &sig.params {
+        match param.purpose {
+            // x8 on AAPCS64, outside the argument registers; the first argument
+            // register on SysV.
+            ArgumentPurpose::StructReturn if cfg!(target_arch = "aarch64") => {}
+            // Copied to the stack.
+            ArgumentPurpose::StructArgument(_) => {}
+            // A register goes by its argument's position, whichever kind it is.
+            _ if cfg!(windows) => used += 1,
+            _ if param.value_type.is_float() => {}
+            _ if param.value_type.is_int() && param.value_type.bits() <= 64 => used += 1,
+            _ => return None,
+        }
+    }
+    (used < crate::thunk_stub::ARGUMENT_REGISTERS).then_some(used)
+}
+
+/// Declares the guest address as a trailing integer parameter under
+/// [`GuestAddress::Argument`], returning the register it arrives in.
+fn declare_guest(sig: &mut Signature, guest: GuestAddress) -> Result<Option<usize>, ()> {
+    match guest {
+        GuestAddress::Constant(_) => Ok(None),
+        GuestAddress::Argument => {
+            let register = next_integer_register(sig).ok_or(())?;
+            sig.params.push(AbiParam::new(types::I64));
+            Ok(Some(register))
+        }
+    }
+}
+
+/// The guest address inside the function, given its entry block's parameters.
+fn guest_value(
+    b: &mut FunctionBuilder,
+    guest: GuestAddress,
+    params: &[cranelift_codegen::ir::Value],
+) -> cranelift_codegen::ir::Value {
+    match guest {
+        GuestAddress::Constant(va) => b.ins().iconst(types::I64, va as i64),
+        GuestAddress::Argument => *params.last().expect("declared by `declare_guest`"),
+    }
+}
+
+fn compile(func: Function) -> Result<(CraneliftBackend, u64), String> {
+    let mut backend = crate::jit::backend().map_err(|e| e.to_string())?;
+    let code = backend.compile(func).map_err(|e| e.to_string())?;
+    Ok((backend, code as usize as u64))
+}
+
+/// A trampoline for `signature` that calls `host_entry`, and the register the
+/// guest address arrives in under [`GuestAddress::Argument`].
+///
+/// Under [`GuestAddress::Argument`] a signature with no register to spare yields
+/// `(_, None)` rather than a function.
+fn typed_function(
+    signature: &ThunkSignature,
+    host_entry: u64,
+    guest: GuestAddress,
+) -> Result<(Function, Option<usize>), String> {
+    let conv = get_host_calling_conv();
 
     // The host machine this trampoline is being built for. Cranelift's frontend
     // is told rather than asked; see [`crate::jit::frontend_config`].
-    let frontend = crate::jit::frontend_config().map_err(|e| fail(e.to_string()))?;
+    let frontend = crate::jit::frontend_config().map_err(|e| e.to_string())?;
     let ptr = frontend.pointer_type();
 
     let incoming = signature.incoming();
@@ -428,13 +679,23 @@ pub(crate) fn build_typed(guest_va: u64, signature: ThunkSignature) -> Result<Th
             Incoming::Leaf { ty, .. } => AbiParam::new(ThunkSignature::cl_type(*ty)),
             // Rounded up because the backend requires whole eightbytes, which is
             // also what the caller reserved: SysV pads a stack argument out.
-            Incoming::Aggregate { size, .. } => AbiParam::special(
-                ptr,
-                ArgumentPurpose::StructArgument(size.next_multiple_of(8) as u32),
-            ),
+            Incoming::Aggregate { size, .. } => {
+                if INDIRECT_BY_POINTER {
+                    // Cranelift does not support StructArgument there.
+                    AbiParam::new(ptr)
+                } else {
+                    AbiParam::special(
+                        ptr,
+                        ArgumentPurpose::StructArgument(size.next_multiple_of(8) as u32),
+                    )
+                }
+            }
         });
     }
-    let ret_leaves = signature.return_leaves().map_err(|e| fail(e.to_string()))?;
+    let Ok(register) = declare_guest(&mut sig, guest) else {
+        return Ok((Function::new(), None));
+    };
+    let ret_leaves = signature.return_leaves().map_err(|e| e.to_string())?;
     for (ty, _) in &ret_leaves {
         sig.returns.push(AbiParam::new(*ty));
     }
@@ -479,29 +740,51 @@ pub(crate) fn build_typed(guest_va: u64, signature: ThunkSignature) -> Result<Th
             // through it into the words the entry expects to find them in.
             Incoming::Aggregate { word, size } => {
                 for i in 0..size.div_ceil(8) {
-                    let w = b
-                        .ins()
-                        .load(types::I64, MemFlagsData::trusted(), v, (i * 8) as i32);
+                    let offset = i * 8;
+                    let bytes = (size - offset).min(8);
+                    // A SysV caller reserved whole eightbytes (see the
+                    // `StructArgument` above); any other caller's copy is only
+                    // the object's own size, so its last partial eightbyte is
+                    // read a byte at a time.
+                    let w = if bytes == 8 || !INDIRECT_BY_POINTER {
+                        b.ins()
+                            .load(types::I64, MemFlagsData::trusted(), v, offset as i32)
+                    } else {
+                        let mut w = b.ins().iconst(types::I64, 0);
+                        for j in 0..bytes {
+                            let byte = b.ins().load(
+                                types::I8,
+                                MemFlagsData::trusted(),
+                                v,
+                                (offset + j) as i32,
+                            );
+                            let byte = b.ins().uextend(types::I64, byte);
+                            let byte = b.ins().ishl_imm_u(byte, (j * 8) as i64);
+                            w = b.ins().bor(w, byte);
+                        }
+                        w
+                    };
                     b.ins().stack_store(ptr, w, spill, ((word + i) * 8) as i32);
                 }
             }
         }
     }
 
-    let desc = Box::leak(Box::new(signature)) as *const ThunkSignature;
-    let desc = b.ins().iconst(types::I64, desc as usize as i64);
+    // The caller keeps `signature` at this address for as long as the function
+    // can be called: a thunk's own box, or a template's.
+    let desc = b
+        .ins()
+        .iconst(types::I64, std::ptr::from_ref(signature) as usize as i64);
     let spill_ptr = b.ins().stack_addr(types::I64, spill, 0);
     let out_ptr = b.ins().stack_addr(types::I64, out, 0);
-    let guest = b.ins().iconst(types::I64, guest_va as i64);
+    let guest = guest_value(&mut b, guest, &params);
 
     let mut callee_sig = Signature::new(conv);
     for _ in 0..4 {
         callee_sig.params.push(AbiParam::new(types::I64));
     }
     let callee_sig = b.import_signature(callee_sig);
-    let callee = b
-        .ins()
-        .iconst(types::I64, typed_entry as *const () as usize as i64);
+    let callee = b.ins().iconst(types::I64, host_entry as i64);
     b.ins()
         .call_indirect(callee_sig, callee, &[guest, desc, spill_ptr, out_ptr]);
 
@@ -519,34 +802,36 @@ pub(crate) fn build_typed(guest_va: u64, signature: ThunkSignature) -> Result<Th
         b.ins().return_(&rets);
     }
     b.finalize(frontend);
-
-    let mut backend = crate::jit::backend().map_err(|e| fail(e.to_string()))?;
-    let code = backend.compile(func).map_err(|e| fail(e.to_string()))?;
-    Ok(Thunk {
-        guest: guest_va,
-        host: code as usize as u64,
-        _backend: backend,
-    })
+    Ok((func, register))
 }
 
-/// Compile a trampoline that re-enters the guest at `guest_va`.
-pub(crate) fn build(guest_va: u64) -> Result<Thunk, VmError> {
+/// The generic trampoline: as many arguments as the guest has registers for, since a bare
+/// function pointer says nothing about its own shape.
+///
+/// FIXME (ACCURACY): Windows gives a floating-point argument its position's register,
+/// so the eight declared here are only what followed the integers. A callback that takes
+/// one sooner needs a [`ThunkSignature`].
+///
+/// As for
+/// [`typed_function`], `(_, None)` under [`GuestAddress::Argument`] when no
+/// register is left for the guest address.
+fn generic_function(guest: GuestAddress) -> Result<(Function, Option<usize>), String> {
     let conv = get_host_calling_conv();
-    let fail = |reason: String| VmError::Thunk {
-        guest: guest_va,
-        reason,
-    };
+    let int_args = int_args();
 
     let mut sig = Signature::new(conv);
-    for _ in 0..GUEST_INT_ARGS {
+    for _ in 0..int_args {
         sig.params.push(AbiParam::new(types::I64));
     }
-    for _ in 0..GUEST_FP_ARGS {
+    for _ in 0..VECTOR_ARGS {
         sig.params.push(AbiParam::new(types::F64));
     }
+    let Ok(register) = declare_guest(&mut sig, guest) else {
+        return Ok((Function::new(), None));
+    };
     sig.returns.push(AbiParam::new(types::I64));
 
-    let frontend = crate::jit::frontend_config().map_err(|e| fail(e.to_string()))?;
+    let frontend = crate::jit::frontend_config().map_err(|e| e.to_string())?;
     let ptr = frontend.pointer_type();
 
     let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig);
@@ -555,12 +840,12 @@ pub(crate) fn build(guest_va: u64) -> Result<Thunk, VmError> {
 
     let ints = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        (GUEST_INT_ARGS * 8) as u32,
+        (int_args * 8) as u32,
         3,
     ));
     let floats = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        (GUEST_FP_ARGS * 8) as u32,
+        (VECTOR_ARGS * 8) as u32,
         3,
     ));
 
@@ -570,16 +855,16 @@ pub(crate) fn build(guest_va: u64) -> Result<Thunk, VmError> {
     b.seal_block(entry);
 
     let params: Vec<_> = b.block_params(entry).to_vec();
-    for (i, &v) in params.iter().take(GUEST_INT_ARGS).enumerate() {
+    for (i, &v) in params.iter().take(int_args).enumerate() {
         b.ins().stack_store(ptr, v, ints, (i * 8) as i32);
     }
-    for (i, &v) in params.iter().skip(GUEST_INT_ARGS).enumerate() {
+    for (i, &v) in params.iter().skip(int_args).take(VECTOR_ARGS).enumerate() {
         b.ins().stack_store(ptr, v, floats, (i * 8) as i32);
     }
 
     let int_ptr = b.ins().stack_addr(types::I64, ints, 0);
     let fp_ptr = b.ins().stack_addr(types::I64, floats, 0);
-    let guest = b.ins().iconst(types::I64, guest_va as i64);
+    let guest = guest_value(&mut b, guest, &params);
 
     let mut callee_sig = Signature::new(conv);
     callee_sig.params.push(AbiParam::new(types::I64));
@@ -597,81 +882,63 @@ pub(crate) fn build(guest_va: u64) -> Result<Thunk, VmError> {
     let result = b.inst_results(call)[0];
     b.ins().return_(&[result]);
     b.finalize(frontend);
-
-    let mut backend = crate::jit::backend().map_err(|e| fail(e.to_string()))?;
-    let code = backend.compile(func).map_err(|e| fail(e.to_string()))?;
-    Ok(Thunk {
-        guest: guest_va,
-        host: code as usize as u64,
-        _backend: backend,
-    })
+    Ok((func, register))
 }
 
-/// The guest's argument registers, being filled.
-///
-/// SysV AMD64 allocates them in declaration order and - the rule that matters for
-/// aggregates - moves the *whole* aggregate to memory if the registers it needs are not
-/// all still free.
-#[derive(Default)]
+/// The registers and stack a guest function is called with.
 struct GuestArgs {
     ints: Vec<u64>,
-    sse: Vec<u64>,
+    fps: Vec<u64>,
+    /// Where it is to leave a result, if the convention has a register for that alone.
+    indirect_result: Option<u64>,
     stack: Vec<u8>,
+    /// Aggregates it is given the addresses of.
+    copies: Vec<Vec<u64>>,
 }
 
 impl GuestArgs {
-    fn push_int(&mut self, v: u64) {
-        match self.ints.len() < GUEST_INT_ARGS {
-            true => self.ints.push(v),
-            false => self.stack.extend_from_slice(&v.to_le_bytes()),
+    fn put(&mut self, at: Where, word: u64) {
+        match at {
+            // Both conventions hand registers of a class out in order.
+            Where::Int(_) => self.ints.push(word),
+            Where::Fp(_) => self.fps.push(word),
+            Where::IndirectResult => self.indirect_result = Some(word),
+            Where::Stack(offset) => self.put_bytes(offset, &word.to_le_bytes()),
         }
     }
 
-    fn push_sse(&mut self, bits: u64) {
-        match self.sse.len() < GUEST_FP_ARGS {
-            true => self.sse.push(bits),
-            false => self.stack.extend_from_slice(&bits.to_le_bytes()),
-        }
+    /// Store as much of `bytes` as the stack area holds. What a narrow argument's word
+    /// has past its own slot, the next argument covers.
+    fn put_bytes(&mut self, offset: u64, bytes: &[u8]) {
+        let area = &mut self.stack[offset as usize..];
+        let len = bytes.len().min(area.len());
+        area[..len].copy_from_slice(&bytes[..len]);
     }
 
-    /// Place an aggregate whose bytes are `raw`, by SysV's classification.
-    fn push_aggregate(&mut self, agg: &Aggregate, raw: &[u8]) {
-        let eightbytes = |raw: &[u8], i: usize| {
-            let mut word = [0u8; 8];
-            let start = i * 8;
-            let take = raw.len().saturating_sub(start).min(8);
-            word[..take].copy_from_slice(&raw[start..start + take]);
-            u64::from_le_bytes(word)
-        };
-        match agg.guest_class() {
-            GuestClass::Registers(classes) => {
-                let wanted_int = classes.iter().filter(|c| **c == Eightbyte::Integer).count();
-                let wanted_sse = classes.len() - wanted_int;
-                // All or nothing: see the type note.
-                if self.ints.len() + wanted_int <= GUEST_INT_ARGS
-                    && self.sse.len() + wanted_sse <= GUEST_FP_ARGS
-                {
-                    for (i, class) in classes.iter().enumerate() {
-                        let word = eightbytes(raw, i);
-                        match class {
-                            Eightbyte::Integer => self.ints.push(word),
-                            Eightbyte::Sse => self.sse.push(word),
-                        }
-                    }
-                    return;
+    /// Place an aggregate whose bytes are `raw`.
+    fn put_aggregate(&mut self, place: &Place, raw: &[u8]) {
+        match place {
+            Place::Parts { at, width } => {
+                for (part, at) in raw.chunks(*width).zip(at) {
+                    self.put(*at, word_of(part));
                 }
             }
-            GuestClass::Memory => {}
-        }
-        // On the stack, eight-byte aligned, padded to a whole number of words.
-        while !self.stack.len().is_multiple_of(8) {
-            self.stack.push(0);
-        }
-        self.stack.extend_from_slice(raw);
-        while !self.stack.len().is_multiple_of(8) {
-            self.stack.push(0);
+            Place::Memory { offset, .. } => self.put_bytes(*offset, raw),
+            Place::Pointer(at) => {
+                let copy: Vec<u64> = raw.chunks(8).map(word_of).collect();
+                self.put(*at, copy.as_ptr() as usize as u64);
+                self.copies.push(copy);
+            }
+            Place::Scalar(_) => unreachable!("an aggregate"),
         }
     }
+}
+
+/// At most eight bytes as a word, with zeros above them.
+fn word_of(bytes: &[u8]) -> u64 {
+    let mut word = [0u8; 8];
+    word[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(word)
 }
 
 /// Rebuild an aggregate's bytes from the scalars the host's convention delivered.
@@ -727,39 +994,67 @@ fn reassemble(agg: &Aggregate, host: HostClass, words: &[u64]) -> Vec<u8> {
     raw
 }
 
-/// The aggregate a returning guest call left behind, as its own bytes.
-///
-/// `buffer` is what a MEMORY-class return was given to fill; for the register
-/// classes it is untouched and the eightbytes come back by class, `rax`/`rdx` for
-/// the integer ones and `xmm0`/`xmm1` for the SSE ones.
-fn returned_aggregate(agg: &Aggregate, regs: &crate::vm::Returned, buffer: &[u8]) -> Vec<u8> {
-    let classes = match agg.guest_class() {
-        GuestClass::Memory => return buffer[..agg.size.min(buffer.len())].to_vec(),
-        GuestClass::Registers(classes) => classes,
+/// Rebuild the guest's ABI argument registers and stack from the exact
+/// host-side words spilled by the typed trampoline, or say why they cannot be.
+fn guest_arguments(
+    signature: &ThunkSignature,
+    spill: &[u64],
+    result_buffer: &mut [u8; RESULT_BYTES],
+) -> Result<GuestArgs, Unsupported> {
+    let mut args = GuestArgs {
+        ints: Vec::new(),
+        fps: Vec::new(),
+        indirect_result: None,
+        stack: vec![0; signature.guest.stack as usize],
+        copies: Vec::new(),
     };
-    let mut raw = vec![0u8; classes.len() * 8];
-    let (mut ints, mut sse) = (0usize, 0usize);
-    for (i, class) in classes.iter().enumerate() {
-        let word = match class {
-            Eightbyte::Integer => {
-                ints += 1;
-                match ints {
-                    1 => regs.rax,
-                    _ => regs.rdx,
-                }
-            }
-            Eightbyte::Sse => {
-                sse += 1;
-                match sse {
-                    1 => regs.xmm0,
-                    _ => regs.xmm1,
-                }
-            }
-        };
-        raw[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    if let Place::Pointer(at) = signature.guest.result {
+        // The shared guest/host address space lets a guest return into this
+        // local as though the caller had passed a hidden sret pointer.
+        args.put(at, result_buffer.as_mut_ptr() as usize as u64);
     }
-    raw.truncate(agg.size);
-    raw
+    let mut at = 0usize;
+    let parameters = signature.params.iter().zip(&signature.host_leaves);
+    for ((shape, leaves), place) in parameters.zip(&signature.guest.places) {
+        let words = spill
+            .get(at..at + leaves.len())
+            .ok_or("fewer spilled words than the signature describes")?;
+        at += leaves.len();
+        match (shape, place) {
+            (Shape::Scalar(ty), Place::Scalar(at)) => {
+                args.put(*at, crate::abi::marshal::int_arg(*ty, words[0]));
+            }
+            (Shape::Struct(agg), place) => {
+                let raw = reassemble(agg, agg.host_class()?, words);
+                args.put_aggregate(place, &raw);
+            }
+            (Shape::Scalar(_), _) => return Err("a scalar placed as an aggregate"),
+        }
+    }
+    Ok(args)
+}
+
+/// The bytes of what a returning guest call left behind. `buffer` is what a result that
+/// does not fit in registers was given to fill.
+fn returned_bytes(
+    signature: &ThunkSignature,
+    regs: &crate::vm::Returned,
+    buffer: &[u8],
+) -> Vec<u8> {
+    let register = |at: &Where| match at {
+        Where::Int(n) => regs.int[*n],
+        Where::Fp(n) => regs.fp[*n],
+        Where::Stack(_) | Where::IndirectResult => unreachable!("a result register"),
+    };
+    match &signature.guest.result {
+        Place::Scalar(at) => register(at).to_le_bytes().to_vec(),
+        Place::Parts { at, width } => at
+            .iter()
+            .flat_map(|at| register(at).to_le_bytes().into_iter().take(*width))
+            .collect(),
+        Place::Pointer(_) => buffer.to_vec(),
+        Place::Memory { .. } => unreachable!("a result"),
+    }
 }
 
 /// What a typed trampoline calls. Not public: its only legitimate caller is code this
@@ -779,8 +1074,8 @@ unsafe extern "C" fn typed_entry(
     if !vm.program.is_guest_address(guest_va) {
         return;
     }
-    // SAFETY: `desc` was leaked at build time and is never freed; `spill` points
-    // at a slot the calling trampoline just filled with exactly as many words as
+    // SAFETY: `desc` is owned by the VM's thunk and remains valid while the
+    // host can call this trampoline; `spill` points at exactly as many words as
     // `desc.host_leaves` flattens to.
     let (signature, spill) = unsafe {
         let signature = &*desc;
@@ -788,86 +1083,42 @@ unsafe extern "C" fn typed_entry(
         (signature, std::slice::from_raw_parts(spill, n))
     };
 
-    // An aggregate SysV classifies MEMORY comes back through a buffer whose
-    // address the *caller* passes in the first integer register, ahead of
-    // `self` - so this is pushed before any argument is read.
-    let sret = match signature.returns.as_ref() {
-        Some(Shape::Struct(agg)) if agg.guest_class() == GuestClass::Memory => {
-            // Not reachable through `ThunkSignature::new`, which takes only the
-            // classes AAPCS64 returns in registers, none of them wider.
-            if agg.size > RESULT_BYTES {
-                return;
-            }
-            true
-        }
-        _ => false,
-    };
     let mut buffer = [0u8; RESULT_BYTES];
-
-    let mut args = GuestArgs::default();
-    if sret {
-        // Guest and host share one address space, so a host local is an address
-        // the guest can store through. See `GuestView`.
-        args.push_int(buffer.as_mut_ptr() as usize as u64);
-    }
-    let mut at = 0usize;
-    for (shape, leaves) in signature.params.iter().zip(&signature.host_leaves) {
-        let words = &spill[at..at + leaves.len()];
-        at += leaves.len();
-        match shape {
-            Shape::Scalar(t) if crate::abi::aggregate::is_fp(*t) => args.push_sse(words[0]),
-            Shape::Scalar(_) => args.push_int(words[0]),
-            Shape::Struct(agg) => {
-                let Ok(host) = agg.host_class() else { return };
-                let raw = reassemble(agg, host, words);
-                args.push_aggregate(agg, &raw);
-            }
+    // A refusal, not a zeroed return the host would read as the callback
+    // having run.
+    let args = match guest_arguments(signature, spill, &mut buffer) {
+        Ok(args) => args,
+        Err(reason) => {
+            park_or_die(
+                vm,
+                VmError::Thunk {
+                    guest: guest_va,
+                    reason: format!("the callback's arguments cannot be placed: {reason}"),
+                },
+            );
+            return;
         }
-    }
-
-    let mut ctx = RegisterContext::new();
-    for (slot, &v) in [
-        &mut ctx.rdi,
-        &mut ctx.rsi,
-        &mut ctx.rdx,
-        &mut ctx.rcx,
-        &mut ctx.r8,
-        &mut ctx.r9,
-    ]
-    .into_iter()
-    .zip(&args.ints)
-    {
-        *slot = v;
-    }
-    for (i, &bits) in args.sse.iter().enumerate() {
-        ctx.xmm[i][0] = bits;
-    }
-    // `al` is the count of vector registers used, which a variadic callee reads
-    // and a fixed one ignores. Costs nothing and is what the ABI says.
-    ctx.rax = args.sse.len() as u64;
+    };
 
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        vm.call_with_stack(guest_va, ctx, &args.stack)
+        with_guest!(C => {
+            let ctx = guest_context::<C>(&args);
+            vm.call_with_stack(guest_va, ctx, &args.stack)
+        })
     }));
     match result {
         Ok(Ok(regs)) => {
-            // Which register holds the answer is the *return type's* question,
-            // not something to infer from the value.
-            let raw = match signature.returns.as_ref() {
-                Some(Shape::Struct(agg)) => returned_aggregate(agg, &regs, &buffer),
-                other => {
-                    let value = match other.and_then(|s| s.scalar()) {
-                        Some(t) if crate::abi::aggregate::is_fp(t) => regs.xmm0,
-                        _ => regs.rax,
-                    };
-                    value.to_le_bytes().to_vec()
-                }
-            };
+            let raw = returned_bytes(signature, &regs, &buffer);
             let n = raw.len().min(RESULT_BYTES);
             // SAFETY: `out` is the calling trampoline's `RESULT_BYTES` slot, and
             // the members it loads sit at the offsets `return_leaves` named -
             // which are the aggregate's own, so its bytes go across unrearranged.
             unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out, n) };
+        }
+        Ok(Err(e)) if let Some(value) = thread_exit_value(&e) => {
+            let raw = value.to_le_bytes();
+            // SAFETY: as for a returned value above.
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out, raw.len()) };
         }
         Ok(Err(e)) => park_or_die(vm, in_callback(guest_va, e)),
         Err(_) => park_or_die(
@@ -877,6 +1128,40 @@ unsafe extern "C" fn typed_entry(
                 reason: "the guest callback panicked the runtime".into(),
             },
         ),
+    }
+}
+
+/// The registers `args` puts arguments in.
+fn guest_context<C: Guest>(args: &GuestArgs) -> C {
+    let mut ctx = C::new();
+    for (n, &v) in args.ints.iter().enumerate() {
+        ctx.set_arg(n, v);
+    }
+    for (n, &bits) in args.fps.iter().enumerate() {
+        ctx.set_vector(n, [bits, 0]);
+    }
+    if let Some(at) = args.indirect_result {
+        ctx.set_indirect_result(at);
+    }
+    // SysV has a caller say how many vector registers it used, which a variadic callee
+    // reads and a fixed one ignores.
+    if let Some(ctx) = ctx.x86_64_mut() {
+        ctx.rax = args.fps.len() as u64;
+    }
+    ctx
+}
+
+/// The value a thread this runtime started returns from its entry, when its
+/// start routine called `pthread_exit` and `err` has reached that outermost frame.
+fn thread_exit_value(err: &VmError) -> Option<u64> {
+    match *err {
+        VmError::ThreadExit { value }
+            if crate::thread::current().is_some_and(|s| s.depth.get() == 0)
+                && crate::thread::started_here() =>
+        {
+            Some(value)
+        }
+        _ => None,
     }
 }
 
@@ -907,7 +1192,7 @@ fn park_or_die(vm: &Vm, err: VmError) {
 /// Name a failure by the callback it happened in - once.
 fn in_callback(guest_va: u64, e: VmError) -> VmError {
     match e {
-        already @ VmError::Callback { .. } => already,
+        already @ (VmError::Callback { .. } | VmError::ThreadExit { .. }) => already,
         e => VmError::Callback {
             guest: guest_va,
             reason: e.to_string(),
@@ -948,29 +1233,29 @@ unsafe extern "C" fn thunk_entry(guest_va: u64, ints: *const u64, floats: *const
     }
 
     // SAFETY: both point at stack slots the calling thunk just filled, sized
-    // `GUEST_INT_ARGS` and `GUEST_FP_ARGS` words by the same code that emits
-    // the call.
+    // `int_args` and `VECTOR_ARGS` words by the same code that emits the call.
     let (ints, floats) = unsafe {
         (
-            std::slice::from_raw_parts(ints, GUEST_INT_ARGS),
-            std::slice::from_raw_parts(floats, GUEST_FP_ARGS),
+            std::slice::from_raw_parts(ints, int_args()),
+            std::slice::from_raw_parts(floats, VECTOR_ARGS),
         )
     };
 
-    let mut ctx = RegisterContext::new();
-    ctx.rdi = ints[0];
-    ctx.rsi = ints[1];
-    ctx.rdx = ints[2];
-    ctx.rcx = ints[3];
-    ctx.r8 = ints[4];
-    ctx.r9 = ints[5];
-    for (i, &f) in floats.iter().enumerate() {
-        // The low half of `xmm_i`, which is where a `double` argument lives.
-        ctx.xmm[i][0] = f.to_bits();
-    }
-
-    match std::panic::catch_unwind(AssertUnwindSafe(|| vm.call_with(guest_va, ctx))) {
-        Ok(Ok(rax)) => rax,
+    let entered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        with_guest!(C => {
+            let mut ctx = C::new();
+            ctx.set_args(ints);
+            for (n, f) in floats.iter().enumerate() {
+                // The low half, which is where a `double` argument lives.
+                ctx.set_vector(n, [f.to_bits(), 0]);
+            }
+            vm.call_with(guest_va, ctx)
+        })
+    }));
+    match entered {
+        Ok(Ok(value)) => value,
+        // A start routine crosses out through this generic thunk too.
+        Ok(Err(e)) if let Some(value) = thread_exit_value(&e) => value,
         Ok(Err(e)) => {
             park_or_die(vm, in_callback(guest_va, e));
             0
@@ -985,5 +1270,839 @@ unsafe extern "C" fn thunk_entry(guest_va: u64, ints: *const u64, floats: *const
             );
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod callback_abi_tests {
+    use super::*;
+    use crate::abi::aggregate::GuestClass;
+
+    #[test]
+    fn video_toolbox_signature_has_two_indirect_times() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        assert_eq!(signature.params.len(), 7);
+        assert!(signature.returns.is_none());
+        assert_eq!(
+            signature
+                .host_leaves
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            [1, 1, 1, 1, 1, 3, 3]
+        );
+        let incoming = signature.incoming();
+        assert_eq!(incoming.len(), 7);
+        assert!(matches!(
+            incoming[5],
+            Incoming::Aggregate { word: 5, size: 24 }
+        ));
+        assert!(matches!(
+            incoming[6],
+            Incoming::Aggregate { word: 8, size: 24 }
+        ));
+        for shape in &signature.params[5..] {
+            let Shape::Struct(agg) = shape else {
+                panic!("CMTime must be an aggregate")
+            };
+            assert_eq!(agg.size, 24);
+            assert_eq!(agg.align, 8);
+            assert_eq!(agg.guest_class(), GuestClass::Memory);
+            assert_eq!(agg.host_class(), Ok(HostClass::Indirect));
+        }
+    }
+
+    #[test]
+    fn video_toolbox_two_times_reach_guest_stack_untruncated() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let first = [
+            0x0123_4567_89ab_cdef,
+            0x1234_5678_9abc_def0,
+            0xfedc_ba98_7654_3210,
+        ];
+        let second = [
+            0x7fff_ffff_ffff_fffe,
+            0xabcd_1234_0000_0001,
+            0x8000_0000_0000_0001,
+        ];
+        let spill = [
+            0x1001,
+            0x2002,
+            (-129i64) as u64,
+            0x8000_0012,
+            0x5005,
+            first[0],
+            first[1],
+            first[2],
+            second[0],
+            second[1],
+            second[2],
+        ];
+        let mut buffer = [0; RESULT_BYTES];
+        let guest = guest_arguments(&signature, &spill, &mut buffer).expect("supported ABI");
+        // The third is a signed `int`.
+        assert_eq!(guest.ints, spill[..5]);
+        assert!(guest.fps.is_empty());
+        let expected: Vec<u8> = first
+            .into_iter()
+            .chain(second)
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        assert_eq!(guest.stack.len(), 48);
+        assert_eq!(guest.stack, expected);
+    }
+
+    #[test]
+    fn a_register_after_two_stack_times_keeps_its_guest_slot() {
+        let mut params = crate::shims::coremedia::decompression_output_signature().params;
+        params.push(Shape::Scalar(T::UnsignedDoubleword));
+        let sig = ThunkSignature::new(params, None).unwrap();
+        let spill = [10, 20, 30, 40, 50, 1, 2, 3, 4, 5, 6, 70];
+        let mut buffer = [0; RESULT_BYTES];
+        let guest = guest_arguments(&sig, &spill, &mut buffer).unwrap();
+        assert_eq!(guest.ints, [10, 20, 30, 40, 50, 70]);
+        assert_eq!(guest.stack.len(), 48);
+    }
+
+    #[test]
+    fn a_short_spill_is_refused_rather_than_zeroed() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let mut buffer = [0; RESULT_BYTES];
+        let refused = guest_arguments(&signature, &[1, 2, 3], &mut buffer);
+        assert!(refused.is_err());
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+
+    thread_local! {
+        static CAPTURED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CAPTURED_CALL: std::cell::Cell<(u64, *const ThunkSignature)> =
+            const { std::cell::Cell::new((0, std::ptr::null())) };
+    }
+
+    unsafe extern "C" fn capture_spill(
+        guest: u64,
+        desc: *const ThunkSignature,
+        spill: *const u64,
+        _out: *mut u8,
+    ) {
+        // SAFETY: this test constructs the trampoline with exactly eleven
+        // spill words, and the callback runs synchronously before it returns.
+        let words = unsafe { std::slice::from_raw_parts(spill, 11) };
+        CAPTURED.with(|slot| *slot.borrow_mut() = words.to_vec());
+        CAPTURED_CALL.with(|slot| slot.set((guest, desc)));
+    }
+
+    #[test]
+    fn native_c_callback_thunk_carries_both_times_in_full() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let thunk = build_typed_with_entry(
+            0x1234,
+            signature.clone(),
+            capture_spill as *const () as usize as u64,
+        )
+        .expect("native ABI supports the callback");
+        let mut table = ThunkTable::new();
+        let (host, _) = table.insert_typed(signature.clone(), thunk);
+        assert_eq!(table.typed_host_for(0x1234, &signature), Some(host));
+        let first = NativeTime {
+            value: 0x0123_4567_89ab_cdef,
+            timescale: 600,
+            flags: 0x1234_5678,
+            epoch: -8,
+        };
+        let second = NativeTime {
+            value: -0x0123_4567_890a_bcde,
+            timescale: -300,
+            flags: 0x9876_5432,
+            epoch: 0x1122_3344_5566_7788,
+        };
+        assert_eq!(size_of::<NativeTime>(), 24);
+        // SAFETY: the generated trampoline declares precisely this host
+        // callback signature, with two native CMTime-layout arguments.
+        let call: extern "C" fn(u64, u64, i32, u32, u64, NativeTime, NativeTime) =
+            unsafe { std::mem::transmute(host as usize) };
+        call(11, 22, -33, 44, 55, first, second);
+        let (guest, desc) = CAPTURED_CALL.with(std::cell::Cell::get);
+        assert_eq!(guest, 0x1234);
+        // SAFETY: the descriptor outlives the thunk, which is still in `table`.
+        assert!(unsafe { *desc == signature });
+        let captured = CAPTURED.with(|slot| slot.borrow().clone());
+        assert_eq!(captured[0], 11);
+        assert_eq!(captured[1], 22);
+        assert_eq!(captured[3] as u32, 44);
+        assert_eq!(captured[4], 55);
+        // Signed 32-bit callback parameters only promise their low 32 bits.
+        assert_eq!(captured[2] as u32 as i32, -33);
+        let mut expected = Vec::new();
+        for time in [first, second] {
+            expected.extend_from_slice(&[
+                time.value as u64,
+                u64::from(time.timescale as u32) | (u64::from(time.flags) << 32),
+                time.epoch as u64,
+            ]);
+        }
+        assert_eq!(&captured[5..], expected.as_slice());
+        let mut buffer = [0; RESULT_BYTES];
+        let guest = guest_arguments(&signature, &captured, &mut buffer).unwrap();
+        assert_eq!(guest.ints.len(), 5);
+        let expected_bytes: Vec<u8> = expected.into_iter().flat_map(u64::to_le_bytes).collect();
+        assert_eq!(guest.stack, expected_bytes);
+    }
+
+    unsafe extern "C" fn capture_guest(
+        guest: u64,
+        _desc: *const ThunkSignature,
+        _spill: *const u64,
+        _out: *mut u8,
+    ) {
+        CAPTURED_CALL.with(|slot| slot.set((guest, std::ptr::null())));
+    }
+
+    fn word_parameters(count: usize) -> ThunkSignature {
+        ThunkSignature::new(vec![Shape::Scalar(T::UnsignedDoubleword); count], None).unwrap()
+    }
+
+    #[test]
+    fn one_template_serves_every_guest_of_a_signature() {
+        let signature = word_parameters(2);
+        let entry = capture_guest as *const () as usize as u64;
+        let first = build_typed_with_entry(0x1000, signature.clone(), entry).unwrap();
+        let second = build_typed_with_entry(0x2000, signature.clone(), entry).unwrap();
+        assert!(matches!(first._code, Code::Stub { .. }));
+        assert!(matches!(second._code, Code::Stub { .. }));
+        let templates = TEMPLATES.lock().unwrap();
+        let shared = templates
+            .iter()
+            .filter(|t| t.host_entry == entry && t.signature.as_deref() == Some(&signature))
+            .count();
+        drop(templates);
+        assert_eq!(shared, 1);
+        for thunk in [&first, &second] {
+            // SAFETY: the template declares exactly two word parameters.
+            let call: extern "C" fn(u64, u64) = unsafe { std::mem::transmute(thunk.host as usize) };
+            call(1, 2);
+            assert_eq!(CAPTURED_CALL.with(std::cell::Cell::get).0, thunk.guest);
+        }
+    }
+
+    #[test]
+    fn a_signature_with_no_register_to_spare_is_compiled_per_address() {
+        let signature = word_parameters(crate::thunk_stub::ARGUMENT_REGISTERS);
+        let entry = capture_guest as *const () as usize as u64;
+        let thunk = build_typed_with_entry(0x3000, signature, entry).unwrap();
+        assert!(matches!(thunk._code, Code::Compiled { .. }));
+    }
+
+    #[test]
+    fn typed_and_generic_thunks_cannot_be_confused_in_the_table() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let typed = build_typed(0x1234, signature.clone()).unwrap();
+        let generic = build(0x1234).unwrap();
+        let mut table = ThunkTable::new();
+        let (typed_host, _) = table.insert_typed(signature.clone(), typed);
+        let (generic_host, _) = table.insert(generic);
+        assert_ne!(typed_host, generic_host);
+        assert_eq!(table.typed_host_for(0x1234, &signature), Some(typed_host));
+        assert_eq!(table.host_for(0x1234), Some(generic_host));
+        assert_eq!(table.guest_for(typed_host), Some(0x1234));
+        assert_eq!(table.guest_for(generic_host), Some(0x1234));
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.view().count, 2);
+    }
+
+    #[test]
+    fn typed_cache_distinguishes_exact_signatures_for_one_guest_address() {
+        let original = crate::shims::coremedia::decompression_output_signature();
+        let mut changed_params = original.params.clone();
+        // A different signedness is still a different callback prototype even
+        // if the two machine register layouts happen to be identical.
+        changed_params[3] = Shape::Scalar(T::SignedWord);
+        let changed = ThunkSignature::new(changed_params, None).unwrap();
+        let mut table = ThunkTable::new();
+        let (first, _) = table.insert_typed(
+            original.clone(),
+            build_typed(0x1234, original.clone()).unwrap(),
+        );
+        assert_eq!(table.typed_host_for(0x1234, &original), Some(first));
+        assert_eq!(table.typed_host_for(0x1234, &original.clone()), Some(first));
+        assert_eq!(table.typed_host_for(0x1234, &changed), None);
+        let (second, _) = table.insert_typed(
+            changed.clone(),
+            build_typed(0x1234, changed.clone()).unwrap(),
+        );
+        assert_ne!(first, second);
+        assert_eq!(table.typed_host_for(0x1234, &changed), Some(second));
+        assert_eq!(table.guest_for(first), Some(0x1234));
+        assert_eq!(table.guest_for(second), Some(0x1234));
+        assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn a_racing_duplicate_thunk_does_not_replace_the_first() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let mut table = ThunkTable::new();
+        let (generic, kept) = table.insert(build(0x1234).unwrap());
+        assert!(kept);
+        let (again, kept) = table.insert(build(0x1234).unwrap());
+        assert!(!kept);
+        assert_eq!(again, generic);
+        let (typed, kept) = table.insert_typed(
+            signature.clone(),
+            build_typed(0x1234, signature.clone()).unwrap(),
+        );
+        assert!(kept);
+        let (again, kept) =
+            table.insert_typed(signature.clone(), build_typed(0x1234, signature).unwrap());
+        assert!(!kept);
+        assert_eq!(again, typed);
+        // Only the kept thunks are reachable from their host addresses.
+        assert_eq!(table.len(), 2);
+        assert_eq!(table.view().count, 2);
+    }
+
+    thread_local! {
+        static REENTER_THUNK: Cell<u64> = const { Cell::new(0) };
+        static REENTER_DEPTH: Cell<usize> = const { Cell::new(0) };
+        static REENTER_SPILLS: std::cell::RefCell<Vec<(usize, Vec<u64>)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    unsafe extern "C" fn capture_reentrant(
+        _guest: u64,
+        _desc: *const ThunkSignature,
+        spill: *const u64,
+        _out: *mut u8,
+    ) {
+        // SAFETY: the seven-argument callback always has eleven spill words.
+        let words = unsafe { std::slice::from_raw_parts(spill, 11) }.to_vec();
+        let depth = REENTER_DEPTH.with(|slot| slot.replace(slot.get() + 1));
+        if depth == 0 {
+            let host = REENTER_THUNK.with(Cell::get);
+            // SAFETY: this is the same typed trampoline currently executing.
+            let call: extern "C" fn(u64, u64, i32, u32, u64, NativeTime, NativeTime) =
+                unsafe { std::mem::transmute(host as usize) };
+            let time = NativeTime {
+                value: 111,
+                timescale: 222,
+                flags: 333,
+                epoch: 444,
+            };
+            call(10, 20, 30, 40, 50, time, time);
+        }
+        REENTER_SPILLS.with(|slot| slot.borrow_mut().push((depth, words)));
+        REENTER_DEPTH.with(|slot| slot.set(depth));
+    }
+
+    #[test]
+    fn typed_callback_trampoline_can_reenter_itself_without_clobbering_spills() {
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let thunk = build_typed_with_entry(
+            0x1234,
+            signature,
+            capture_reentrant as *const () as usize as u64,
+        )
+        .unwrap();
+        REENTER_THUNK.with(|slot| slot.set(thunk.host));
+        REENTER_SPILLS.with(|slot| slot.borrow_mut().clear());
+        // SAFETY: the generated thunk declares this exact native callback ABI.
+        let call: extern "C" fn(u64, u64, i32, u32, u64, NativeTime, NativeTime) =
+            unsafe { std::mem::transmute(thunk.host as usize) };
+        let outer = NativeTime {
+            value: 555,
+            timescale: 666,
+            flags: 777,
+            epoch: 888,
+        };
+        call(1, 2, 3, 4, 5, outer, outer);
+        let samples = REENTER_SPILLS.with(|slot| slot.borrow().clone());
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].0, 1);
+        assert_eq!(samples[1].0, 0);
+        assert_eq!(&samples[0].1[..5], &[10, 20, 30, 40, 50]);
+        assert_eq!(&samples[1].1[..5], &[1, 2, 3, 4, 5]);
+        assert_eq!(samples[0].1[5], 111);
+        assert_eq!(samples[0].1[7], 444);
+        assert_eq!(samples[1].1[5], 555);
+        assert_eq!(samples[1].1[7], 888);
+        REENTER_THUNK.with(|slot| slot.set(0));
+    }
+
+    // This fixture needs no Apple SDK or imported libraries. On macOS, the
+    // system compiler can link it; on Linux, Clang and ld64.lld can do so.
+    /// A scratch directory removed when the test ends, pass or fail.
+    struct FixtureDir(std::path::PathBuf);
+
+    impl FixtureDir {
+        fn new() -> Option<Self> {
+            let dir =
+                std::env::temp_dir().join(format!("rosemary-callback-abi-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).ok()?;
+            Some(FixtureDir(dir))
+        }
+    }
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn macho_callback_fixture(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        use std::process::Command;
+
+        const SOURCE: &str = r#"
+            typedef unsigned long long U64;
+            typedef struct { long long value; int timescale; unsigned flags; long long epoch; } Time;
+            typedef void (*Callback)(void*, void*, int, unsigned, void*, Time, Time);
+            static volatile U64 observed[2][13];
+            __attribute__((used,noinline)) U64 guest_callback(void* refcon, void* frame, int status,
+                                                unsigned flags, void* image, Time pts, Time duration) {
+                if ((U64)refcon == 0xfeedfaceULL)
+                    return observed[(U64)frame / 13][(U64)frame % 13];
+                volatile U64* row = observed[(U64)refcon == 101 ? 1 : 0];
+                row[0] = (U64)refcon;
+                row[1] = (U64)frame;
+                row[2] = (U64)(unsigned)status;
+                row[3] = flags;
+                row[4] = (U64)image;
+                row[5] = (U64)pts.value;
+                row[6] = (U64)(unsigned)pts.timescale;
+                row[7] = pts.flags;
+                row[8] = (U64)pts.epoch;
+                row[9] = (U64)duration.value;
+                row[10] = (U64)(unsigned)duration.timescale;
+                row[11] = duration.flags;
+                row[12] = (U64)duration.epoch;
+                if ((U64)refcon == 11) {
+                    Time a = {-999, 123, 0xff000011U, 4444};
+                    Time b = {4321, -432, 0x12345678U, -123};
+                    ((Callback)frame)((void*)101, (void*)202, -303, 404, (void*)505, a, b);
+                }
+                return 0;
+            }
+        "#;
+        let src = dir.join("callback.c");
+        let obj = dir.join("callback.o");
+        let exe = dir.join("callback");
+        std::fs::write(&src, SOURCE).ok()?;
+        if cfg!(target_os = "macos") {
+            let status = Command::new("cc")
+                .args(["-arch", "x86_64", "-O1", "-Wl,-e,_guest_callback", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .ok()?;
+            return status.success().then_some(exe);
+        }
+        let compiled = Command::new("clang")
+            .args([
+                "-target",
+                "x86_64-apple-macos10.15",
+                "-O1",
+                "-fno-stack-protector",
+                "-c",
+                "-o",
+            ])
+            .arg(&obj)
+            .arg(&src)
+            .status()
+            .ok()?;
+        if !compiled.success() {
+            return None;
+        }
+        let linker =
+            std::env::var_os("ROSEMARY_TEST_LD64_LLD").unwrap_or_else(|| "ld64.lld".into());
+        let linked = Command::new(linker)
+            .args([
+                "-arch",
+                "x86_64",
+                "-platform_version",
+                "macos",
+                "10.15",
+                "10.15",
+                "-e",
+                "_guest_callback",
+                "-o",
+            ])
+            .arg(&exe)
+            .arg(&obj)
+            .status()
+            .ok()?;
+        linked.success().then_some(exe)
+    }
+
+    // A Clang-compiled caller, rather than Rust's extern "C" lowering,
+    // validates the host macOS ABI at the generated callee boundary.
+    #[cfg(target_os = "macos")]
+    fn native_c_caller_fixture(dir: &std::path::Path) -> Option<(*mut libc::c_void, usize)> {
+        use std::ffi::CString;
+        use std::process::Command;
+
+        const SOURCE: &str = r#"
+            typedef struct { long long value; int timescale; unsigned flags; long long epoch; } Time;
+            typedef void (*Callback)(void*, void*, int, unsigned, void*, Time, Time);
+            __attribute__((visibility("default"))) void invoke_guest_callback(void *thunk, int which) {
+                Time first = { 0x0123456789abcdefLL, -360, 0xabcd1234U, -555 };
+                Time second = { -0x1234567890abcdeLL, 777, 0x80000001U, 0x1122334455667788LL };
+                Callback cb = (Callback)thunk;
+                if (!which) {
+                    cb((void*)11, thunk, -33, 0x87654321U, (void*)55, first, second);
+                } else {
+                    cb((void*)12, (void*)23, -34, 0x13572468U, (void*)56, second, first);
+                }
+            }
+        "#;
+        let source = dir.join("native-c-caller.c");
+        let library = dir.join("native-c-caller.dylib");
+        std::fs::write(&source, SOURCE).expect("write C callback caller");
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x86_64",
+            other => panic!("unsupported macOS callback test host architecture: {other}"),
+        };
+        let status = Command::new("cc")
+            .args(["-arch", arch, "-dynamiclib", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        let dylib_path = CString::new(library.to_str().unwrap()).unwrap();
+        // SAFETY: path and symbol are valid NUL-terminated strings.
+        let handle = unsafe { libc::dlopen(dylib_path.as_ptr(), libc::RTLD_NOW) };
+        assert!(!handle.is_null(), "load native macOS C callback caller");
+        let symbol = CString::new("invoke_guest_callback").unwrap();
+        // SAFETY: the library owns this exported function until dlclose below.
+        let entry = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
+        assert!(!entry.is_null(), "find native macOS callback caller entry");
+        Some((handle, entry as usize))
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "requires Clang and ld64.lld: run explicitly with --ignored and ROSEMARY_TEST_LD64_LLD"
+    )]
+    fn native_callback_enters_a_real_emulated_macho_guest_with_full_times() {
+        // Runs by default only on macOS, where a missing x86_64 toolchain is the
+        // host's limit and not a failure. Elsewhere it runs only when asked for.
+        let dir = FixtureDir::new();
+        let Some(path) = dir.as_ref().and_then(|d| macho_callback_fixture(&d.0)) else {
+            if !cfg!(target_os = "macos") {
+                panic!(
+                    "Mach-O fixture compilation failed: provide Clang and ROSEMARY_TEST_LD64_LLD"
+                );
+            }
+            eprintln!("skipping: cannot build an x86_64 Mach-O fixture");
+            return;
+        };
+        let path = path.to_str().unwrap();
+        let program = crate::Program::load_executable(path, &[]).expect("load guest Mach-O");
+        let entry = program.report.root().unwrap().entry.expect("Mach-O entry");
+        let vm = crate::Vm::new(program, path, &[]).expect("guest VM");
+        // Counted from here, so thunks the VM makes for itself do not matter.
+        let thunks_before = vm.thunks();
+        let signature = crate::shims::coremedia::decompression_output_signature();
+        let host = vm
+            .typed_thunk_for(entry, signature.clone())
+            .expect("typed guest callback");
+
+        // Guest-visible callback values may contain a native thunk created
+        // earlier for a generic or incompatible signature. Re-substituting
+        // them must recover the same guest entry and use the requested ABI.
+        use crate::abi::Callbacks as _;
+        let generic = vm.thunk_for(entry).expect("generic guest callback");
+        assert_ne!(generic, host);
+        assert_eq!(
+            vm.substitute_typed("roundtrip", generic, signature.clone())
+                .unwrap(),
+            host
+        );
+        assert_eq!(
+            vm.substitute_typed("roundtrip", host, signature.clone())
+                .unwrap(),
+            host
+        );
+        let mut alternate_params = signature.params.clone();
+        alternate_params[3] = Shape::Scalar(T::SignedWord);
+        let alternate = ThunkSignature::new(alternate_params, None).unwrap();
+        let other_host = vm
+            .substitute_typed("roundtrip", host, alternate.clone())
+            .expect("alternate typed guest callback");
+        assert_ne!(other_host, host);
+        assert_ne!(other_host, generic);
+        assert_eq!(
+            vm.substitute_typed("roundtrip", generic, alternate.clone())
+                .unwrap(),
+            other_host
+        );
+        assert_eq!(
+            vm.substitute_typed("roundtrip", other_host, signature.clone())
+                .unwrap(),
+            host
+        );
+        assert_eq!(
+            vm.substitute_typed("roundtrip", other_host, alternate.clone())
+                .unwrap(),
+            other_host
+        );
+        assert_eq!(vm.guest_behind_thunk(other_host), Some(entry));
+        // And back: a typed thunk handed to a generic callback slot becomes
+        // the generic thunk, never a typed one called with generic registers.
+        assert_eq!(vm.substitute("roundtrip", host).unwrap(), generic);
+        assert_eq!(vm.substitute("roundtrip", other_host).unwrap(), generic);
+        assert_eq!(vm.substitute("roundtrip", generic).unwrap(), generic);
+        assert_eq!(vm.thunks() - thunks_before, 3);
+        assert_eq!(
+            vm.substitute_typed("roundtrip", 0, alternate.clone())
+                .unwrap(),
+            0
+        );
+        let native = std::ptr::from_ref(&vm) as u64;
+        assert_eq!(
+            vm.substitute_typed("roundtrip", native, alternate).unwrap(),
+            native
+        );
+
+        // SAFETY: the C caller has exactly the trampoline's native signature.
+        #[cfg(not(target_os = "macos"))]
+        let callback: extern "C" fn(u64, u64, i32, u32, u64, NativeTime, NativeTime) =
+            unsafe { std::mem::transmute(host as usize) };
+        #[cfg(target_os = "macos")]
+        let Some((native_c_handle, native_c_addr)) =
+            native_c_caller_fixture(std::path::Path::new(path).parent().unwrap())
+        else {
+            eprintln!("skipping: cannot build the native C callback caller");
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let native_c_call: unsafe extern "C" fn(u64, i32) =
+            unsafe { std::mem::transmute(native_c_addr) };
+        let first = NativeTime {
+            value: 0x0123_4567_89ab_cdef,
+            timescale: -360,
+            flags: 0xabcd_1234,
+            epoch: -555,
+        };
+        let second = NativeTime {
+            value: -0x0123_4567_890a_bcde,
+            timescale: 777,
+            flags: 0x8000_0001,
+            epoch: 0x1122_3344_5566_7788,
+        };
+        #[cfg(target_os = "macos")]
+        with_current(&vm, || unsafe { native_c_call(host, 0) });
+        #[cfg(not(target_os = "macos"))]
+        with_current(&vm, || {
+            callback(11, host, -33, 0x8765_4321, 55, first, second)
+        });
+        let expected = [
+            11,
+            host,
+            (-33i32 as u32) as u64,
+            0x8765_4321,
+            55,
+            first.value as u64,
+            (first.timescale as u32) as u64,
+            first.flags as u64,
+            first.epoch as u64,
+            second.value as u64,
+            (second.timescale as u32) as u64,
+            second.flags as u64,
+            second.epoch as u64,
+        ];
+        for (index, want) in expected.iter().enumerate() {
+            let got = vm
+                .call(entry, &[0xfeedface, index as u64])
+                .expect("read guest capture");
+            assert_eq!(got, *want, "outer guest CMTime word {index}");
+        }
+        let nested = [
+            101,
+            202,
+            (-303i32 as u32) as u64,
+            404,
+            505,
+            (-999i64) as u64,
+            123,
+            0xff00_0011,
+            4444,
+            4321,
+            (-432i32 as u32) as u64,
+            0x1234_5678,
+            (-123i64) as u64,
+        ];
+        for (index, want) in nested.iter().enumerate() {
+            let got = vm
+                .call(entry, &[0xfeedface, (13 + index) as u64])
+                .expect("read nested guest capture");
+            assert_eq!(got, *want, "nested guest CMTime word {index}");
+        }
+
+        // A host callback thread has no preexisting guest stack or VM TLS.
+        // Enter the same trampoline from a second native thread and check
+        // every field again after that thread has exited.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    #[cfg(target_os = "macos")]
+                    with_current(&vm, || unsafe { native_c_call(host, 1) });
+                    #[cfg(not(target_os = "macos"))]
+                    with_current(&vm, || {
+                        callback(12, 23, -34, 0x1357_2468, 56, second, first)
+                    });
+                })
+                .join()
+                .expect("native callback worker");
+        });
+        let threaded = [
+            12,
+            23,
+            (-34i32 as u32) as u64,
+            0x1357_2468,
+            56,
+            second.value as u64,
+            (second.timescale as u32) as u64,
+            second.flags as u64,
+            second.epoch as u64,
+            first.value as u64,
+            (first.timescale as u32) as u64,
+            first.flags as u64,
+            first.epoch as u64,
+        ];
+        for (index, want) in threaded.iter().enumerate() {
+            let got = vm
+                .call(entry, &[0xfeedface, index as u64])
+                .expect("read threaded guest capture");
+            assert_eq!(got, *want, "threaded guest CMTime word {index}");
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(unsafe { libc::dlclose(native_c_handle) }, 0);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeTwentyFive([u8; 25]);
+
+    unsafe extern "C" fn capture_partial(
+        _guest: u64,
+        desc: *const ThunkSignature,
+        spill: *const u64,
+        _out: *mut u8,
+    ) {
+        // SAFETY: the trampoline owns the descriptor and the synchronous
+        // spill slot it passes here has exactly the declared word count.
+        let words = unsafe {
+            let count: usize = (*desc).host_leaves.iter().map(Vec::len).sum();
+            std::slice::from_raw_parts(spill, count)
+        };
+        CAPTURED.with(|slot| *slot.borrow_mut() = words.to_vec());
+    }
+
+    #[test]
+    fn partial_final_aggregate_word_does_not_copy_padding() {
+        let signature = ThunkSignature::new(
+            vec![Shape::Struct(Aggregate {
+                size: 25,
+                align: 1,
+                leaves: vec![crate::abi::aggregate::Leaf {
+                    ty: T::UnsignedByte,
+                    offset: 0,
+                }],
+            })],
+            None,
+        )
+        .unwrap();
+        let thunk = build_typed_with_entry(
+            0x5678,
+            signature.clone(),
+            capture_partial as *const () as usize as u64,
+        )
+        .unwrap();
+        let mut bytes = [0u8; 25];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = i as u8 + 1;
+        }
+        // SAFETY: the generated function declares one 25-byte by-value C
+        // aggregate, which the host ABI passes in memory.
+        let call: extern "C" fn(NativeTwentyFive) =
+            unsafe { std::mem::transmute(thunk.host as usize) };
+        call(NativeTwentyFive(bytes));
+        let captured = CAPTURED.with(|slot| slot.borrow().clone());
+        assert_eq!(captured.len(), 4);
+        // A SysV host loads the whole padded eightbyte, so only the object's
+        // own byte is meaningful there.
+        assert_eq!(captured[3] & 0xff, 25);
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(captured[3], 25);
+        }
+        let mut buffer = [0u8; RESULT_BYTES];
+        let guest = guest_arguments(&signature, &captured, &mut buffer).unwrap();
+        assert_eq!(&guest.stack[..25], &bytes);
+        assert_eq!(&guest.stack[25..], &[0; 7]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NativeMixed {
+        a: i64,
+        b: f64,
+        c: i32,
+        d: i64,
+    }
+
+    // ObjC methods reach `build_typed` through their decoded type encoding, and
+    // one taking a large non-HFA struct is passed by pointer on AAPCS64 and on
+    // the stack on SysV. The argument after it must keep its own slot either way.
+    #[test]
+    fn an_objc_method_with_a_large_struct_argument_reaches_the_guest_intact() {
+        let method = machish::extensions::objc::ObjcMethod {
+            name: "takeMixed:after:".into(),
+            types: "v48@0:8{Mixed=qdiq}16q48".into(),
+            imp: 0x9abc,
+        };
+        let signature = crate::objc::thunk_signature(&method).expect("supported encoding");
+        let thunk = build_typed_with_entry(
+            0x9abc,
+            signature.clone(),
+            capture_partial as *const () as usize as u64,
+        )
+        .unwrap();
+        let mixed = NativeMixed {
+            a: -0x0102_0304_0506_0708,
+            b: 1.5,
+            c: -9,
+            d: 0x1122_3344_5566_7788,
+        };
+        // SAFETY: the trampoline was built from exactly this method's encoding.
+        let call: extern "C" fn(u64, u64, NativeMixed, i64) =
+            unsafe { std::mem::transmute(thunk.host as usize) };
+        call(0x5e1f, 0xc0de, mixed, -77);
+        let captured = CAPTURED.with(|slot| slot.borrow().clone());
+        let mut buffer = [0u8; RESULT_BYTES];
+        let guest = guest_arguments(&signature, &captured, &mut buffer).unwrap();
+        assert_eq!(guest.ints, [0x5e1f, 0xc0de, (-77i64) as u64]);
+        assert!(guest.fps.is_empty());
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&mixed.a.to_le_bytes());
+        expected.extend_from_slice(&mixed.b.to_le_bytes());
+        expected.extend_from_slice(&mixed.c.to_le_bytes());
+        expected.extend_from_slice(&[0; 4]);
+        expected.extend_from_slice(&mixed.d.to_le_bytes());
+        assert_eq!(guest.stack.len(), 32);
+        // The padding after `c` is the caller's; only the members must match.
+        assert_eq!(&guest.stack[..20], &expected[..20]);
+        assert_eq!(&guest.stack[24..], &expected[24..]);
     }
 }

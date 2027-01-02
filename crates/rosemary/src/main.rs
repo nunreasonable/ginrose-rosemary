@@ -7,17 +7,32 @@ use rosemary::{
     startup,
 };
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
-use microlift::arch::x86_64::X86_64;
-use microlift::core::lift_to_function;
+use darwin::spawn::Emulation;
 
 use mimalloc::MiMalloc;
 
+mod desktop_cli;
 mod prefix_cli;
 mod server_cli;
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+/// Keeps every mapping inside the address range a Mac uses, which aarch64
+/// Linux exceeds. A preinit entry runs before any library's initializer, so
+/// before the first `malloc` (mimalloc overrides it) reserves an arena.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[used]
+#[unsafe(link_section = ".preinit_array")]
+static CONFINE: extern "C" fn() = confine;
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+extern "C" fn confine() {
+    darwin::commpage::reserve();
+    starnix::memory::confine_below(darwin::vmmap::USER_ADDRESS_END as usize);
+}
 
 /// Load and execute, with `argv[0]` the path as the guest will see it.
 ///
@@ -29,28 +44,36 @@ fn run(
     guest: &str,
     args: Vec<OsString>,
     policy: ImportPolicy,
-    forced: Option<Engine>,
+    backend: Backend,
 ) -> ExitCode {
-    darwin::spawn::set_emulated(forced == Some(Engine::Emulated));
+    // Asked again of a runtime already in a sandbox: whoever started it need
+    // not have, and the kernel saw only the runtime start.
+    let confined = std::ffi::CString::new(path)
+        .is_ok_and(|path| darwin::sandbox::may_execute(c"process-exec*", &path).is_err());
+    if confined {
+        eprintln!("rosemary: {path}: not allowed by this process's sandbox");
+        return ExitCode::FAILURE;
+    }
     let mut argv = vec![OsString::from(guest)];
     argv.extend(args);
     rosemary::stats::start();
 
-    let engine = match choose(path, forced) {
+    let engine = match choose(path, backend) {
         Ok(engine) => engine,
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
             return ExitCode::FAILURE;
         }
     };
+    darwin::spawn::set_emulation(match (backend, engine) {
+        (Backend::Emulated(emulation), Engine::Emulated(_)) => Some(emulation),
+        _ => None,
+    });
     if let Err(e) = prefix_cli::ensure_cxx_runtime(engine) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
-    prefix_cli::check_guest_arch(match engine {
-        Engine::Native => prefix::pinned::host_arch(),
-        Engine::Emulated => "x86_64",
-    });
+    prefix_cli::check_guest_arch(engine);
 
     let exec: &'static dyn Execution = match engine {
         // Deliberately leaked: the program's mappings must outlive `main`.
@@ -61,13 +84,16 @@ fn run(
                 return ExitCode::FAILURE;
             }
         },
-        Engine::Emulated => match emulated(path, &argv, policy) {
-            Ok(vm) => vm,
-            Err(e) => {
-                eprintln!("rosemary: {path}: {e}");
-                return ExitCode::FAILURE;
+        Engine::Emulated(arch) => {
+            rosemary::guest::set_arch(arch);
+            match emulated(path, &argv, policy) {
+                Ok(vm) => vm,
+                Err(e) => {
+                    eprintln!("rosemary: {path}: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
-        },
+        }
     };
     rosemary::exec::publish(exec);
     // After loading, which settles the CPU type the guest is listed with, and
@@ -75,6 +101,7 @@ fn run(
     if darwin::libc_backend::using_builtin() {
         server_cli::join(guest, &argv);
     }
+    desktop_cli::configure();
 
     match startup::run(exec) {
         // `exit` rather than returning the status. Returning goes back through
@@ -83,7 +110,9 @@ fn run(
         // `exit` and re-enter the JIT. Compiling a region needs live
         // thread-locals (Cranelift's among them), so a handler whose code had
         // not yet been translated would panic instead of running.
-        Ok(status) => std::process::exit(status),
+        // The C library's, since Windows' own exit runs no handlers.
+        // SAFETY: nothing here is left to unwind.
+        Ok(status) => unsafe { libc::exit(status) },
         // A stop is a diagnostic, not a crash.
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
@@ -92,17 +121,55 @@ fn run(
     }
 }
 
+/// The backend a run was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    /// Whatever the file's slices allow, native first.
+    Auto,
+    Native,
+    Emulated(Emulation),
+}
+
 /// The backend for `path`: what was asked for, or what the file's slices allow.
-fn choose(path: &str, forced: Option<Engine>) -> Result<Engine, String> {
+fn choose(path: &str, backend: Backend) -> Result<Engine, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    match forced {
-        Some(engine) => match engine.refusal(&bytes) {
-            Some(why) => Err(why),
-            None => Ok(engine),
-        },
-        None => Engine::select(&bytes)
+    let forced = |engine: Engine| match engine.refusal(&bytes) {
+        Some(why) => Err(why),
+        None => Ok(engine),
+    };
+    match backend {
+        Backend::Auto => Engine::select(&bytes)
             .ok_or_else(|| "no slice this runtime can run or recompile".to_string()),
+        Backend::Native => forced(Engine::Native),
+        // A translated process on an Apple silicon Mac runs a child's x86-64
+        // slice when it has one, and an arm64-only child natively.
+        Backend::Emulated(Emulation { arch, strict }) => {
+            forced(Engine::Emulated(arch)).or_else(|why| match strict {
+                true => Err(why),
+                false => Engine::select(&bytes).ok_or(why),
+            })
+        }
     }
+}
+
+/// Prepare to load `path` for the emulator, whatever backend a run would choose:
+/// the slice `emulation` asks for, or any there is.
+fn choose_emulated(path: &str, emulation: Option<Emulation>) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let any = || Engine::emulating(&bytes).ok_or("no slice this runtime can recompile");
+    let engine = match emulation {
+        None => any()?,
+        Some(Emulation { arch, strict }) => {
+            let asked = Engine::Emulated(arch);
+            match asked.refusal(&bytes) {
+                None => asked,
+                Some(why) if strict => return Err(why),
+                Some(_) => any()?,
+            }
+        }
+    };
+    rosemary::guest::set_arch(engine.arch());
+    prefix_cli::ensure_cxx_runtime(engine)
 }
 
 /// The emulated backend, published for the rest of the process.
@@ -116,6 +183,8 @@ fn emulated(
     // Deliberately leaked, and published for the rest of the process.
     let vm: &'static Vm = Box::leak(Box::new(vm));
     rosemary::thunk::publish(vm);
+    // Before any guest code runs; see `aot::spawn`.
+    rosemary::aot::spawn::if_stale(&vm.program, path);
 
     // Objective-C registration happens inside `startup::run`, in dyld's order.
     // It is driven from here first only so that its refusals reach the user.
@@ -138,10 +207,11 @@ fn emulated(
 /// `/bin/sh` would be handed the host's ELF shell instead of the prefix's.
 fn program_path(path: &str) -> String {
     let host = prefix::ns::host_path(path);
-    match host.exists() {
-        true => host.to_string_lossy().into_owned(),
-        false => path.to_string(),
-    }
+    let found = match host.exists() {
+        true => &host.to_string_lossy(),
+        false => path,
+    };
+    libc::os::fs::slashed(found)
 }
 
 /// How many nested `#!` interpreters are followed, as Darwin's kernel does.
@@ -153,7 +223,7 @@ const SHEBANG_DEPTH: usize = 4;
 /// The interpreter is a guest path, so `#!/bin/sh` is the prefix's shell
 /// and not this host's. A file with no `#!` line is returned unchanged.
 fn shebang(path: &str, mut args: Vec<OsString>) -> Result<(String, Vec<OsString>), String> {
-    use std::os::unix::ffi::OsStringExt;
+    use libc::os::ffi::OsStringExt;
     let mut path = path.to_owned();
     for _ in 0..SHEBANG_DEPTH {
         let Ok(on_disk) = std::ffi::CString::new(path.as_str()) else {
@@ -193,7 +263,7 @@ fn shebang(path: &str, mut args: Vec<OsString>) -> Result<(String, Vec<OsString>
 /// its data beside the link, as `_NSGetExecutablePath` reports it on a Mac.
 fn guest_spelling(path: &str) -> String {
     let path = std::path::Path::new(path);
-    let host = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let host = libc::os::fs::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     prefix::ns::to_guest(&host)
         .unwrap_or(host)
         .to_string_lossy()
@@ -226,6 +296,14 @@ fn imply_builtin_runtime() {
     }
 }
 
+/// Parses the `--emulated` modes.
+fn emulation() -> impl TypedValueParser<Value = Emulation> {
+    PossibleValuesParser::new(Emulation::ALL.map(Emulation::name)).map(|name| {
+        let named = Emulation::ALL.into_iter().find(|mode| mode.name() == name);
+        named.expect("one of the possible values")
+    })
+}
+
 /// How a guest is run; shared by `rosemary run` and the bare form.
 #[derive(Args, Debug, Default)]
 struct RunOptions {
@@ -235,9 +313,18 @@ struct RunOptions {
     /// Run the host-architecture slice directly, never through the lifter
     #[arg(long, conflicts_with = "emulated")]
     native: bool,
-    /// Recompile the x86-64 slice through Microlift even when a native slice exists
-    #[arg(long)]
-    emulated: bool,
+    /// Recompile the x86-64 or arm64 slice through Microlift even when a native
+    /// slice exists. `x86-64` (the default) and `arm64` run a Mach-O without that
+    /// slice as if this was not given, as Rosetta 2 does; `-strict` refuses it
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = emulation(),
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "x86-64"
+    )]
+    emulated: Option<Emulation>,
     /// Enable the built-in Objective-C runtime's fail-fast checks (needs ROSEMARY_OBJC=builtin)
     #[arg(long)]
     objc_debug: bool,
@@ -273,6 +360,11 @@ struct Target {
 #[command(
     name = "rosemary",
     version,
+    long_version = concat!(
+        env!("CARGO_PKG_VERSION"), "\n",
+        "commit: ", env!("GIT_HASH"), "\n",
+        "built:  ", env!("BUILD_DATE"),
+    ),
     about = "Run macOS applications across architectures and operating systems",
     args_conflicts_with_subcommands = true,
     arg_required_else_help = true
@@ -306,6 +398,49 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// Run a virtual desktop for this prefix
+    #[command(disable_help_flag = true)]
+    Desktop {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Compile a program's code into the on-disk code cache without running it
+    Aot(AotOptions),
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    AotStatus,
+}
+
+#[derive(Args, Debug)]
+struct AotOptions {
+    /// Mach-O executable or .app bundle
+    path: OsString,
+    /// Compile the slice a run with this `--emulated` mode executes, rather than the
+    /// x86-64 one when there are both
+    #[arg(long, value_name = "MODE", value_parser = emulation(), require_equals = true)]
+    emulated: Option<Emulation>,
+    /// Stop starting new work after this many seconds and write what finished
+    #[arg(long, value_name = "SECONDS")]
+    deadline: Option<u64>,
+    /// Compiler threads (default: one per CPU)
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Leave images that already have a cache file alone
+    #[arg(long)]
+    only_missing: bool,
+    /// Continue in a detached, lowest-priority process and return at once
+    #[arg(long)]
+    detach: bool,
+    /// Compile only what earlier runs executed and what start-up needs
+    #[arg(long)]
+    hot_only: bool,
+    /// Build images with no cache file, and rebuild the start-up part of those whose
+    /// runs have since compiled enough uncached code; leave the rest alone
+    #[arg(long)]
+    refresh: bool,
+    /// Do not draw the live status panel on a terminal
+    #[arg(long)]
+    no_progress: bool,
 }
 
 fn main() -> ExitCode {
@@ -318,6 +453,10 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::Prefix { args }) => prefix_cli::command(args.into_iter()),
         Some(Command::Server { args }) => server_cli::command(args.into_iter()),
+        Some(Command::Desktop { args }) => desktop_cli::command(args.into_iter()),
+        Some(Command::Aot(options)) => aot(options),
+        #[cfg(target_os = "macos")]
+        Some(Command::AotStatus) => rosemary::aot::status::run(),
         Some(Command::Run {
             options,
             mut program,
@@ -334,7 +473,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             };
             match t.analyze || t.audit || t.ir {
-                true => analyze(path, t.ir, t.audit),
+                true => analyze(path, t.run.emulated, t.ir, t.audit),
                 false => launch(path, &t.run, t.args),
             }
         }
@@ -354,17 +493,12 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
         true => ImportPolicy::AlwaysSlow,
         false => ImportPolicy::FastWhenKnown,
     };
-    let engine = match (options.native, options.emulated) {
-        (true, _) => Some(Engine::Native),
-        (_, true) => Some(Engine::Emulated),
-        _ => None,
+    let backend = match (options.native, options.emulated) {
+        (true, _) => Backend::Native,
+        (_, Some(mode)) => Backend::Emulated(mode),
+        _ => Backend::Auto,
     };
     let objc_debug = options.objc_debug;
-    // Before anything can ask which prefix this is, including the paths
-    // published below.
-    prefix_cli::settle_prefix();
-    #[cfg(target_os = "macos")]
-    imply_builtin_runtime();
     // The guest's *arguments* are bytes; its own path is not. Refused by
     // name rather than converted, because every later use of it - the
     // bundle layout, `_NSGetExecutablePath`, the fault reports - is text.
@@ -441,7 +575,7 @@ fn launch(path: OsString, options: &RunOptions, args: Vec<OsString>) -> ExitCode
         // strictly better than not running.
         eprintln!("rosemary: could not re-execute from the bundle mirror: {e}");
     }
-    run(path, &guest, args, policy, engine)
+    run(path, &guest, args, policy, backend)
 }
 
 /// LaunchServices' rule that an application runs once, before the program is
@@ -502,8 +636,134 @@ fn claim_application(
     }
 }
 
+/// `rosemary aot`: load the program as `run` would, compile it into the code
+/// cache, and exit without running it.
+fn aot(options: AotOptions) -> ExitCode {
+    if options.detach
+        && let Err(e) = rosemary::aot::spawn::detach()
+    {
+        eprintln!("rosemary: aot: could not detach: {e}");
+        return ExitCode::FAILURE;
+    }
+    prefix_cli::settle_prefix();
+    #[cfg(target_os = "macos")]
+    imply_builtin_runtime();
+    let Some(layout) = rosemary::aot::Layout::current() else {
+        eprintln!(
+            "rosemary: aot: the code cache is disabled ({}) or has nowhere to go",
+            rosemary::aot::CACHE_ENV
+        );
+        return ExitCode::FAILURE;
+    };
+    let Some(path) = options.path.to_str().map(program_path) else {
+        eprintln!("rosemary: the program's path is not valid UTF-8");
+        return ExitCode::FAILURE;
+    };
+    let executable = match rosemary::bundle::executable(std::path::Path::new(&path)) {
+        Ok(executable) => executable,
+        Err(e) => {
+            eprintln!("rosemary: {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(path) = executable.to_str() else {
+        eprintln!("rosemary: the bundle executable's path is not valid UTF-8");
+        return ExitCode::FAILURE;
+    };
+    if let Err(e) = choose_emulated(path, options.emulated) {
+        eprintln!("rosemary: {path}: {e}");
+        return ExitCode::FAILURE;
+    }
+    // What the providers a run links against are told before loading.
+    rosemary::shims::runtime::set_executable_path(std::path::Path::new(path));
+    rosemary::frameworks::set_main_bundle(std::path::Path::new(path));
+
+    use rosemary::aot::progress::{Board, Phase};
+    let panel = !options.detach && !options.no_progress && rosemary::aot::tui::available();
+    let board = std::sync::Arc::new(Board::new(path, panel));
+    board.set_phase(Phase::Loading, path);
+    #[cfg(target_os = "macos")]
+    if options.detach {
+        rosemary::aot::status::start(board.clone());
+    }
+    let display = panel
+        .then(|| rosemary::aot::tui::start(board.clone()))
+        .flatten();
+
+    let argv = [OsString::from(guest_spelling(path))];
+    let vm = match Program::load_executable(path, &[])
+        .map_err(|e| e.to_string())
+        .and_then(|program| {
+            Vm::with_policy(program, path, &argv, ImportPolicy::FastWhenKnown)
+                .map_err(|e| e.to_string())
+        }) {
+        Ok(vm) => vm,
+        Err(e) => {
+            // The panel is redrawn in place, so it must be gone before anything prints.
+            drop(display);
+            eprintln!("rosemary: {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Published as a run publishes it: linking the images runs `dlopen`ed asks it.
+    let vm: &'static Vm = Box::leak(Box::new(vm));
+    rosemary::thunk::publish(vm);
+    let threads = options.threads.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    let build = rosemary::aot::build::Options {
+        deadline: options
+            .deadline
+            .map(|seconds| std::time::Instant::now() + std::time::Duration::from_secs(seconds)),
+        threads,
+        only_missing: options.only_missing,
+        hot_only: options.hot_only,
+        refresh: options.refresh,
+    };
+    board.set_deadline(build.deadline);
+    let outcomes = rosemary::aot::build::build(vm, layout, &build, &board);
+    board.set_phase(Phase::Done, "");
+    if let Some(display) = display {
+        display.finish();
+    }
+    let mut failed = false;
+    for (image, outcome) in outcomes {
+        use rosemary::aot::build::Outcome;
+        match outcome {
+            Outcome::Written {
+                regions,
+                refused,
+                planned,
+                parts,
+                complete,
+            } => println!(
+                "{image}: {regions} of {planned} region(s) cached in {parts} file(s), {refused} refused{}",
+                if complete {
+                    ""
+                } else {
+                    ", stopped at the deadline"
+                }
+            ),
+            Outcome::Skipped(reason) => println!("{image}: skipped: {reason}"),
+            Outcome::Failed(e) => {
+                failed = true;
+                eprintln!("rosemary: aot: {image}: {e}");
+            }
+        }
+    }
+    match failed {
+        true => ExitCode::FAILURE,
+        false => ExitCode::SUCCESS,
+    }
+}
+
 /// Load `path` without running it and report what was found.
-fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
+fn analyze(
+    path: OsString,
+    emulation: Option<Emulation>,
+    show_ir: bool,
+    audit_calls: bool,
+) -> ExitCode {
     let Some(path) = path.to_str().map(str::to_owned) else {
         eprintln!("rosemary: the program's path is not valid UTF-8");
         return ExitCode::FAILURE;
@@ -520,7 +780,7 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
         false => path,
     };
 
-    if let Err(e) = prefix_cli::ensure_cxx_runtime(Engine::Emulated) {
+    if let Err(e) = choose_emulated(&path, emulation) {
         eprintln!("rosemary: {path}: {e}");
         return ExitCode::FAILURE;
     }
@@ -634,7 +894,7 @@ fn analyze(path: OsString, show_ir: bool, audit_calls: bool) -> ExitCode {
                     "  entry {entry:#x} in region {start:#x} + {:#x}",
                     bytes.len()
                 );
-                match lift_to_function::<X86_64>(&bytes, start, config) {
+                match rosemary::jit::lift_to_function(&bytes, start, config) {
                     Ok(func) => {
                         println!("  lifted to {} IR block(s)", func.dfg.num_blocks());
                         if show_ir {

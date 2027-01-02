@@ -23,6 +23,9 @@ pub struct Loader {
     /// The host path of the guest image an address lies in, the main program
     /// included.
     pub image_path: fn(u64) -> Option<String>,
+    /// Read what the loader has put off reading from the files of the images it
+    /// mapped, which a sandbox may be about to close to it.
+    pub finish_reading: fn(),
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
@@ -41,6 +44,25 @@ pub fn set_program_sdk(version: u32) {
 /// not find one - a unit test, or a program whose linker wrote none.
 pub fn program_sdk() -> Option<u32> {
     match PROGRAM_SDK.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        version => Some(version),
+    }
+}
+
+/// The oldest release the main program runs on, packed as [`PROGRAM_SDK`] is;
+/// zero for unknown.
+static PROGRAM_MIN_OS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record the oldest release the main program says it runs on.
+pub fn set_program_min_os(version: u32) {
+    PROGRAM_MIN_OS.store(version, std::sync::atomic::Ordering::Release);
+}
+
+/// The oldest release the main program runs on, as
+/// `dyld_get_program_min_os_version` answers it, or `None` as [`program_sdk`]
+/// does.
+pub fn program_min_os() -> Option<u32> {
+    match PROGRAM_MIN_OS.load(std::sync::atomic::Ordering::Acquire) {
         0 => None,
         version => Some(version),
     }
@@ -68,6 +90,14 @@ pub fn open(path: Option<&str>) -> Option<u64> {
 /// The host path of the guest image containing `address`.
 pub fn image_path(address: u64) -> Option<String> {
     (LOADER.get()?.image_path)(address)
+}
+
+/// Read all that the loader will want of its images' files, before this process
+/// gives up leave to.
+pub fn finish_reading() {
+    if let Some(loader) = LOADER.get() {
+        (loader.finish_reading)();
+    }
 }
 
 /// Find `name` in the image `handle` names.

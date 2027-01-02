@@ -79,22 +79,6 @@ fn pointer_auth_is_inert() -> bool {
     false
 }
 
-/// Whether the native backend can run this slice - the same question the
-/// loader will ask when it selects one.
-///
-/// A matching instruction set is not on its own enough, because the code is
-/// still Darwin's: it reads its thread-specific data straight out of the
-/// thread pointer register. [`darwin::tls::can_enter_darwin`] is what says the
-/// host can give it that array, and it is the narrower of the two conditions.
-/// On aarch64 Linux it is false - Darwin arm64 code reads `TPIDRRO_EL0`, which
-/// Linux does not let userspace write - so a universal Mach-O there takes the
-/// emulated backend's x86-64 slice instead.
-pub fn runnable(slice: &machish::fat::Slice) -> bool {
-    darwin::tls::can_enter_darwin()
-        && slice.cputype == HostSpec::CPU_TYPE
-        && HOST_SPEC.accepts_subtype(slice.cpusubtype)
-}
-
 /// A program of the host's own architecture, mapped executable and called directly.
 pub struct Native {
     report: LinkReport,
@@ -149,7 +133,7 @@ impl Native {
         // on x86-64 it would call a bridge with no run loop behind it.
         crate::trampoline::disarm();
 
-        let bytes = std::fs::read(path).map_err(|e| VmError::Load {
+        let bytes = machish::Bytes::map(path).map_err(|e| VmError::Load {
             path: path.to_string(),
             reason: e.to_string(),
         })?;
@@ -157,10 +141,18 @@ impl Native {
         let mut memory = MmapSpace::new().file_backed(true);
         let mut host = NativeDylibProvider::system();
         host.allow_everything();
-        darwin::divergent::deny_in(&mut host);
+        darwin::deny_host_fallback(&mut host);
+        // The host's variadics read their arguments from registers that a Darwin
+        // arm64 caller leaves undefined; what this runtime answers itself is
+        // published in Darwin's convention instead. See `darwin::vararg`.
+        #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+        for name in crate::abi::table::variadic_names() {
+            host.deny(name);
+            host.deny(&format!("_{name}"));
+        }
         crate::objc::host::deny_foreign_classes(&mut host);
         crate::frameworks::deny_host_frameworks(&mut host);
-        crate::opengl::deny_host_gl(&mut host);
+        crate::gl::deny_host_gl(&mut host);
 
         let eager = eager_binding_shims();
         // Share the TLV provider with the dlopen path.
@@ -168,10 +160,11 @@ impl Native {
         let platform = darwin::provider();
         let objc = crate::objc::dispatch::provider();
         let frameworks = crate::frameworks::provider();
+        let base_reexports = crate::frameworks::base_reexports();
         let dyld = crate::dyld::provider();
         let libc_lookup = crate::dyld::native_libc_provider();
         let steam = crate::steam::provider();
-        let opengl = crate::opengl::provider();
+        let opengl = crate::gl::provider();
         let openal = crate::openal::provider();
         let mut providers: Vec<&dyn SymbolProvider> = match crate::frameworks::using_builtin() {
             true => vec![
@@ -187,22 +180,31 @@ impl Native {
             ],
             false => vec![&eager, &runtime, &platform, &libc_lookup, &steam],
         };
+        if crate::frameworks::using_builtin() {
+            providers.extend(base_reexports.iter().map(|lib| lib as &dyn SymbolProvider));
+        }
         match darwin::strict::enabled() {
             true => crate::program::announce_strict(),
             false => providers.push(&host),
         }
 
-        darwin::sysctl::set_guest_arch(match cfg!(target_arch = "aarch64") {
-            true => darwin::sysctl::GuestArch::Arm64,
-            false => darwin::sysctl::GuestArch::X86_64,
-        });
-        darwin::sysctl::set_runs_host_instructions(true);
+        darwin::sysctl::set_guest_arch(super::Engine::Native.arch());
+        darwin::cpu::set_runs_host_instructions(true);
+        // The guest's instructions run on this CPU, so its raw syscalls would
+        // reach the host kernel under Darwin's numbering.
+        match darwin::syscall::setup_syscall_handler() {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(e) => eprintln!("rosemary: the guest's raw syscalls are not interposed: {e}"),
+        }
 
         let mut loader = Loader::new(HOST_SPEC);
+        crate::dyld::set_program(path);
+        loader.locate_with(crate::dyld::library_file);
         loader.insert_libraries(crate::dyld::inserted_libraries(&bytes, HOST_SPEC));
         let mut report = loader
             .link_with(
-                &bytes,
+                bytes.clone(),
                 path,
                 &mut memory,
                 &mut crate::dyld::GuestSearchPaths(crate::cxxlib::source(cxxlib::HOST)),
@@ -237,6 +239,8 @@ impl Native {
             reason: e.to_string(),
         })?;
         crate::interpose::adopt_guest_allocator(&report);
+        #[cfg(target_os = "macos")]
+        crate::gui::native::bind(&mut report, &mut memory).map_err(load)?;
 
         let unbound = crate::program::announce_unbound_imports(&report, path);
         crate::program::announce_passthrough_imports(&report, path);
@@ -313,6 +317,9 @@ impl Execution for Native {
     }
 
     fn prepare(&self) -> Result<(), VmError> {
+        darwin::pthread::register_current();
+        #[cfg(target_os = "macos")]
+        crate::gui::install();
         if crate::frameworks::using_builtin() {
             return self.realize_objc();
         }
@@ -325,6 +332,10 @@ impl Execution for Native {
 
     fn realize_loaded_objc(&self, report: &LinkReport) -> Result<(), VmError> {
         self.realize_loaded(report)
+    }
+
+    fn objc_realizer(&self) -> &dyn crate::objc::Realizer {
+        self
     }
 
     fn run_loaded_load_methods(&self, report: &LinkReport) -> Result<usize, VmError> {
@@ -349,11 +360,12 @@ impl Execution for Native {
             // return, so this guard deliberately lives until `exit` ends the
             // process.
             let _darwin = darwin::tls::DarwinThread::enter();
-            darwin::pthread::set_main_stack(self.stack.range());
+            darwin::pthread::set_stack(self.stack.range());
             // SAFETY: the loader mapped `entry` from a host-architecture image,
             // and `GuestStack` owns the aligned, writable frame at `sp`.
             unsafe { enter_unix_thread(entry, sp) }
         }
+        darwin::pthread::commit_main_stack();
         let (argc, argv, envp, apple) = self.main_args();
         self.call(entry, &[argc, argv, envp, apple])
     }
@@ -509,7 +521,10 @@ unsafe fn invalidate_icache(start: *mut u8, len: usize) {
         }
         unsafe { sys_icache_invalidate(start as *mut core::ffi::c_void, len) };
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows runs this on x86-64 alone, which sees its own writes.
+    #[cfg(windows)]
+    let _ = (start, len);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         unsafe extern "C" {
             fn __clear_cache(start: *mut core::ffi::c_char, end: *mut core::ffi::c_char);

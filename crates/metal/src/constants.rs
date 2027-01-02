@@ -6,8 +6,18 @@ pub(crate) const MTL_PIXEL_FORMAT_BGRA8_UNORM: u64 = 80;
 
 pub(crate) const MTL_TEXTURE_TYPE_2D: u64 = 2;
 pub(crate) const MTL_TEXTURE_TYPE_CUBE: u64 = 5;
+pub(crate) const MTL_TEXTURE_TYPE_TEXTURE_BUFFER: u64 = 9;
 
 pub(crate) const MTL_STORAGE_MODE_MANAGED: u64 = 1;
+pub(crate) const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
+
+pub(crate) const MTL_RESOURCE_STORAGE_MODE_SHIFT: u64 = 4;
+pub(crate) const MTL_RESOURCE_STORAGE_MODE_MASK: u64 = 0xf << MTL_RESOURCE_STORAGE_MODE_SHIFT;
+
+/// The `MTLStorageMode` an `MTLResourceOptions` carries.
+pub(crate) fn storage_mode(options: u64) -> u64 {
+    (options & MTL_RESOURCE_STORAGE_MODE_MASK) >> MTL_RESOURCE_STORAGE_MODE_SHIFT
+}
 
 pub(crate) const MTL_GPU_FAMILY_MAC_1: u64 = 2001;
 pub(crate) const MTL_GPU_FAMILY_MAC_2: u64 = 2002;
@@ -18,6 +28,10 @@ pub(crate) const MTL_FEATURE_SET_MACOS_GPU_FAMILY_1_V1: u64 = 10000;
 pub(crate) const MTL_FEATURE_SET_MACOS_GPU_FAMILY_2_V1: u64 = 10005;
 
 pub(crate) const MTL_ARGUMENT_BUFFERS_TIER_1: u64 = 0;
+
+pub(crate) const MTL_READ_WRITE_TEXTURE_TIER_1: u64 = 1;
+
+pub(crate) const MTL_DEVICE_LOCATION_UNSPECIFIED: u64 = u64::MAX;
 
 pub(crate) const MTL_COLOR_WRITE_MASK_ALL: u64 = 0xf;
 pub(crate) const MTL_DEPTH_CLIP_MODE_CLAMP: u64 = 1;

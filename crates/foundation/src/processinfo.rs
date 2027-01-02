@@ -96,11 +96,9 @@ unsafe extern "C" fn processor_count(_receiver: Id, _sel: Sel) -> usize {
 /// cannot be asked, the answer is the smallest one a Mac has ever shipped with.
 unsafe extern "C" fn physical_memory(_receiver: Id, _sel: Sel) -> u64 {
     const FALLBACK: u64 = 4 << 30;
-    // SAFETY: two `sysconf` names, and the multiplication is checked below.
-    let bytes = unsafe {
-        (libc::sysconf(libc::_SC_PHYS_PAGES) as u64)
-            .saturating_mul(libc::sysconf(libc::_SC_PAGESIZE) as u64)
-    };
+    // SAFETY: a `sysconf` name, and the multiplication is checked below.
+    let bytes = (unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) } as u64)
+        .saturating_mul(starnix::system::page_size());
     match bytes == 0 {
         true => FALLBACK,
         false => bytes,
@@ -114,6 +112,13 @@ unsafe extern "C" fn process_identifier(_receiver: Id, _sel: Sel) -> i32 {
 /// `-processName`: the guest executable's name. The host's own `argv[0]` is
 /// this runtime, which a program would put in its log and lock file names.
 unsafe extern "C" fn process_name(_receiver: Id, _sel: Sel) -> Id {
+    if let Some(name) = PROCESS_NAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+    {
+        return autoreleased(name);
+    }
     let guest = guest_arguments().into_iter().next();
     let name = guest
         .or_else(|| std::env::args_os().next())
@@ -124,6 +129,18 @@ unsafe extern "C" fn process_name(_receiver: Id, _sel: Sel) -> Id {
         })
         .unwrap_or_else(|| "rosemary".to_string());
     autoreleased(&name)
+}
+
+/// What `-setProcessName:` last set, which `-processName` answers from then on.
+static PROCESS_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+unsafe extern "C" fn set_process_name(_receiver: Id, _sel: Sel, name: Id) {
+    if name.is_null() {
+        return;
+    }
+    // SAFETY: an `NSString`.
+    let name = String::from_utf8_lossy(&unsafe { crate::string::bytes(name) }).into_owned();
+    *PROCESS_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
 }
 
 static GUEST_ARGUMENTS: std::sync::Mutex<Option<Vec<std::ffi::OsString>>> =
@@ -217,15 +234,7 @@ unsafe extern "C" fn environment(_receiver: Id, _sel: Sel) -> Id {
 /// it. Time asleep is not counted by either, and a clock that did count it would
 /// put the stamp ahead of every event from the first suspend on.
 unsafe extern "C" fn system_uptime(_receiver: Id, _sel: Sel) -> f64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a writable `timespec` and a clock every platform here has.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-        return 0.0;
-    }
-    now.tv_sec as f64 + now.tv_nsec as f64 / 1e9
+    std::time::Duration::from_nanos(darwin::mach::absolute_time_nanos()).as_secs_f64()
 }
 
 unsafe extern "C" fn thermal_state(_receiver: Id, _sel: Sel) -> i64 {
@@ -272,6 +281,10 @@ unsafe extern "C" fn begin_activity(_receiver: Id, _sel: Sel, _options: u64, _re
 
 unsafe extern "C" fn end_activity(_receiver: Id, _sel: Sel, _activity: Id) {}
 
+/// `-disableAutomaticTermination:` and `-enableAutomaticTermination:`. Nothing
+/// here terminates an idle program, so there is no count to keep.
+unsafe extern "C" fn automatic_termination(_receiver: Id, _sel: Sel, _reason: Id) {}
+
 pub(crate) fn install() {
     let class =
         corefoundation::base::register(c"NSProcessInfo", None, std::mem::size_of::<usize>(), false);
@@ -289,6 +302,7 @@ pub(crate) fn install() {
         "physicalMemory" => physical_memory, c"Q16@0:8";
         "processIdentifier" => process_identifier, c"i16@0:8";
         "processName" => process_name, c"@16@0:8";
+        "setProcessName:" => set_process_name, c"v24@0:8@16";
         "arguments" => arguments, c"@16@0:8";
         "environment" => environment, c"@16@0:8";
         "systemUptime" => system_uptime, c"d16@0:8";
@@ -298,6 +312,8 @@ pub(crate) fn install() {
         "hostName" => host_name, c"@16@0:8";
         "beginActivityWithOptions:reason:" => begin_activity, c"@32@0:8Q16@24";
         "endActivity:" => end_activity, c"v24@0:8@16";
+        "disableAutomaticTermination:" => automatic_termination, c"v24@0:8@16";
+        "enableAutomaticTermination:" => automatic_termination, c"v24@0:8@16";
     });
 }
 

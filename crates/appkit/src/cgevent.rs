@@ -5,6 +5,8 @@ use objc::class::Class;
 
 use corefoundation::base::CFTypeRef;
 
+pub(super) mod source;
+
 /// `CGEventType`, the ones this module acts on.
 mod kind {
     pub const NULL: u32 = 0;
@@ -18,6 +20,8 @@ mod kind {
     pub const OTHER_MOUSE_DOWN: u32 = 25;
     pub const OTHER_MOUSE_UP: u32 = 26;
     pub const OTHER_MOUSE_DRAGGED: u32 = 27;
+    pub const KEY_DOWN: u32 = 10;
+    pub const KEY_UP: u32 = 11;
 
     /// Whether posting this event means "put the pointer here".
     pub fn moves_the_pointer(kind: u32) -> bool {
@@ -48,6 +52,10 @@ struct Body {
     location: NSPoint,
     /// `CGEventType`.
     kind: u32,
+    /// `CGEventFlags`, which share their bits with `NSEventModifierFlags`.
+    flags: u64,
+    /// `kCGKeyboardEventKeycode`: the virtual key, for a keyboard event.
+    key_code: u16,
 }
 
 fn class() -> &'static Class {
@@ -63,6 +71,10 @@ fn class() -> &'static Class {
 
 /// An event object the caller owns and releases with `CFRelease`.
 fn new(location: NSPoint, kind: u32) -> CFTypeRef {
+    new_with(location, kind, 0, 0)
+}
+
+fn new_with(location: NSPoint, kind: u32, flags: u64, key_code: u16) -> CFTypeRef {
     // SAFETY: `Body` begins with `isa` and is the layout `class` was registered
     // with.
     let body: *mut Body = unsafe { corefoundation::base::allocate(class()) };
@@ -73,8 +85,88 @@ fn new(location: NSPoint, kind: u32) -> CFTypeRef {
     unsafe {
         (*body).location = location;
         (*body).kind = kind;
+        (*body).flags = flags;
+        (*body).key_code = key_code;
     }
     body as CFTypeRef
+}
+
+/// The event's body, for anything this module made.
+fn body_of<'a>(event: CFTypeRef) -> Option<&'a mut Body> {
+    // SAFETY: null or an object this runtime allocated.
+    if !unsafe { corefoundation::base::is_kind_of(event, class()) } {
+        return None;
+    }
+    // SAFETY: an instance of `class()` is a `Body`.
+    Some(unsafe { &mut *(event as *mut Body) })
+}
+
+/// A CoreGraphics event describing an `NSEvent`, autoreleased: what
+/// `-[NSEvent CGEvent]` hands back, which lives as long as the event does.
+pub(crate) fn describing(kind: u64, flags: u64, key_code: u16, location: NSPoint) -> CFTypeRef {
+    let event = new_with(location, kind as u32, flags, key_code);
+    // SAFETY: a fresh object.
+    unsafe { corefoundation::api::CFAutorelease(event) }
+}
+
+/// What `+[NSEvent eventWithCGEvent:]` reads: the type, flags, key and place.
+pub(crate) fn parts(event: CFTypeRef) -> Option<(u64, u64, u16, NSPoint)> {
+    body_of(event).map(|b| (u64::from(b.kind), b.flags, b.key_code, b.location))
+}
+
+/// `CGEventRef CGEventCreateKeyboardEvent(CGEventSourceRef, CGKeyCode, bool)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventCreateKeyboardEvent(
+    _source: *const c_void,
+    key: u16,
+    down: bool,
+) -> CFTypeRef {
+    let kind = match down {
+        true => kind::KEY_DOWN,
+        false => kind::KEY_UP,
+    };
+    new_with(global_pointer(), kind, 0, key)
+}
+
+/// `CGEventFlags CGEventGetFlags(CGEventRef)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventGetFlags(event: CFTypeRef) -> u64 {
+    body_of(event).map_or(0, |b| b.flags)
+}
+
+/// `void CGEventSetFlags(CGEventRef, CGEventFlags)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventSetFlags(event: CFTypeRef, flags: u64) {
+    if let Some(body) = body_of(event) {
+        body.flags = flags;
+    }
+}
+
+/// `CGEventGetType`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventGetType(event: CFTypeRef) -> u32 {
+    body_of(event).map_or(kind::NULL, |b| b.kind)
+}
+
+/// `int64_t CGEventGetIntegerValueField(CGEventRef, CGEventField)`: the key
+/// code; every other field this runtime does not track reads as zero, which
+/// is what a fresh event of that type holds.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventGetIntegerValueField(event: CFTypeRef, field: u32) -> i64 {
+    // `kCGKeyboardEventKeycode`.
+    const KEYCODE: u32 = 9;
+    match (body_of(event), field) {
+        (Some(body), KEYCODE) => i64::from(body.key_code),
+        _ => 0,
+    }
+}
+
+/// `void CGEventSetIntegerValueField(CGEventRef, CGEventField, int64_t)`.
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64) {
+    if let (Some(body), 9) = (body_of(event), field) {
+        body.key_code = value as u16;
+    }
 }
 
 /// Where the pointer is, in Quartz's global coordinates.
@@ -236,8 +328,37 @@ static COUNTS: [std::sync::atomic::AtomicU32; 32] =
 pub(crate) fn count(kind: u64) {
     if let Some(counter) = COUNTS.get(kind as usize) {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = STARTED.elapsed().as_nanos() as u64;
+        LAST[kind as usize].store(now, std::sync::atomic::Ordering::Relaxed);
     }
 }
+
+#[static_init::dynamic]
+static STARTED: std::time::Instant = std::time::Instant::now();
+
+/// When each type of event last arrived, in nanoseconds after [`STARTED`].
+static LAST: [std::sync::atomic::AtomicU64; COUNTS.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; COUNTS.len()];
+
+/// `CFTimeInterval CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID,
+/// CGEventType)`
+///
+/// FIXME (ACCURACY): only this process's own events are seen, so a user busy
+/// in another program looks idle since this one started.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventSourceSecondsSinceLastEventType(_state: u32, kind: u32) -> f64 {
+    let load =
+        |last: &std::sync::atomic::AtomicU64| last.load(std::sync::atomic::Ordering::Relaxed);
+    let last = match kind {
+        ANY_INPUT_EVENT => LAST.iter().map(load).max().unwrap_or(0),
+        _ => LAST.get(kind as usize).map_or(0, load),
+    };
+    let last = std::time::Duration::from_nanos(last);
+    STARTED.elapsed().saturating_sub(last).as_secs_f64()
+}
+
+/// `kCGAnyInputEventType`
+const ANY_INPUT_EVENT: u32 = u32::MAX;
 
 /// `uint32_t CGEventSourceCounterForEventType(CGEventSourceStateID, CGEventType)`
 ///
@@ -246,11 +367,9 @@ pub(crate) fn count(kind: u64) {
 /// the sum of every type.
 #[allow(non_snake_case)]
 pub extern "C" fn CGEventSourceCounterForEventType(_state: u32, kind: u32) -> u32 {
-    /// `kCGAnyInputEventType`.
-    const ANY_INPUT: u32 = u32::MAX;
     let load = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
     match kind {
-        ANY_INPUT => COUNTS.iter().map(load).fold(0, u32::wrapping_add),
+        ANY_INPUT_EVENT => COUNTS.iter().map(load).fold(0, u32::wrapping_add),
         _ => COUNTS.get(kind as usize).map_or(0, load),
     }
 }
@@ -270,6 +389,74 @@ pub extern "C" fn CGEventTapCreate(
     _info: *mut c_void,
 ) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+/// `void CGEventTapEnable(CFMachPortRef tap, bool enable)`: of the taps
+/// [`CGEventTapCreate`] never makes.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventTapEnable(_tap: *const c_void, _enable: bool) {}
+
+/// `CGEventRef CGEventCreateNextEvent(CGSConnectionID)`: none, as events are
+/// read from SDL and queued as `NSEvent`s.
+#[allow(non_snake_case)]
+pub extern "C" fn CGEventCreateNextEvent(_connection: u32) -> CFTypeRef {
+    std::ptr::null()
+}
+
+/// An event as [`CGEventCreateData`] flattens it. The format is private to
+/// Darwin, and to this module here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Flattened {
+    x: f64,
+    y: f64,
+    flags: u64,
+    kind: u32,
+    key_code: u32,
+}
+
+/// `CFDataRef CGEventCreateData(CFAllocatorRef, CGEventRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventCreateData(_allocator: CFTypeRef, event: CFTypeRef) -> CFTypeRef {
+    let Some((kind, flags, key_code, location)) = parts(event) else {
+        return std::ptr::null();
+    };
+    let flat = Flattened {
+        x: location.x,
+        y: location.y,
+        flags,
+        kind: kind as u32,
+        key_code: key_code.into(),
+    };
+    // SAFETY: a structure with no padding, read as its bytes.
+    let bytes = unsafe {
+        std::slice::from_raw_parts((&raw const flat).cast::<u8>(), size_of::<Flattened>())
+    };
+    corefoundation::collections::new_data(bytes.to_vec())
+}
+
+/// `CGEventRef CGEventCreateFromData(CFAllocatorRef, CFDataRef)`
+#[allow(non_snake_case)]
+pub unsafe extern "C" fn CGEventCreateFromData(
+    _allocator: CFTypeRef,
+    data: CFTypeRef,
+) -> CFTypeRef {
+    // SAFETY: null or a CFData, whose bytes outlive this call.
+    let flat = unsafe {
+        if data.is_null()
+            || corefoundation::api::CFDataGetLength(data) != size_of::<Flattened>() as isize
+        {
+            return std::ptr::null();
+        }
+        corefoundation::api::CFDataGetBytePtr(data)
+            .cast::<Flattened>()
+            .read_unaligned()
+    };
+    let location = NSPoint {
+        x: flat.x,
+        y: flat.y,
+    };
+    new_with(location, flat.kind, flat.flags, flat.key_code as u16)
 }
 
 /// The keyboard's modifiers now. The flags are NSEvent's modifier bits, which
