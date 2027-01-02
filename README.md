@@ -4,6 +4,11 @@
   <img alt="Discord" src="https://img.shields.io/discord/1558958766211338350?label=discord&cacheSeconds=3600">
 </a>
 
+This is the fork of [Rosemary](https://github.com/microlift/rosemary) that
+[Ginrose](https://github.com/nunreasonable/ginrose) uses. The badge above is
+upstream Rosemary's Discord; for help with Ginrose, Ginrose Studio or this fork,
+join [Ginrose's Discord server](https://discord.gg/5B8WUhj9eV).
+
 Rosemary is a compatibility layer and high level emulator hybrid that 
 runs macOS applications across architectures and operating systems, pairing
 up as both a replacement to Rosetta 2 when Apple removes it, and a way to run
