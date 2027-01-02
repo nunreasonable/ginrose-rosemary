@@ -23,6 +23,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_NSURLLocalizedNameKey", LOCALIZED_NAME),
     ("_kCFURLIsHiddenKey", IS_HIDDEN),
     ("_NSURLIsHiddenKey", IS_HIDDEN),
+    ("_kCFURLIsSystemImmutableKey", IS_SYSTEM_IMMUTABLE),
+    ("_NSURLIsSystemImmutableKey", IS_SYSTEM_IMMUTABLE),
     ("_kCFURLIsPackageKey", IS_PACKAGE),
     ("_NSURLIsPackageKey", IS_PACKAGE),
     ("_kCFURLIsAliasFileKey", IS_ALIAS_FILE),
@@ -35,6 +37,17 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_NSURLIsSymbolicLinkKey", IS_SYMBOLIC_LINK),
     ("_kCFURLFileSizeKey", FILE_SIZE),
     ("_NSURLFileSizeKey", FILE_SIZE),
+    (
+        "_kCFURLTotalFileAllocatedSizeKey",
+        TOTAL_FILE_ALLOCATED_SIZE,
+    ),
+    ("_NSURLTotalFileAllocatedSizeKey", TOTAL_FILE_ALLOCATED_SIZE),
+    ("_kCFURLFileResourceIdentifierKey", FILE_RESOURCE_IDENTIFIER),
+    ("_NSURLFileResourceIdentifierKey", FILE_RESOURCE_IDENTIFIER),
+    // Read and cleared by a program that unquarantines what it downloaded.
+    // Nothing on this host records a quarantine, so nothing answers it.
+    ("_kCFURLQuarantinePropertiesKey", QUARANTINE_PROPERTIES),
+    ("_NSURLQuarantinePropertiesKey", QUARANTINE_PROPERTIES),
     ("_kCFURLVolumeURLKey", VOLUME_URL),
     ("_NSURLVolumeURLKey", VOLUME_URL),
     ("_kCFURLVolumeTotalCapacityKey", VOLUME_TOTAL_CAPACITY),
@@ -46,6 +59,10 @@ pub const KEYS: &[(&str, &str)] = &[
     (
         "_NSURLVolumeAvailableCapacityKey",
         VOLUME_AVAILABLE_CAPACITY,
+    ),
+    (
+        "_kCFURLVolumeAvailableCapacityForImportantUsageKey",
+        VOLUME_AVAILABLE_CAPACITY_FOR_IMPORTANT_USAGE,
     ),
     ("_kCFURLVolumeIdentifierKey", VOLUME_IDENTIFIER),
     ("_NSURLVolumeIdentifierKey", VOLUME_IDENTIFIER),
@@ -72,13 +89,18 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_kCFURLHasHiddenExtensionKey", HAS_HIDDEN_EXTENSION),
     ("_NSURLHasHiddenExtensionKey", HAS_HIDDEN_EXTENSION),
     ("_kCFURLIsApplicationKey", IS_APPLICATION),
+    ("_kCFURLTypeIdentifierKey", TYPE_IDENTIFIER),
+    ("_NSURLTypeIdentifierKey", TYPE_IDENTIFIER),
     ("_NSURLIsApplicationKey", IS_APPLICATION),
     ("_kCFURLParentDirectoryURLKey", PARENT_DIRECTORY_URL),
     ("_NSURLParentDirectoryURLKey", PARENT_DIRECTORY_URL),
     ("_kCFURLTagNamesKey", TAG_NAMES),
+    ("_kCFURLIsExcludedFromBackupKey", IS_EXCLUDED_FROM_BACKUP),
     ("_NSURLTagNamesKey", TAG_NAMES),
     ("_kCFURLVolumeIsInternalKey", VOLUME_IS_INTERNAL),
     ("_NSURLVolumeIsInternalKey", VOLUME_IS_INTERNAL),
+    ("_kCFURLVolumeIsRemovableKey", VOLUME_IS_REMOVABLE),
+    ("_NSURLVolumeIsRemovableKey", VOLUME_IS_REMOVABLE),
     ("_kCFURLVolumeIsLocalKey", VOLUME_IS_LOCAL),
     ("_NSURLVolumeIsLocalKey", VOLUME_IS_LOCAL),
     (
@@ -115,10 +137,18 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_NSURLFileResourceTypeSocket", TYPE_SOCKET),
     ("_kCFURLFileResourceTypeUnknown", TYPE_UNKNOWN),
     ("_NSURLFileResourceTypeUnknown", TYPE_UNKNOWN),
+    // Resource and bundle keys.
+    ("_NSURLContentTypeKey", "NSURLContentTypeKey"),
+    (
+        "_NSURLIsExcludedFromBackupKey",
+        "NSURLIsExcludedFromBackupKey",
+    ),
+    ("__kCFBundleNumericVersionKey", "CFBundleNumericVersion"),
 ];
 
 const NAME: &str = "NSURLNameKey";
 const LOCALIZED_NAME: &str = "NSURLLocalizedNameKey";
+const IS_SYSTEM_IMMUTABLE: &str = "NSURLIsSystemImmutableKey";
 const IS_HIDDEN: &str = "NSURLIsHiddenKey";
 const IS_PACKAGE: &str = "NSURLIsPackageKey";
 const IS_ALIAS_FILE: &str = "NSURLIsAliasFileKey";
@@ -126,9 +156,14 @@ const IS_DIRECTORY: &str = "NSURLIsDirectoryKey";
 const IS_REGULAR_FILE: &str = "NSURLIsRegularFileKey";
 const IS_SYMBOLIC_LINK: &str = "NSURLIsSymbolicLinkKey";
 const FILE_SIZE: &str = "NSURLFileSizeKey";
+const TOTAL_FILE_ALLOCATED_SIZE: &str = "NSURLTotalFileAllocatedSizeKey";
+const FILE_RESOURCE_IDENTIFIER: &str = "NSURLFileResourceIdentifierKey";
+const QUARANTINE_PROPERTIES: &str = "NSURLQuarantinePropertiesKey";
 const VOLUME_URL: &str = "NSURLVolumeURLKey";
 const VOLUME_TOTAL_CAPACITY: &str = "NSURLVolumeTotalCapacityKey";
 const VOLUME_AVAILABLE_CAPACITY: &str = "NSURLVolumeAvailableCapacityKey";
+const VOLUME_AVAILABLE_CAPACITY_FOR_IMPORTANT_USAGE: &str =
+    "NSURLVolumeAvailableCapacityForImportantUsageKey";
 const VOLUME_IDENTIFIER: &str = "NSURLVolumeIdentifierKey";
 const PATH: &str = "_NSURLPathKey";
 const IS_VOLUME: &str = "NSURLIsVolumeKey";
@@ -138,9 +173,12 @@ pub const ADDED_TO_DIRECTORY_DATE: &str = "NSURLAddedToDirectoryDateKey";
 const FILE_RESOURCE_TYPE: &str = "NSURLFileResourceTypeKey";
 const HAS_HIDDEN_EXTENSION: &str = "NSURLHasHiddenExtensionKey";
 const IS_APPLICATION: &str = "NSURLIsApplicationKey";
+const TYPE_IDENTIFIER: &str = "NSURLTypeIdentifierKey";
 const PARENT_DIRECTORY_URL: &str = "NSURLParentDirectoryURLKey";
 const TAG_NAMES: &str = "NSURLTagNamesKey";
+const IS_EXCLUDED_FROM_BACKUP: &str = "NSURLIsExcludedFromBackupKey";
 const VOLUME_IS_INTERNAL: &str = "NSURLVolumeIsInternalKey";
+const VOLUME_IS_REMOVABLE: &str = "NSURLVolumeIsRemovableKey";
 const VOLUME_IS_LOCAL: &str = "NSURLVolumeIsLocalKey";
 const VOLUME_SUPPORTS_CASE_SENSITIVE_NAMES: &str = "NSURLVolumeSupportsCaseSensitiveNamesKey";
 pub const EFFECTIVE_ICON: &str = "NSURLEffectiveIconKey";
@@ -152,6 +190,9 @@ const TYPE_REGULAR: &str = "NSFileTypeRegular";
 const TYPE_SYMBOLIC_LINK: &str = "NSFileTypeSymbolicLink";
 const TYPE_SOCKET: &str = "NSFileTypeSocket";
 const TYPE_UNKNOWN: &str = "NSFileTypeUnknown";
+
+/// The unit of `st_blocks`, whatever the filesystem's own block size.
+const STAT_BLOCK_SIZE: u64 = 512;
 
 /// What a Mac calls its boot volume, and so what the guest's `/` is called.
 const ROOT_VOLUME_NAME: &str = "Macintosh HD";
@@ -169,6 +210,15 @@ fn guest_volume(guest: &str) -> &str {
         true => "/",
         false => &guest[.."/Volumes/".len() + name.len()],
     }
+}
+
+/// Whether `guest` is the root of the volume it is on.
+fn is_volume_root(guest: &str) -> bool {
+    let trimmed = match guest.trim_end_matches('/') {
+        "" => "/",
+        other => other,
+    };
+    guest_volume(trimmed) == trimmed
 }
 
 /// The extensions that make a *directory* a package - a bundle the user sees as
@@ -199,6 +249,47 @@ const PACKAGE_EXTENSIONS: &[&str] = &[
     "logicx",
     "band",
 ];
+
+/// The type identifier of the item at `path`, as Finder's own types name it.
+///
+/// Launch Services would also know the types installed applications declare
+/// for their documents; with no such database here, a package or file whose
+/// extension only an application declares is a plain package, or has the
+/// dynamic identifier [`crate::uti`] makes for its extension.
+fn type_identifier(
+    guest: &str,
+    path: &std::path::Path,
+    metadata: &libc::os::fs::Metadata,
+) -> String {
+    use libc::os::fs::PermissionsExt;
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if metadata.is_symlink() {
+        return "public.symlink".to_string();
+    }
+    if metadata.is_dir() {
+        let identifier = match extension.as_deref() {
+            _ if is_volume_root(guest) => "public.volume",
+            Some("app") => "com.apple.application-bundle",
+            Some("framework") => "com.apple.framework",
+            Some("bundle") => "com.apple.bundle",
+            _ if is_package(path) => "com.apple.package",
+            _ => "public.folder",
+        };
+        return identifier.to_string();
+    }
+    if !metadata.is_file() {
+        return "public.item".to_string();
+    }
+    match extension {
+        Some(ext) => crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, &ext)
+            .expect("a filename extension is a tag class with a column"),
+        None if metadata.permissions().mode() & 0o111 != 0 => "public.unix-executable".to_string(),
+        None => "public.data".to_string(),
+    }
+}
 
 /// Whether `path` names a package: a directory whose extension says the user
 /// should see it as one file.
@@ -243,8 +334,8 @@ fn volume_of(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn device_of(path: &std::path::Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| m.dev())
+    use libc::os::fs::MetadataExt;
+    libc::os::fs::metadata(path).ok().map(|m| m.dev())
 }
 
 /// The total and available bytes of the filesystem holding `path`.
@@ -276,7 +367,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
     };
     // `symlink_metadata`, because every question here is about the name the URL
     // holds rather than about what a symlink points at.
-    let metadata = || std::fs::symlink_metadata(path).ok();
+    let metadata = || libc::os::fs::symlink_metadata(path).ok();
     Some(match key {
         NAME | LOCALIZED_NAME => {
             // No localised display name: a `.localized` folder's strings are
@@ -285,29 +376,56 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
             crate::string::from_bytes(name.as_bytes(), false)
         }
         IS_HIDDEN => crate::collections::boolean(is_hidden(path)),
+        TYPE_IDENTIFIER => {
+            let identifier = type_identifier(guest, path, &metadata()?);
+            crate::string::from_bytes(identifier.as_bytes(), false)
+        }
         IS_PACKAGE => crate::collections::boolean(is_package(path)),
         // A Finder alias is a file whose *contents* are a bookmark, and nothing
         // on this host writes one - so this is false rather than absent: the
         // answer is known, and it is no.
         IS_ALIAS_FILE => crate::collections::boolean(false),
+        IS_SYSTEM_IMMUTABLE => {
+            let name = std::ffi::CString::new(guest).ok()?;
+            let mut stat = darwin::stat::Stat::default();
+            // SAFETY: the guest name is terminated and stat is writable.
+            if unsafe { darwin::stat::lstat(name.as_ptr(), &mut stat) } != 0 {
+                return None;
+            }
+            crate::collections::boolean(u64::from(stat.flags) & darwin::modes::SF_IMMUTABLE != 0)
+        }
         IS_DIRECTORY => crate::collections::boolean(metadata()?.is_dir()),
         IS_REGULAR_FILE => crate::collections::boolean(metadata()?.is_file()),
         IS_SYMBOLIC_LINK => crate::collections::boolean(metadata()?.is_symlink()),
         FILE_SIZE => number(metadata()?.len()),
+        TOTAL_FILE_ALLOCATED_SIZE => {
+            use libc::os::fs::MetadataExt;
+            let metadata = metadata()?;
+            if metadata.is_dir() {
+                return None;
+            }
+            number(metadata.blocks() * STAT_BLOCK_SIZE)
+        }
+        // Equal for two URLs naming one file, and only then: the device and
+        // inode, as Apple's own identifier is built from.
+        FILE_RESOURCE_IDENTIFIER => {
+            use libc::os::fs::MetadataExt;
+            let metadata = metadata()?;
+            let mut bytes = metadata.dev().to_le_bytes().to_vec();
+            bytes.extend_from_slice(&metadata.ino().to_le_bytes());
+            crate::collections::new_data(bytes)
+        }
         VOLUME_URL => crate::url::new_file_url(&volume_of(path).to_string_lossy(), true),
         VOLUME_TOTAL_CAPACITY => number(capacity(path)?.0),
         VOLUME_AVAILABLE_CAPACITY => number(capacity(path)?.1),
+        // What a Mac adds to the available capacity is purgeable storage it
+        // would evict for the user, which no host keeps.
+        VOLUME_AVAILABLE_CAPACITY_FOR_IMPORTANT_USAGE => number(capacity(path)?.1),
         // The volume's device number, which is exactly what the key is for:
         // telling whether two URLs are on the same volume.
         VOLUME_IDENTIFIER => number(device_of(path)?),
         PATH => crate::string::from_bytes(guest.as_bytes(), false),
-        IS_VOLUME => {
-            let trimmed = match guest.trim_end_matches('/') {
-                "" => "/",
-                other => other,
-            };
-            crate::collections::boolean(guest_volume(trimmed) == trimmed)
-        }
+        IS_VOLUME => crate::collections::boolean(is_volume_root(guest)),
         VOLUME_NAME => {
             let name = match guest_volume(guest) {
                 "/" => ROOT_VOLUME_NAME,
@@ -316,7 +434,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
             crate::string::from_bytes(name.as_bytes(), false)
         }
         FILE_RESOURCE_TYPE => {
-            use std::os::unix::fs::FileTypeExt;
+            use libc::os::fs::FileTypeExt;
             let kind = metadata()?.file_type();
             let name = if kind.is_dir() {
                 TYPE_DIRECTORY
@@ -364,6 +482,7 @@ pub fn property(guest: &str, key: &str) -> Option<CFTypeRef> {
             false,
         ),
         VOLUME_IS_INTERNAL | VOLUME_IS_LOCAL => crate::collections::boolean(true),
+        VOLUME_IS_REMOVABLE => crate::collections::boolean(false),
         // Every guest path falls back to a case-folded lookup (`prefix::ns::fold`),
         // so a volume reads as case-insensitive, as a Mac's default one is.
         VOLUME_SUPPORTS_CASE_SENSITIVE_NAMES => crate::collections::boolean(false),
@@ -431,6 +550,42 @@ pub unsafe extern "C" fn CFURLCopyResourcePropertyForKey(
         false => unsafe { *out = value },
     }
     1
+}
+
+/// `Boolean CFURLSetResourcePropertyForKey(CFURLRef, CFStringRef key,
+/// CFTypeRef propertyValue, CFErrorRef *error)`
+///
+/// Exclusion from backup is granted as asked: there is no backup on this host
+/// to take part in. Any other property is refused, and named once on stderr,
+/// rather than reported as set.
+///
+/// # Safety
+///
+/// `url` and `key` are null or objects this runtime allocated; `error` is null
+/// or writable for one pointer.
+pub unsafe extern "C" fn CFURLSetResourcePropertyForKey(
+    url: CFTypeRef,
+    key: CFTypeRef,
+    _value: CFTypeRef,
+    error: *mut CFTypeRef,
+) -> Boolean {
+    if !error.is_null() {
+        // SAFETY: the caller states it is writable.
+        unsafe { *error = std::ptr::null() };
+    }
+    let (Some(_), Some(key)) = (unsafe { path_of(url) }, unsafe { text_of(key) }) else {
+        return 0;
+    };
+    if key == IS_EXCLUDED_FROM_BACKUP {
+        return 1;
+    }
+    static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    if !refused.contains(&key) {
+        eprintln!("rosemary: corefoundation: CFURLSetResourcePropertyForKey refused {key}");
+        refused.push(key);
+    }
+    0
 }
 
 /// `CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef, CFArrayRef
@@ -521,13 +676,13 @@ pub unsafe extern "C" fn CFURLCreateFromFileSystemRepresentationRelativeToBase(
     // SAFETY: the caller states the bytes are readable.
     let bytes = unsafe { std::slice::from_raw_parts(buffer, length as usize) };
     let path = String::from_utf8_lossy(bytes);
-    let base_path = (!std::path::Path::new(&*path).is_absolute())
+    let base_path = (!path.starts_with('/'))
         .then(|| unsafe { crate::url::as_url(base) }.and_then(|b| b.file_path()))
         .flatten();
     match base_path {
         Some(base_path) => {
-            let joined = std::path::Path::new(&base_path).join(&*path);
-            crate::url::new_file_url(&joined.to_string_lossy(), is_directory != 0)
+            let joined = format!("{}/{path}", base_path.trim_end_matches('/'));
+            crate::url::new_file_url(&joined, is_directory != 0)
         }
         // SAFETY: the caller's buffer, as above.
         None => unsafe {
@@ -577,7 +732,7 @@ pub unsafe extern "C" fn CFURLCreateDataAndPropertiesFromResource(
         return 0;
     };
     if data.is_null() {
-        let exists = std::fs::metadata(prefix::ns::host_path(&path)).is_ok();
+        let exists = libc::os::fs::metadata(prefix::ns::host_path(&path)).is_ok();
         set_error(if exists { 0 } else { NOT_FOUND });
         return Boolean::from(exists);
     }
@@ -593,6 +748,52 @@ pub unsafe extern "C" fn CFURLCreateDataAndPropertiesFromResource(
     unsafe { data.write(object) };
     set_error(0);
     1
+}
+
+/// `Boolean CFURLWriteDataAndPropertiesToResource(CFURLRef, CFDataRef,
+/// CFDictionaryRef properties, SInt32 *errorCode)`
+///
+/// FIXME (ACCURACY): the properties - a file's mode, owner and modification
+/// time - are not applied, and a write that asks for any reports an error.
+///
+/// # Safety
+///
+/// `url`, `data` and `properties` are null or objects of their types; `error`
+/// is null or writable.
+pub unsafe extern "C" fn CFURLWriteDataAndPropertiesToResource(
+    url: CFTypeRef,
+    data: CFTypeRef,
+    properties: CFTypeRef,
+    error: *mut i32,
+) -> Boolean {
+    /// `kCFURLUnknownError`, `kCFURLUnknownSchemeError` and
+    /// `kCFURLUnknownPropertyKeyError`.
+    const UNKNOWN: i32 = -10;
+    const UNKNOWN_SCHEME: i32 = -11;
+    const UNKNOWN_PROPERTY_KEY: i32 = -17;
+    // SAFETY: null or objects of their types, per the caller.
+    let (path, bytes, properties) = unsafe {
+        (
+            crate::url::as_url(url).and_then(|u| u.file_path()),
+            crate::collections::data(data),
+            crate::collections::dictionary(properties),
+        )
+    };
+    let code = match (path, bytes) {
+        (None, _) => UNKNOWN_SCHEME,
+        (Some(path), Some(bytes))
+            if std::fs::write(prefix::ns::host_path(&path), &*bytes).is_err() =>
+        {
+            UNKNOWN
+        }
+        _ if properties.is_some_and(|wanted| !wanted.is_empty()) => UNKNOWN_PROPERTY_KEY,
+        _ => 0,
+    };
+    if !error.is_null() {
+        // SAFETY: writable, per the caller.
+        unsafe { error.write(code) };
+    }
+    Boolean::from(code == 0)
 }
 
 /// `CFURLRef CFURLCreateWithBytes(CFAllocatorRef, const UInt8 *, CFIndex,
@@ -641,15 +842,103 @@ struct EnumeratorBody {
     contents: *mut Enumerator,
 }
 
+/// `CFURLEnumeratorOptions`.
+mod options {
+    pub const DESCEND_RECURSIVELY: u64 = 1 << 0;
+    pub const SKIP_INVISIBLES: u64 = 1 << 1;
+    pub const SKIP_PACKAGE_CONTENTS: u64 = 1 << 3;
+    pub const INCLUDE_DIRECTORIES_PRE_ORDER: u64 = 1 << 4;
+    /// One of the options outside `SUPPORTED` (with file reference URLs,
+    /// `1 << 2`, and post-order directories, `1 << 5`).
+    #[cfg(test)]
+    pub const GENERATE_RELATIVE_PATH_URLS: u64 = 1 << 6;
+    /// Pre-order is how a recursive walk reports directories anyway.
+    pub const SUPPORTED: u64 = DESCEND_RECURSIVELY
+        | SKIP_INVISIBLES
+        | SKIP_PACKAGE_CONTENTS
+        | INCLUDE_DIRECTORIES_PRE_ORDER;
+}
+
+/// `CFURLEnumeratorResult`.
+const SUCCESS: CFIndex = 1;
+const END: CFIndex = 2;
+const ERROR: CFIndex = 3;
+
+/// One guest path still to be reported.
+struct Pending {
+    guest: String,
+    is_dir: bool,
+}
+
 struct Enumerator {
-    root: CFTypeRef,
-    yielded: bool,
+    /// What is left, last first, so `pop` yields in order.
+    pending: Vec<Pending>,
+    options: u64,
+    /// The URL last handed out: the caller borrows it until the next call.
+    current: CFTypeRef,
+}
+
+impl Enumerator {
+    fn new(pending: Vec<Pending>, options: u64) -> Self {
+        let mut pending = pending;
+        pending.reverse();
+        Enumerator {
+            pending,
+            options,
+            current: std::ptr::null(),
+        }
+    }
+
+    /// Queue `dir`'s entries ahead of everything else, or `Err` if it cannot
+    /// be read.
+    fn push_children(&mut self, dir: &str) -> std::io::Result<()> {
+        let host = prefix::ns::host_path(dir);
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(&host)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if self.options & options::SKIP_INVISIBLES != 0 && is_hidden(&path) {
+                continue;
+            }
+            let is_dir = libc::os::fs::metadata(&path).is_ok_and(|m| m.is_dir());
+            let guest = match dir {
+                "/" => format!("/{name}"),
+                _ => format!("{}/{name}", dir.trim_end_matches('/')),
+            };
+            children.push(Pending { guest, is_dir });
+        }
+        self.pending.extend(children.into_iter().rev());
+        Ok(())
+    }
+
+    fn next(&mut self) -> CFIndex {
+        if !self.current.is_null() {
+            // SAFETY: the enumerator owns the URL it last handed out.
+            unsafe { crate::api::CFRelease(self.current) };
+            self.current = std::ptr::null();
+        }
+        let Some(next) = self.pending.pop() else {
+            return END;
+        };
+        let descend = next.is_dir
+            && self.options & options::DESCEND_RECURSIVELY != 0
+            && !(self.options & options::SKIP_PACKAGE_CONTENTS != 0
+                && is_package(&prefix::ns::host_path(&next.guest)));
+        if descend && self.push_children(&next.guest).is_err() {
+            return ERROR;
+        }
+        self.current = crate::url::new_file_url(&next.guest, next.is_dir);
+        SUCCESS
+    }
 }
 
 impl Drop for Enumerator {
     fn drop(&mut self) {
-        // SAFETY: the enumerator owns the create-rule reference to its URL.
-        unsafe { crate::api::CFRelease(self.root) };
+        if !self.current.is_null() {
+            // SAFETY: the enumerator owns the URL it last handed out.
+            unsafe { crate::api::CFRelease(self.current) };
+        }
     }
 }
 
@@ -684,6 +973,17 @@ fn enumerator_class() -> &'static Class {
     unsafe { objc::class::from_ptr(pointer as *const Class).expect("a class") }
 }
 
+fn new_enumerator(enumerator: Enumerator) -> CFTypeRef {
+    // SAFETY: the body begins with `isa` and matches the registered size.
+    let body: *mut EnumeratorBody = unsafe { crate::base::allocate(enumerator_class()) };
+    if body.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: `body` is a live instance with a writable contents word.
+    unsafe { (*body).contents = Box::into_raw(Box::new(enumerator)) };
+    body as CFTypeRef
+}
+
 /// Enumerate the host's mounted volumes. The root filesystem is the portable
 /// volume every supported host has and is enough for Qt's storage accounting.
 pub unsafe extern "C" fn CFURLEnumeratorCreateForMountedVolumes(
@@ -691,25 +991,56 @@ pub unsafe extern "C" fn CFURLEnumeratorCreateForMountedVolumes(
     _options: u64,
     _property_keys: CFTypeRef,
 ) -> CFTypeRef {
-    let root = crate::url::new_file_url("/", true);
-    // SAFETY: the body begins with `isa` and matches the registered size.
-    let body: *mut EnumeratorBody = unsafe { crate::base::allocate(enumerator_class()) };
-    if body.is_null() {
-        // SAFETY: `root` is this call's create-rule reference.
-        unsafe { crate::api::CFRelease(root) };
-        return std::ptr::null();
-    }
-    // SAFETY: `body` is a live instance with a writable contents word.
-    unsafe {
-        (*body).contents = Box::into_raw(Box::new(Enumerator {
-            root,
-            yielded: false,
-        }))
-    };
-    body as CFTypeRef
+    new_enumerator(Enumerator::new(
+        vec![Pending {
+            guest: "/".to_string(),
+            is_dir: true,
+        }],
+        0,
+    ))
 }
 
-/// Return the root volume once, then `kCFURLEnumeratorEnd`.
+/// `CFURLEnumeratorRef CFURLEnumeratorCreateForDirectoryURL(CFAllocatorRef,
+/// CFURLRef directoryURL, CFURLEnumeratorOptions, CFArrayRef propertyKeys)`
+///
+/// The directory's entries in the file system's order, descending into
+/// subdirectories after reporting them when asked to. Property keys are only a
+/// prefetching hint, so they change nothing a caller can see. File reference
+/// URLs, post-order directories and relative URLs are not supported, and an
+/// enumerator asked for them is refused (null) with a diagnostic rather than
+/// made to behave differently.
+///
+/// # Safety
+///
+/// `url` is null or an object this runtime allocated.
+pub unsafe extern "C" fn CFURLEnumeratorCreateForDirectoryURL(
+    _allocator: CFTypeRef,
+    url: CFTypeRef,
+    options: u64,
+    _property_keys: CFTypeRef,
+) -> CFTypeRef {
+    if options & !options::SUPPORTED != 0 {
+        eprintln!(
+            "rosemary: CFURLEnumeratorCreateForDirectoryURL: unsupported options {:#x}",
+            options & !options::SUPPORTED
+        );
+        return std::ptr::null();
+    }
+    // SAFETY: the caller's.
+    let Some(dir) = (unsafe { crate::url::as_url(url) }).and_then(|u| u.file_path()) else {
+        return std::ptr::null();
+    };
+    let mut enumerator = Enumerator::new(Vec::new(), options);
+    if enumerator.push_children(&dir).is_err() {
+        // An unreadable directory is the first call's error, as on macOS.
+        enumerator.pending.clear();
+        enumerator.options = u64::MAX;
+    }
+    new_enumerator(enumerator)
+}
+
+/// `CFURLEnumeratorResult CFURLEnumeratorGetNextURL(CFURLEnumeratorRef,
+/// CFURLRef *url, CFErrorRef *error)`: the URL is borrowed until the next call.
 pub unsafe extern "C" fn CFURLEnumeratorGetNextURL(
     enumerator: CFTypeRef,
     url: *mut CFTypeRef,
@@ -725,35 +1056,65 @@ pub unsafe extern "C" fn CFURLEnumeratorGetNextURL(
     }
     // SAFETY: the caller's handle must be null or a runtime object.
     if !unsafe { crate::base::is_kind_of(enumerator, enumerator_class()) } {
-        return 2;
+        return END;
     }
     let body = enumerator as *mut EnumeratorBody;
     // SAFETY: an instance of this class has the body above.
-    let state = unsafe { (*body).contents.as_mut() };
-    let Some(state) = state else {
-        return 2;
+    let Some(state) = (unsafe { (*body).contents.as_mut() }) else {
+        return END;
     };
-    if state.yielded {
-        return 2;
+    if state.options == u64::MAX {
+        state.options = 0;
+        return ERROR;
     }
-    state.yielded = true;
-    if !url.is_null() {
-        // Borrowed for as long as the enumerator remains alive.
-        unsafe { url.write(state.root) };
+    let result = state.next();
+    if result == SUCCESS && !url.is_null() {
+        // SAFETY: the caller supplied the result word.
+        unsafe { url.write(state.current) };
     }
-    1
+    result
+}
+
+/// `void CFURLEnumeratorSkipDescendents(CFURLEnumeratorRef)`: drop what is
+/// queued from inside the directory just returned.
+pub unsafe extern "C" fn CFURLEnumeratorSkipDescendents(enumerator: CFTypeRef) {
+    // SAFETY: the caller's handle must be null or a runtime object.
+    if !unsafe { crate::base::is_kind_of(enumerator, enumerator_class()) } {
+        return;
+    }
+    // SAFETY: an instance of this class has the body above.
+    let Some(state) = (unsafe { (*(enumerator as *mut EnumeratorBody)).contents.as_mut() }) else {
+        return;
+    };
+    // SAFETY: the current URL, if any, is this enumerator's.
+    let Some(dir) = (unsafe { crate::url::as_url(state.current) }).and_then(|u| u.file_path())
+    else {
+        return;
+    };
+    let inside = format!("{}/", dir.trim_end_matches('/'));
+    while state
+        .pending
+        .last()
+        .is_some_and(|p| p.guest.starts_with(&inside))
+    {
+        state.pending.pop();
+    }
 }
 
 exports::exports! {
     functions {
         "CFURLCopyResourcePropertyForKey" => CFURLCopyResourcePropertyForKey,
+        "CFURLSetResourcePropertyForKey" => CFURLSetResourcePropertyForKey,
         "CFURLCopyResourcePropertiesForKeys" => CFURLCopyResourcePropertiesForKeys,
         "CFURLCreateFromFileSystemRepresentation" => CFURLCreateFromFileSystemRepresentation,
         "CFURLCreateFromFileSystemRepresentationRelativeToBase" => CFURLCreateFromFileSystemRepresentationRelativeToBase,
         "CFURLCreateDataAndPropertiesFromResource" => CFURLCreateDataAndPropertiesFromResource,
+        "CFURLWriteDataAndPropertiesToResource" => CFURLWriteDataAndPropertiesToResource,
         "CFURLCreateWithBytes" => CFURLCreateWithBytes,
         "CFURLEnumeratorCreateForMountedVolumes" => CFURLEnumeratorCreateForMountedVolumes,
+        "CFURLEnumeratorCreateForDirectoryURL" => CFURLEnumeratorCreateForDirectoryURL,
         "CFURLEnumeratorGetNextURL" => CFURLEnumeratorGetNextURL,
+        "CFURLEnumeratorSkipDescendents" => CFURLEnumeratorSkipDescendents,
     }
 }
 
@@ -788,13 +1149,29 @@ mod tests {
             // SAFETY: a cell this crate leaked, holding one pointer.
             unsafe { *(*cell as *const u64) }
         };
+        assert_eq!(
+            at("_kCFURLIsSystemImmutableKey"),
+            at("_NSURLIsSystemImmutableKey")
+        );
         assert_eq!(at("_kCFURLIsHiddenKey"), at("_NSURLIsHiddenKey"));
         assert_ne!(at("_kCFURLIsHiddenKey"), at("_kCFURLIsPackageKey"));
     }
 
     #[test]
+    fn system_immutability_distinguishes_an_ordinary_file_from_a_missing_one() {
+        crate::bootstrap();
+        let exe = std::env::current_exe().unwrap();
+        let path = exe.to_str().unwrap();
+        assert_eq!(
+            property(path, IS_SYSTEM_IMMUTABLE),
+            Some(crate::collections::boolean(false))
+        );
+        assert!(property(&format!("{path}/missing"), IS_SYSTEM_IMMUTABLE).is_none());
+    }
+
+    #[test]
     fn a_dotfile_is_hidden_and_an_app_is_a_package() {
-        let dir = std::env::temp_dir().join("rosemary-urlresource");
+        let dir = libc::os::fs::temp_dir().join("rosemary-urlresource");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Thing.app")).expect("a package to look at");
         std::fs::write(dir.join(".secret"), b"x").expect("a dotfile to look at");
@@ -813,7 +1190,7 @@ mod tests {
     /// capacity of it is not zero - the two answers `QStorageInfo` is made of.
     #[test]
     fn a_path_has_a_volume_with_a_capacity() {
-        let volume = volume_of(&std::env::temp_dir());
+        let volume = volume_of(&libc::os::fs::temp_dir());
         assert!(volume.is_dir(), "{volume:?}");
         let (total, available) = capacity(&volume).expect("a mounted filesystem has a size");
         assert!(total > 0, "a volume with no bytes at all");
@@ -821,10 +1198,126 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "every file may be run")]
+    fn items_have_finders_type_identifiers() {
+        crate::bootstrap();
+        let dir = libc::os::fs::temp_dir().join(format!("rosemary-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Thing.app")).expect("an app");
+        std::fs::create_dir_all(dir.join("Plain")).expect("a folder");
+        std::fs::write(dir.join("notes.txt"), b"x").expect("a text file");
+        std::fs::write(dir.join("blob"), b"x").expect("a file without an extension");
+        libc::os::fs::symlink("notes.txt", dir.join("link")).expect("a symlink");
+        let type_of = |name: &str| {
+            let guest = dir.join(name).to_str().expect("UTF-8").to_string();
+            let value = property(&guest, TYPE_IDENTIFIER).expect("a type identifier");
+            // SAFETY: a string this module made.
+            let text = unsafe { crate::string::as_string(value) }
+                .expect("a string")
+                .utf8();
+            String::from_utf8(text).expect("UTF-8")
+        };
+        assert_eq!(type_of("Thing.app"), "com.apple.application-bundle");
+        assert_eq!(type_of("Plain"), "public.folder");
+        assert_eq!(type_of("notes.txt"), "public.plain-text");
+        assert_eq!(type_of("blob"), "public.data");
+        assert_eq!(type_of("link"), "public.symlink");
+        assert_eq!(type_of("/").as_str(), "public.volume");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_volume_reports_case_insensitive_names() {
         crate::bootstrap();
         let value = property("/", VOLUME_SUPPORTS_CASE_SENSITIVE_NAMES);
         assert_eq!(value, Some(crate::collections::boolean(false)));
+    }
+
+    fn walk(dir: &std::path::Path, options: u64) -> Vec<String> {
+        let dir = prefix::ns::to_guest(dir).expect("a guest spelling");
+        let url = crate::url::new_file_url(dir.to_str().expect("UTF-8"), true);
+        // SAFETY: a file URL this test made.
+        let enumerator = unsafe {
+            CFURLEnumeratorCreateForDirectoryURL(std::ptr::null(), url, options, std::ptr::null())
+        };
+        let mut out = Vec::new();
+        let mut next = std::ptr::null();
+        // SAFETY: a live enumerator and writable words.
+        while unsafe { CFURLEnumeratorGetNextURL(enumerator, &mut next, std::ptr::null_mut()) }
+            == SUCCESS
+        {
+            // SAFETY: a URL the enumerator lends until the next call.
+            let path = unsafe { crate::url::as_url(next) }.and_then(|u| u.file_path());
+            let path = path.expect("a file URL");
+            let relative = path
+                .strip_prefix(dir.to_str().expect("UTF-8"))
+                .expect("inside");
+            out.push(relative.trim_end_matches('/').to_string());
+        }
+        // SAFETY: both are this test's.
+        unsafe {
+            crate::api::CFRelease(enumerator);
+            crate::api::CFRelease(url);
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_directory_enumerator_lists_and_descends() {
+        crate::bootstrap();
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-enumerate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/deeper")).expect("a tree");
+        std::fs::create_dir_all(dir.join("Thing.app/Contents")).expect("a package");
+        std::fs::write(dir.join("a"), b"").expect("a file");
+        std::fs::write(dir.join(".hidden"), b"").expect("a dotfile");
+        std::fs::write(dir.join("sub/b"), b"").expect("a nested file");
+
+        assert_eq!(walk(&dir, 0), ["/.hidden", "/Thing.app", "/a", "/sub"]);
+        assert_eq!(
+            walk(
+                &dir,
+                options::DESCEND_RECURSIVELY | options::SKIP_INVISIBLES
+            ),
+            [
+                "/Thing.app",
+                "/Thing.app/Contents",
+                "/a",
+                "/sub",
+                "/sub/b",
+                "/sub/deeper"
+            ]
+        );
+        assert_eq!(
+            walk(
+                &dir,
+                options::DESCEND_RECURSIVELY | options::SKIP_PACKAGE_CONTENTS
+            ),
+            [
+                "/.hidden",
+                "/Thing.app",
+                "/a",
+                "/sub",
+                "/sub/b",
+                "/sub/deeper"
+            ]
+        );
+        let url = crate::url::new_file_url(dir.to_str().expect("UTF-8"), true);
+        // SAFETY: a file URL this test made; an unsupported option is refused.
+        let refused = unsafe {
+            CFURLEnumeratorCreateForDirectoryURL(
+                std::ptr::null(),
+                url,
+                options::GENERATE_RELATIVE_PATH_URLS,
+                std::ptr::null(),
+            )
+        };
+        assert!(refused.is_null());
+        // SAFETY: this test's.
+        unsafe { crate::api::CFRelease(url) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

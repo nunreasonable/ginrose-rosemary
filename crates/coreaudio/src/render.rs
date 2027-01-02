@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use static_init::dynamic;
 
 use crate::status::SUCCESS;
-use crate::stream::Format;
+use crate::stream::{Format, Stream};
 
 /// `AURenderCallback`.
 pub type Proc = unsafe extern "C" fn(
@@ -43,8 +43,24 @@ const _: () = {
     assert!(std::mem::offset_of!(TimeStamp, flags) == 56);
 };
 
-/// `kAudioTimeStampSampleTimeValid | kAudioTimeStampHostTimeValid`.
-const TIME_VALID: u32 = 1 | 2;
+/// `kAudioTimeStampSampleTimeValid`, `kAudioTimeStampHostTimeValid` and
+/// `kAudioTimeStampRateScalarValid`.
+const TIME_VALID: u32 = 1 | 2 | 4;
+
+impl TimeStamp {
+    /// Now, `sample_time` frames into a stream playing at its nominal rate.
+    // FIXME (ACCURACY): the frames play once those already queued have, which
+    // is up to a device buffer later than this says.
+    pub fn now(sample_time: f64) -> TimeStamp {
+        TimeStamp {
+            sample_time,
+            host_time: crate::host_time(),
+            rate_scalar: 1.0,
+            flags: TIME_VALID,
+            ..TimeStamp::default()
+        }
+    }
+}
 
 /// `AudioBuffer`.
 #[repr(C)]
@@ -115,15 +131,21 @@ pub unsafe extern "C" fn feed(
     let Some(unit) = crate::unit_for(userdata) else {
         return;
     };
-    // The lock is held across the guest's callback deliberately: `AudioUnitStop`
-    // and `AudioComponentInstanceDispose` take it too, so a guest cannot free
-    // what it is being asked to fill.
-    let mut unit = unit.lock().unwrap_or_else(|e| e.into_inner());
-    if !unit.running {
-        return;
-    }
-    let (format, callback, source) = (unit.format, unit.callback, unit.source);
-    if callback.is_none() && source == 0 {
+    let _scope = crate::stream::CallbackScope::enter();
+    // A callback may uninitialize itself. Keep its stream discoverable by a
+    // concurrent stop until this callback leaves the guest.
+    let (format, silent, _playback) = {
+        let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+        if !unit.running || !Stream::is(&unit.stream, stream) {
+            return;
+        }
+        (
+            unit.format,
+            unit.callback.is_none() && unit.source == 0,
+            unit.stream.clone(),
+        )
+    };
+    if silent {
         feed_silence(stream, additional as usize);
         return;
     }
@@ -140,21 +162,32 @@ pub unsafe extern "C" fn feed(
         return;
     }
 
+    // A client may allocate just the device buffer size for each callback.
+    let limit = crate::hal::output_buffer_frames().min(FRAMES_PER_PULL_MAX) as usize;
     let mut wanted = additional as usize;
-    let mut scratch = vec![0u8; FRAMES_PER_PULL * frame_bytes];
+    let mut scratch = vec![0u8; limit * frame_bytes];
     while wanted > 0 {
-        let frames = (wanted / frame_bytes).clamp(1, FRAMES_PER_PULL);
+        // Again for every slice: the last one's callback may have stopped it.
+        let (callback, source, mut position) = {
+            let unit = unit.lock().unwrap_or_else(|e| e.into_inner());
+            if !unit.running || !Stream::is(&unit.stream, stream) {
+                return;
+            }
+            (unit.callback, unit.source, unit.rendered)
+        };
+        let frames = (wanted / frame_bytes).clamp(1, limit);
         let filled = &mut scratch[..frames * frame_bytes];
         filled.fill(0);
         // A graph connects a unit to this one's input; a program without one
         // installs a callback instead. The connection wins, as CoreAudio's does.
         let rendered = match source {
             0 => match callback {
-                Some(callback) => pull(&mut unit.rendered, callback, format, frames, filled),
+                Some(callback) => pull(&mut position, callback, format, frames, filled),
                 None => false,
             },
             source => render_from_unit(source, format, frames, filled, 0),
         };
+        unit.lock().unwrap_or_else(|e| e.into_inner()).rendered = position;
         if !rendered {
             // Silence for this slice, and carry on: returning here would leave
             // the rest of what the device asked for unwritten, which is an
@@ -220,13 +253,7 @@ fn pull(
         }
     }
 
-    let now = TimeStamp {
-        sample_time: *rendered as f64,
-        host_time: 0,
-        rate_scalar: 1.0,
-        flags: TIME_VALID,
-        ..TimeStamp::default()
-    };
+    let now = TimeStamp::now(*rendered as f64);
     let mut action_flags = 0u32;
     // SAFETY: `callback.proc` is a host-callable pointer this runtime was handed
     // for the guest's function, and every structure it is given outlives the
@@ -319,6 +346,18 @@ fn tally(played: usize, silenced: usize) {
     eprintln!("audio: fed {played} bytes, silenced {silenced}, {voices} voices mixing");
 }
 
+/// The file at `path`, made once per process, or a report of why not.
+fn create_dump(path: &std::path::Path) -> Option<std::fs::File> {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    std::fs::File::create(path)
+        .inspect_err(|error| {
+            REPORTED.call_once(|| {
+                eprintln!("rosemary: cannot dump audio to {}: {error}", path.display());
+            });
+        })
+        .ok()
+}
+
 /// `ROSEMARY_DUMP_AUDIO_SOURCE=FILE`: append every buffer a guest callback
 /// filled, before anything in this crate touched it.
 ///
@@ -340,7 +379,7 @@ fn dump_source(bytes: &[u8]) {
 
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        *file = std::fs::File::create(path).ok();
+        *file = create_dump(path);
     }
     if let Some(file) = file.as_mut() {
         let _ = file.write_all(bytes);
@@ -363,7 +402,7 @@ fn dump(bytes: &[u8]) {
     };
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
-        *file = std::fs::File::create(path).ok();
+        *file = create_dump(path);
     }
     if let Some(file) = file.as_mut() {
         let _ = file.write_all(bytes);

@@ -5,15 +5,314 @@ use metal_translate::ir::{
     StageBinding, StageInput, Terminator, TextureDimension, TextureType, Type, ValueId,
 };
 use metal_translate::{
-    AirInput, Phase, TargetProfile, emit_spirv, metallib_air, parse_air, parse_msl, translate,
-    translate_msl,
+    AirInput, Phase, TargetProfile, TranslateError, TranslatedLibrary, emit_spirv, metallib_air,
+    parse_air, parse_msl, translate, translate_msl,
 };
-use rspirv::spirv::{Op, Scope};
+use rspirv::spirv::{MemorySemantics, Op, Scope};
 
 const STORE: &str = include_str!("fixtures/kernel_store_const.ll");
 const COPY: &str = include_str!("fixtures/kernel_copy_word.ll");
 const INVERT: &str = include_str!("fixtures/kernel_invert_word.ll");
 const LOOP: &str = include_str!("fixtures/kernel_bounded_loop_word.ll");
+
+#[test]
+fn source_msl_overloads_preserve_reference_updates_and_single_argument_evaluation() {
+    let source = "float pick(thread float& value) { value += 1.0; return value; }
+        float4 pick(thread float4& value) { value += float4(2.0); return value; }
+        fragment float4 probe() {
+            float values[2] = { 1.0, 7.0 };
+            int index = 0;
+            float4 vector = float4(3.0);
+            float scalar = pick(values[index++]);
+            return float4(scalar, float(index), pick(vector).x, values[0]);
+        }";
+    let explicit = source
+        .replace("float pick(", "float pick_scalar(")
+        .replace("float4 pick(", "float4 pick_vector(")
+        .replace("pick(values", "pick_scalar(values")
+        .replace("pick(vector)", "pick_vector(vector)");
+    let target = TargetProfile::vulkan_1_3();
+    let expected = translate_msl(&explicit, &target).unwrap();
+    let actual = translate_msl(source, &target).unwrap();
+    assert_eq!(actual.entries[0].words, expected.entries[0].words);
+}
+
+#[test]
+fn source_msl_value_overloads_rank_conversions_and_reject_ties() {
+    let functions = "int choose(int value) { return value + 1; }
+        float choose(float value) { return value + 2.0; }";
+    let source = format!(
+        "{functions}
+        fragment float4 probe() {{ return float4(choose(3), choose(3.0), 0.0, 1.0); }}"
+    );
+    let explicit = source
+        .replace("int choose(", "int choose_int(")
+        .replace("float choose(", "float choose_float(")
+        .replace("choose(3)", "choose_int(3)")
+        .replace("choose(3.0)", "choose_float(3.0)");
+    let target = TargetProfile::vulkan_1_3();
+    assert_eq!(
+        translate_msl(&source, &target).unwrap().entries[0].words,
+        translate_msl(&explicit, &target).unwrap().entries[0].words
+    );
+    let unsupported = format!(
+        "{functions}
+        fragment float4 probe() {{ return float4(choose(3u)); }}"
+    );
+    assert!(
+        parse_msl(&unsupported)
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    // A promotion, `bool` to `int`, beats a conversion.
+    let promoted = |argument: &str| {
+        let source = format!(
+            "{functions}
+            fragment float4 probe() {{ return float4(choose({argument})); }}"
+        );
+        translate_msl(&source, &target).unwrap().entries[0]
+            .words
+            .clone()
+    };
+    assert_eq!(promoted("true"), promoted("1"));
+}
+
+#[test]
+fn source_msl_pointer_overloads_match_packed_and_bool_pointees() {
+    let source = "float first(device packed_float3* values) { return values[0].y; }
+        float first(device float* values) { return values[0]; }
+        float first(device bool* values) { return values[0] ? 1.0 : 0.0; }
+        kernel void probe(device packed_float3* packed [[buffer(0)]],
+            device bool* flags [[buffer(1)]], device float* out [[buffer(2)]]) {
+            out[0] = first(packed);
+            out[1] = first(flags);
+            out[2] = first(out);
+        }";
+    let explicit = source
+        .replace(
+            "float first(device packed",
+            "float first_packed(device packed",
+        )
+        .replace("float first(device bool", "float first_bool(device bool")
+        .replace("first(packed)", "first_packed(packed)")
+        .replace("first(flags)", "first_bool(flags)");
+    let target = TargetProfile {
+        storage_buffer8_bit_access: true,
+        ..TargetProfile::vulkan_1_3()
+    };
+    assert_eq!(
+        translate_msl(source, &target).unwrap().entries[0].words,
+        translate_msl(&explicit, &target).unwrap().entries[0].words
+    );
+}
+
+#[test]
+fn source_msl_empty_global_initializers_preserve_zero_values() {
+    let source = "constant uint2 coordinates = {};
+        constant float3x2 matrix = {};
+        fragment float4 zeros() { return float4(coordinates, matrix[2]); }";
+    let ir = parse_msl(source).unwrap();
+    assert_eq!(ir.globals.len(), 2);
+    let Operand::Composite { elements, .. } = ir.globals[0].initializer.as_ref().unwrap() else {
+        panic!("constant coordinates are a vector");
+    };
+    assert_eq!(elements, &[Operand::u32(0), Operand::u32(0)]);
+    let Operand::Composite { elements, .. } = ir.globals[1].initializer.as_ref().unwrap() else {
+        panic!("constant matrix has columns");
+    };
+    assert_eq!(elements.len(), 3);
+    for column in elements {
+        let Operand::Composite { elements, .. } = column else {
+            panic!("a column is a vector");
+        };
+        assert_eq!(elements, &[Operand::f32(0.0), Operand::f32(0.0)]);
+    }
+    translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+}
+
+#[test]
+fn source_msl_early_fragment_tests_become_an_execution_mode() {
+    for early in [false, true] {
+        let attribute = if early {
+            "[[early_fragment_tests]]"
+        } else {
+            ""
+        };
+        let source = format!("{attribute} fragment float4 color() {{ return float4(1.0); }}");
+        let ir = parse_msl(&source).unwrap();
+        assert_eq!(ir.entries[0].early_fragment_tests, early);
+        let library = translate_msl(&source, &TargetProfile::vulkan_1_3()).unwrap();
+        let spirv = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+        assert_eq!(
+            spirv
+                .execution_modes
+                .iter()
+                .any(
+                    |mode| mode.operands.contains(&rspirv::dr::Operand::ExecutionMode(
+                        rspirv::spirv::ExecutionMode::EarlyFragmentTests
+                    ))
+                ),
+            early
+        );
+    }
+}
+
+#[test]
+fn source_msl_kernels_carry_their_thread_limit() {
+    let limit_of = |source: &str| {
+        let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+        library.entries[0].max_total_threads
+    };
+    assert_eq!(limit_of("kernel void work() {}"), None);
+    let limited = "[[max_total_threads_per_threadgroup(48)]] kernel void work() {}";
+    assert_eq!(limit_of(limited), Some(48));
+    let computed = "[[max_total_threads_per_threadgroup(8 * 2)]] kernel void work() {}";
+    assert_eq!(limit_of(computed), Some(16));
+}
+
+#[test]
+fn source_msl_rejects_thread_limits_that_are_none() {
+    for source in [
+        "[[max_total_threads_per_threadgroup]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(0)]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(-1)]] kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(8), max_total_threads_per_threadgroup(4)]]
+         kernel void work() {}",
+        "[[max_total_threads_per_threadgroup(8)]] fragment float4 color() { return 1.0; }",
+    ] {
+        assert!(parse_msl(source).is_err(), "accepted {source}");
+    }
+}
+
+#[test]
+fn source_msl_rejects_early_tests_on_other_stages_and_depth_outputs() {
+    for source in [
+        "[[early_fragment_tests]] kernel void work() {}",
+        "[[early_fragment_tests]] vertex float4 position() { return float4(0.0); }",
+        "[[early_fragment_tests(1)]] fragment float4 color() { return float4(0.0); }",
+        "struct Output { float depth [[depth(any)]]; };
+         [[early_fragment_tests]] fragment Output depth() { Output result = {}; return result; }",
+    ] {
+        assert!(parse_msl(source).is_err(), "accepted {source}");
+    }
+    let mut ir = parse_msl("kernel void work() {}").unwrap();
+    ir.entries[0].early_fragment_tests = true;
+    assert!(ir.verify().is_err());
+}
+
+#[test]
+fn source_msl_empty_numeric_initializers_produce_zero_values() {
+    for (ty, expression) in [
+        ("float", "float4(value)"),
+        ("float4", "value"),
+        ("float3x2", "float4(value[0] + value[1], value[2])"),
+    ] {
+        let source = |initializer: &str| {
+            format!(
+                "fragment float4 initialized() {{ {ty} value = {initializer}; return {expression}; }}"
+            )
+        };
+        let target = TargetProfile::vulkan_1_3();
+        let expected = translate_msl(&source(&format!("{ty}(0.0)")), &target).unwrap();
+        let actual = translate_msl(&source("{}"), &target).unwrap();
+        assert_eq!(actual.entries[0].words, expected.entries[0].words, "{ty}");
+    }
+}
+
+#[test]
+fn source_msl_gather_preserves_the_selected_component() {
+    for (name, expected) in [("x", 0), ("y", 1), ("z", 2), ("w", 3)] {
+        let source = format!(
+            "fragment float4 sample_channel(texture2d<float> tex [[texture(0)]],
+                sampler s [[sampler(0)]], float4 position [[position]]) {{
+                return tex.gather(s, position.xy, int2(1, 0), metal::component::{name});
+            }}"
+        );
+        let module = parse_msl(&source).unwrap();
+        let channels: Vec<_> = module.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| match instruction.kind {
+                InstructionKind::TextureSample { gather, .. } => gather,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(channels, [expected]);
+        let target = TargetProfile {
+            shader_image_gather_extended: true,
+            ..TargetProfile::vulkan_1_3()
+        };
+        let library = translate_msl(&source, &target).unwrap();
+        let spirv = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+        let gather = spirv
+            .all_inst_iter()
+            .find(|inst| inst.class.opcode == Op::ImageGather)
+            .expect("the gather remains a gather in SPIR-V");
+        let rspirv::dr::Operand::IdRef(component) = gather.operands[2] else {
+            panic!("gather component is an ID");
+        };
+        let constant = spirv
+            .types_global_values
+            .iter()
+            .find(|inst| inst.result_id == Some(component))
+            .unwrap();
+        assert_eq!(
+            constant.operands,
+            [rspirv::dr::Operand::LiteralBit32(expected)]
+        );
+    }
+}
+
+#[test]
+fn source_msl_gather_rejects_invalid_components() {
+    for component in ["component::q", "4", "-1"] {
+        let source = format!(
+            "fragment float4 sample_channel(texture2d<float> tex [[texture(0)]],
+                sampler s [[sampler(0)]], float4 position [[position]]) {{
+                return tex.gather(s, position.xy, int2(0), {component});
+            }}"
+        );
+        assert!(parse_msl(&source).is_err(), "accepted {component}");
+    }
+}
+
+#[test]
+fn source_msl_gather_requires_the_component_after_the_offset() {
+    for args in [
+        "component::y",
+        "component::y, int2(1, 0)",
+        "int2(0), component::y, int2(1, 0)",
+    ] {
+        let source = format!(
+            "fragment float4 sample_channel(texture2d<float> tex [[texture(0)]],
+                sampler s [[sampler(0)]], float4 position [[position]]) {{
+                return tex.gather(s, position.xy, {args});
+            }}"
+        );
+        assert!(parse_msl(&source).is_err(), "accepted gather({args})");
+    }
+}
+
+#[test]
+fn source_msl_depth_gather_rejects_a_component() {
+    let gather = |args: &str| {
+        format!(
+            "fragment float4 gather_depth(depth2d<float> depth [[texture(0)]],
+                sampler s [[sampler(0)]], float4 position [[position]]) {{
+                return depth.gather(s, position.xy{args});
+            }}"
+        )
+    };
+    parse_msl(&gather(", int2(0)")).unwrap();
+    for component in ["component::y", "1"] {
+        let error = parse_msl(&gather(&format!(", int2(0), {component}")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has no component"), "{component}: {error}");
+    }
+}
 
 fn store_bitcode() -> Vec<u8> {
     let encoded = include_str!("fixtures/kernel_store_const.bc.hex")
@@ -366,6 +665,52 @@ fn extracts_every_air_module_from_a_metallib() {
 }
 
 #[test]
+fn reads_function_metadata_without_translating_bitcode() {
+    fn wrapper(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0b17_c0de_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&20_u32.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.resize((bytes.len() + 15) & !15, 0);
+        bytes
+    }
+    fn tag(entry: &mut Vec<u8>, name: &[u8; 4], body: &[u8]) {
+        entry.extend_from_slice(name);
+        entry.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        entry.extend_from_slice(body);
+    }
+
+    let payload = [b'B', b'C', 0xc0, 0xde, 1];
+    let wrappers = wrapper(&payload);
+    let mut library = vec![0; 88];
+    library[..4].copy_from_slice(b"MTLB");
+    let list_at = 88 + wrappers.len();
+    library[24..32].copy_from_slice(&(list_at as u64).to_le_bytes());
+    library[72..80].copy_from_slice(&88_u64.to_le_bytes());
+    library[80..88].copy_from_slice(&(wrappers.len() as u64).to_le_bytes());
+    let mut entry = Vec::new();
+    tag(&mut entry, b"NAME", b"main0\0");
+    tag(&mut entry, b"TYPE", &[1]);
+    let mut offsets = [0; 24];
+    offsets[16..].copy_from_slice(&0_u64.to_le_bytes());
+    tag(&mut entry, b"OFFT", &offsets);
+    entry.extend_from_slice(b"ENDT");
+    library.extend_from_slice(&wrappers);
+    library.extend_from_slice(&1_u32.to_le_bytes());
+    library.extend_from_slice(&((4 + entry.len()) as u32).to_le_bytes());
+    library.extend_from_slice(&entry);
+
+    let functions = metal_translate::metallib_functions(&library).unwrap();
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0].name, "main0");
+    assert_eq!(functions[0].stage, Some(Stage::Fragment));
+    assert_eq!(functions[0].module, 0);
+}
+
+#[test]
 fn textual_and_bitcode_store_modules_are_equivalent() {
     let text = parse_air(AirInput::Text(STORE)).unwrap();
     let bitcode = parse_air(AirInput::Bitcode(&store_bitcode())).unwrap();
@@ -582,8 +927,49 @@ fn source_msl_preprocessor_macros_replace_defaults() {
     let fragment = &module.entries[1];
     assert_eq!(
         fragment.outputs[0].binding,
-        metal_translate::ir::StageBinding::RenderTarget { index: 3 }
+        metal_translate::ir::StageBinding::RenderTarget {
+            index: 3,
+            source: 0
+        }
     );
+}
+
+#[test]
+fn source_msl_expands_variadic_macros() {
+    // With and without the optional bias, as ANGLE's own texture macro is used.
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        #define SAMPLE(t, ...) sample_impl(t, linear, __VA_ARGS__)\n\
+        constexpr sampler linear(filter::linear);\n\
+        float4 sample_impl(texture2d<float> t, sampler s, float2 at)\n\
+        { return t.sample(s, at); }\n\
+        float4 sample_impl(texture2d<float> t, sampler s, float2 at, float lod)\n\
+        { return t.sample(s, at, bias(lod)); }\n\
+        struct Varyings { float4 position [[position]]; float2 at; };\n\
+        fragment float4 blend(Varyings in [[stage_in]], texture2d<float> t [[texture(0)]])\n\
+        { return SAMPLE(t, in.at) + SAMPLE(t, in.at, -0.5f); }\0";
+    let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+    assert_eq!(library.entries.len(), 1);
+
+    let named = "#define F(a, rest...) a\n";
+    let error = translate_msl(named, &TargetProfile::vulkan_1_3()).unwrap_err();
+    assert!(error.to_string().contains("last parameter"), "{error}");
+}
+
+#[test]
+fn source_msl_accepts_only_an_empty_asm_statement() {
+    let source = |asm: &str| {
+        format!(
+            "#include <metal_stdlib>\n\
+             using namespace metal;\n\
+             fragment float4 count(float4 at [[position]])\n\
+             {{ float n = 0.0f; while (n < at.x) {{ __asm__({asm}); n += 1.0f; }} return n; }}\0"
+        )
+    };
+    let target = TargetProfile::vulkan_1_3();
+    let library = translate_msl(&source("\"\""), &target).unwrap();
+    assert_eq!(library.entries.len(), 1);
+    assert!(translate_msl(&source("\"nop\""), &target).is_err());
 }
 
 #[test]
@@ -645,6 +1031,162 @@ fn source_msl_threadgroup_atomics_reach_workgroup_and_buffer_memory() {
     assert_eq!(body_instructions(&module, Op::AtomicIAdd).len(), 1);
     // `atomic_int` makes the maximum signed, whatever the place declared.
     assert_eq!(body_instructions(&module, Op::AtomicSMax).len(), 1);
+}
+
+#[test]
+fn source_atomic_memory_orders_reach_spirv_unchanged() {
+    let memory = MemorySemantics::UNIFORM_MEMORY.bits();
+    for (name, ordering) in [
+        ("relaxed", 0),
+        ("acquire", MemorySemantics::ACQUIRE.bits() | memory),
+        ("release", MemorySemantics::RELEASE.bits() | memory),
+        ("acq_rel", MemorySemantics::ACQUIRE_RELEASE.bits() | memory),
+    ] {
+        let source = format!(
+            "#include <metal_stdlib>\nusing namespace metal;
+             kernel void ordered(device uint *value [[buffer(0)]]) {{
+                 atomic_fetch_add_explicit(
+                     reinterpret_cast<device atomic_uint *>(&value[0]), 1,
+                     memory_order::memory_order_{name});
+             }}"
+        );
+        let library = translate_msl(&source, &TargetProfile::vulkan_1_3()).unwrap();
+        let module = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+        let atomics = body_instructions(&module, Op::AtomicIAdd);
+        let atomic = &atomics[0];
+        let semantics = atomic.operands[2]
+            .id_ref_any()
+            .and_then(|id| {
+                module
+                    .types_global_values
+                    .iter()
+                    .find(|instruction| instruction.result_id == Some(id))
+            })
+            .and_then(|instruction| instruction.operands.first())
+            .and_then(|operand| match operand {
+                rspirv::dr::Operand::LiteralBit32(value) => Some(*value),
+                _ => None,
+            })
+            .expect("constant memory semantics");
+        assert_eq!(semantics, ordering, "{name}");
+    }
+    let sequential = "#include <metal_stdlib>
+        using namespace metal;
+        kernel void ordered(device uint *value [[buffer(0)]]) {
+            atomic_fetch_add_explicit(
+                reinterpret_cast<device atomic_uint *>(&value[0]), 1,
+                memory_order::memory_order_seq_cst);
+        }";
+    assert!(
+        translate_msl(sequential, &TargetProfile::vulkan_1_3())
+            .unwrap_err()
+            .to_string()
+            .contains("single total order")
+    );
+}
+
+fn workgroup_variables(words: &[u32]) -> usize {
+    let module = rspirv::dr::load_words(words).unwrap();
+    module
+        .types_global_values
+        .iter()
+        .filter(|instruction| instruction.class.opcode == Op::Variable)
+        .filter(|instruction| {
+            instruction.operands.first()
+                == Some(&rspirv::dr::Operand::StorageClass(
+                    rspirv::spirv::StorageClass::Workgroup,
+                ))
+        })
+        .count()
+}
+
+#[test]
+fn source_msl_entry_points_declare_only_their_own_threadgroup_memory() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void first(device uint *out [[ buffer(0) ]], uint3 local [[ thread_position_in_threadgroup ]])\n\
+        {\n\
+            threadgroup uint a[64];\n\
+            a[local.x] = local.x;\n\
+            threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+            out[local.x] = a[63u - local.x];\n\
+        }\n\
+        kernel void second(device uint *out [[ buffer(0) ]], uint3 local [[ thread_position_in_threadgroup ]])\n\
+        {\n\
+            threadgroup uint b[32];\n\
+            b[local.x] = local.x;\n\
+            threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+            out[local.x] = b[31u - local.x];\n\
+        }\0";
+    let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+    assert_eq!(library.entries.len(), 2);
+    for entry in &library.entries {
+        assert_eq!(workgroup_variables(&entry.words), 1, "{}", entry.name);
+    }
+}
+
+#[test]
+fn declares_each_capability_extension_and_boolean_once() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        struct Varyings { float4 pos [[position]]; float2 uv; };\n\
+        fragment half4 shade(Varyings input [[stage_in]],\n\
+            texture2d<half, access::sample> tex [[ texture(0) ]],\n\
+            sampler s [[ sampler(0) ]])\n\
+        {\n\
+            half4 color = tex.sample(s, input.uv) * 3.0h + 1.0h;\n\
+            bool keep = color.w > 0.5h;\n\
+            if (!keep) { discard_fragment(); }\n\
+            if (color.x < 0.25h) { discard_fragment(); }\n\
+            return color * (keep ? 2.0h : 0.5h);\n\
+        }\0";
+    let target = TargetProfile {
+        shader_float16: true,
+        demote_to_helper_invocation: true,
+        spirv_version: (1, 5),
+        ..TargetProfile::vulkan_1_3()
+    };
+    let library = translate_msl(source, &target).unwrap();
+    let entry = &library.entries[0];
+    let unique = |names: &[String]| {
+        let mut sorted = names.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        sorted.len() == names.len()
+    };
+    assert!(
+        entry
+            .required
+            .capabilities
+            .iter()
+            .any(|name| name == "Float16")
+    );
+    assert!(
+        unique(&entry.required.capabilities),
+        "{:?}",
+        entry.required.capabilities
+    );
+    assert!(
+        entry
+            .required
+            .extensions
+            .iter()
+            .any(|name| name == "SPV_EXT_demote_to_helper_invocation")
+    );
+    assert!(
+        unique(&entry.required.extensions),
+        "{:?}",
+        entry.required.extensions
+    );
+    let module = rspirv::dr::load_words(&entry.words).unwrap();
+    for opcode in [Op::ConstantTrue, Op::ConstantFalse] {
+        let count = module
+            .types_global_values
+            .iter()
+            .filter(|instruction| instruction.class.opcode == opcode)
+            .count();
+        assert!(count <= 1, "{count} {opcode:?}");
+    }
 }
 
 /// Unity's blit to the drawable, which describes its sampler in the source.
@@ -804,6 +1346,41 @@ fn source_msl_a_half_texture_computes_at_half_precision() {
     );
 }
 
+/// A target without native half arithmetic still rounds each half producer,
+/// rather than keeping an accumulating float result. The fallback is integer
+/// IEEE-754 conversion so its tie and subnormal behavior is driver-independent.
+#[test]
+fn source_msl_a_half_texture_rounds_in_software_without_shader_float16() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        struct Varyings { float4 pos [[position]]; float2 uv; };\n\
+        fragment half4 shade(Varyings input [[stage_in]],\n\
+            texture2d<half, access::sample> tex [[ texture(0) ]],\n\
+            sampler s [[ sampler(0) ]])\n\
+        {\n\
+            return tex.sample(s, input.uv) * 3.0h;\n\
+        }\0";
+    let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
+    let module = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+    assert_eq!(image_sampled_width(&module), Some(32));
+    let [multiply] = &body_instructions(&module, Op::FMul)[..] else {
+        panic!("expected one multiply");
+    };
+    assert_eq!(
+        scalar_width(&module, multiply.result_type.unwrap()),
+        Some(32)
+    );
+    assert!(
+        body_instructions(&module, Op::Bitcast).iter().any(|cast| {
+            cast.operands
+                .first()
+                .and_then(|operand| operand.id_ref_any())
+                == multiply.result_id
+        }),
+        "the widened multiply must enter the software half quantizer"
+    );
+}
+
 /// A `ushort` texture reads and writes 32-bit texels and computes with
 /// 16-bit ones, so an addition wraps as Metal's does.
 #[test]
@@ -836,8 +1413,8 @@ fn source_msl_a_short_texture_computes_at_short_width() {
     assert_eq!(scalar_width(&module, widen.result_type.unwrap()), Some(32));
 }
 
-/// Without `shaderInt16` a `ushort` texture's texels are computed as `uint`
-/// rather than rejected.
+/// Without `shaderInt16` a `ushort` texture's texels are computed as `uint`,
+/// but every 16-bit result still wraps before its next use.
 #[test]
 fn source_msl_a_short_texture_widens_without_shader_int16() {
     let target = TargetProfile {
@@ -851,6 +1428,16 @@ fn source_msl_a_short_texture_widens_without_shader_int16() {
         panic!("expected one addition");
     };
     assert_eq!(scalar_width(&module, add.result_type.unwrap()), Some(32));
+    let [write] = &body_instructions(&module, Op::ImageWrite)[..] else {
+        panic!("expected one write");
+    };
+    let written = write.operands[2].unwrap_id_ref();
+    assert!(
+        body_instructions(&module, Op::BitwiseAnd)
+            .iter()
+            .any(|wrap| wrap.result_id == Some(written)),
+        "the widened addition must wrap to ushort before the write"
+    );
     assert!(body_instructions(&module, Op::UConvert).is_empty());
 }
 
@@ -861,6 +1448,201 @@ const SHORT_TEXTURE_KERNEL: &str = "#include <metal_stdlib>\n\
     {\n\
         counts.write(counts.read(gid) + ushort4(1), gid);\n\
     }\0";
+
+/// A signed 16-bit add has the same low-bit modulo result as an unsigned one,
+/// but a signed image needs it sign-extended: Vulkan leaves an integer the
+/// format cannot represent, such as 65535 for R16_SINT, undefined.
+#[test]
+fn source_msl_a_signed_short_texture_wraps_without_shader_int16() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void add(texture2d<short, access::read_write> counts [[ texture(0) ]],\n\
+            uint2 gid [[ thread_position_in_grid ]])\n\
+        {\n\
+            counts.write(counts.read(gid) + short4(1), gid);\n\
+        }\0";
+    let target = TargetProfile {
+        shader_storage_image_read_without_format: true,
+        shader_storage_image_write_without_format: true,
+        ..TargetProfile::vulkan_1_3()
+    };
+    let library = translate_msl(source, &target).unwrap();
+    let module = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+    assert_eq!(image_sampled_width(&module), Some(32));
+    let [write] = &body_instructions(&module, Op::ImageWrite)[..] else {
+        panic!("expected one write");
+    };
+    let written = write.operands[2].unwrap_id_ref();
+    let retyped = body_instructions(&module, Op::Bitcast)
+        .into_iter()
+        .find(|bitcast| bitcast.result_id == Some(written))
+        .expect("a signed image retypes the signless wrapped value");
+    let producer = |op: Op, id: u32| {
+        body_instructions(&module, op)
+            .into_iter()
+            .find(|instruction| instruction.result_id == Some(id))
+    };
+    let extended = producer(
+        Op::ShiftRightArithmetic,
+        retyped.operands[0].unwrap_id_ref(),
+    )
+    .expect("the write sign-extends the canonical low bits");
+    let shifted = producer(Op::ShiftLeftLogical, extended.operands[0].unwrap_id_ref())
+        .expect("sign extension shifts the low bits up first");
+    assert!(
+        producer(Op::BitwiseAnd, shifted.operands[0].unwrap_id_ref()).is_some(),
+        "the widened signed addition must wrap before the write"
+    );
+}
+
+/// A widened short holds its low 16 bits, so a negative short constant must
+/// too: -1 compares equal to a short read back as 0xFFFF, not to 0xFFFFFFFF.
+#[test]
+fn a_negative_short_constant_widens_to_its_low_sixteen_bits() {
+    let short = Type::Int {
+        bits: 16,
+        signed: true,
+    };
+    let element = Type::Pointer {
+        space: AddressSpace::Device,
+        pointee: Box::new(Type::u32()),
+    };
+    let module = buffer_kernel(
+        vec![
+            element,
+            Type::u32(),
+            Type::i32(),
+            short.clone(),
+            Type::Bool,
+            Type::u32(),
+        ],
+        vec![
+            Instruction {
+                result: Some(ValueId(1)),
+                kind: InstructionKind::BufferAddress {
+                    pointer: Operand::Value(ValueId(0)),
+                    indices: vec![Operand::u32(0), Operand::u32(0)],
+                },
+            },
+            Instruction {
+                result: Some(ValueId(2)),
+                kind: InstructionKind::Load {
+                    pointer: Operand::Value(ValueId(1)),
+                },
+            },
+            Instruction {
+                result: Some(ValueId(3)),
+                kind: InstructionKind::Convert {
+                    op: ConvertOp::Bitcast,
+                    value: Operand::Value(ValueId(2)),
+                },
+            },
+            Instruction {
+                result: Some(ValueId(4)),
+                kind: InstructionKind::Convert {
+                    op: ConvertOp::IntegerTruncate,
+                    value: Operand::Value(ValueId(3)),
+                },
+            },
+            Instruction {
+                result: Some(ValueId(5)),
+                kind: InstructionKind::IntegerCompare {
+                    predicate: metal_translate::ir::IntegerPredicate::Equal,
+                    lhs: Operand::Value(ValueId(4)),
+                    rhs: Operand::Integer {
+                        ty: short,
+                        value: u64::from(u16::MAX),
+                    },
+                },
+            },
+            Instruction {
+                result: Some(ValueId(6)),
+                kind: InstructionKind::Select {
+                    condition: Operand::Value(ValueId(5)),
+                    on_true: Operand::u32(1),
+                    on_false: Operand::u32(0),
+                },
+            },
+            Instruction {
+                result: None,
+                kind: InstructionKind::Store {
+                    pointer: Operand::Value(ValueId(1)),
+                    value: Operand::Value(ValueId(6)),
+                },
+            },
+        ],
+    );
+    module.verify().unwrap();
+    let artifact = emit_spirv(&module, &TargetProfile::vulkan_1_3())
+        .unwrap()
+        .entries
+        .remove(0);
+    let parsed = rspirv::dr::load_words(&artifact.words).unwrap();
+    let [compare] = &body_instructions(&parsed, Op::IEqual)[..] else {
+        panic!("expected one comparison");
+    };
+    let constant = compare.operands[1].unwrap_id_ref();
+    let value = parsed
+        .types_global_values
+        .iter()
+        .find(|instruction| instruction.result_id == Some(constant))
+        .map(|instruction| instruction.operands[0].unwrap_literal_bit32());
+    assert_eq!(value, Some(0xffff));
+}
+
+/// A signed consumer must reinterpret the canonical low 16 bits before doing
+/// 32-bit arithmetic. Otherwise -32768 would be divided as +32768.
+#[test]
+fn source_msl_a_signed_short_divide_sign_extends_its_operands() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void divide(texture2d<short, access::read_write> counts [[ texture(0) ]],\n\
+            uint2 gid [[ thread_position_in_grid ]])\n\
+        {\n\
+            counts.write(counts.read(gid) / short4(-2), gid);\n\
+        }\0";
+    let target = TargetProfile {
+        shader_storage_image_read_without_format: true,
+        shader_storage_image_write_without_format: true,
+        ..TargetProfile::vulkan_1_3()
+    };
+    let library = translate_msl(source, &target).unwrap();
+    let module = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+    let [divide] = &body_instructions(&module, Op::SDiv)[..] else {
+        panic!("expected one signed divide");
+    };
+    let extended: Vec<_> = body_instructions(&module, Op::ShiftRightArithmetic)
+        .into_iter()
+        .filter_map(|instruction| instruction.result_id)
+        .collect();
+    assert!(extended.contains(&divide.operands[0].unwrap_id_ref()));
+    assert!(extended.contains(&divide.operands[1].unwrap_id_ref()));
+}
+
+#[test]
+fn source_msl_a_signed_short_to_float_sign_extends_before_conversion() {
+    let source = "#include <metal_stdlib>\n\
+        using namespace metal;\n\
+        kernel void convert(texture2d<short, access::read> counts [[ texture(0) ]],\n\
+            device float4* output [[ buffer(0) ]], uint2 gid [[ thread_position_in_grid ]])\n\
+        {\n\
+            output[0] = float4(counts.read(gid));\n\
+        }\0";
+    let target = TargetProfile {
+        shader_storage_image_read_without_format: true,
+        ..TargetProfile::vulkan_1_3()
+    };
+    let library = translate_msl(source, &target).unwrap();
+    let module = rspirv::dr::load_words(&library.entries[0].words).unwrap();
+    let [convert] = &body_instructions(&module, Op::ConvertSToF)[..] else {
+        panic!("expected one signed conversion");
+    };
+    let extended: Vec<_> = body_instructions(&module, Op::ShiftRightArithmetic)
+        .into_iter()
+        .filter_map(|instruction| instruction.result_id)
+        .collect();
+    assert!(extended.contains(&convert.operands[0].unwrap_id_ref()));
+}
 
 #[test]
 fn source_msl_loops_leave_through_one_block() {
@@ -963,9 +1745,13 @@ fn emits_a_writable_3d_texture_descriptor_in_its_metal_namespace() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Texture,
                 index: 7,
@@ -974,6 +1760,7 @@ fn emits_a_writable_3d_texture_descriptor_in_its_metal_namespace() {
                 ty: texture,
                 name: Some("output".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1055,6 +1842,9 @@ fn emits_structured_merges_for_a_loop_containing_a_conditional() {
         globals: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1134,6 +1924,9 @@ fn gives_each_short_circuit_selection_its_own_merge() {
         globals: Vec::new(),
         functions: vec![function],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1193,6 +1986,9 @@ fn routes_several_returns_through_one_exit_block() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -1310,9 +2106,13 @@ fn a_module_constant_table_becomes_a_private_variable() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -1321,6 +2121,7 @@ fn a_module_constant_table_becomes_a_private_variable() {
                 ty: buffer,
                 name: Some("output".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1435,9 +2236,13 @@ fn a_local_variable_is_declared_in_the_entry_block() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -1446,6 +2251,7 @@ fn a_local_variable_is_declared_in_the_entry_block() {
                 ty: buffer,
                 name: Some("output".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1505,9 +2311,13 @@ fn buffer_kernel(values: Vec<Type>, instructions: Vec<Instruction>) -> Module {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -1516,6 +2326,7 @@ fn buffer_kernel(values: Vec<Type>, instructions: Vec<Instruction>) -> Module {
                 ty: buffer,
                 name: Some("counters".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1550,9 +2361,13 @@ fn typed_buffer_kernel(element: Type, values: Vec<Type>, instructions: Vec<Instr
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -1561,6 +2376,7 @@ fn typed_buffer_kernel(element: Type, values: Vec<Type>, instructions: Vec<Instr
                 ty: buffer,
                 name: Some("values".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1782,6 +2598,51 @@ fn threadgroup_barrier_becomes_a_control_barrier() {
 }
 
 #[test]
+fn work_item_memory_scope_becomes_spirv_invocation() {
+    let module = buffer_kernel(
+        Vec::new(),
+        vec![Instruction {
+            result: None,
+            kind: InstructionKind::Barrier {
+                scope: BarrierScope::Invocation,
+                memory: BarrierMemory {
+                    threadgroup: true,
+                    ..BarrierMemory::default()
+                },
+            },
+        }],
+    );
+    module.verify().unwrap();
+    let artifact = emit_spirv(&module, &TargetProfile::vulkan_1_3())
+        .unwrap()
+        .entries
+        .remove(0);
+    let parsed = rspirv::dr::load_words(&artifact.words).unwrap();
+    let barrier = parsed.functions[0].blocks[0]
+        .instructions
+        .iter()
+        .find(|instruction| instruction.class.opcode == Op::ControlBarrier)
+        .expect("a control barrier");
+    let scope = |operand: &rspirv::dr::Operand| {
+        let id = operand.id_ref_any().expect("a scope operand");
+        parsed
+            .types_global_values
+            .iter()
+            .find(|instruction| instruction.result_id == Some(id))
+            .and_then(|instruction| instruction.operands.first())
+            .and_then(|operand| match operand {
+                rspirv::dr::Operand::LiteralBit32(value) => Some(*value),
+                _ => None,
+            })
+            .expect("a constant scope")
+    };
+    assert_eq!(scope(&barrier.operands[0]), Scope::Workgroup as u32);
+    assert_eq!(scope(&barrier.operands[1]), Scope::Invocation as u32);
+    // Vulkan allows no memory semantics on the Invocation scope.
+    assert_eq!(scope(&barrier.operands[2]), 0);
+}
+
+#[test]
 fn a_device_atomic_add_becomes_an_atomic_i_add() {
     let element = Type::Pointer {
         space: AddressSpace::Device,
@@ -1927,9 +2788,13 @@ fn a_constant_address_space_pointer_phi_keeps_its_buffer_storage_class() {
             ],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Buffer,
                 index: 0,
@@ -1938,6 +2803,7 @@ fn a_constant_address_space_pointer_phi_keeps_its_buffer_storage_class() {
                 ty: buffer,
                 name: Some("input".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -1977,6 +2843,9 @@ fn fragment_demote_is_negotiated_and_fully_reflected() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Fragment,
             resources: Vec::new(),
@@ -2104,9 +2973,13 @@ fn a_signed_texture_is_read_through_a_signed_image_type() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![Resource {
+                gate: None,
                 argument: 0,
                 kind: ResourceKind::Texture,
                 index: 0,
@@ -2115,6 +2988,7 @@ fn a_signed_texture_is_read_through_a_signed_image_type() {
                 ty: texture,
                 name: Some("ids".to_string()),
                 inline_sampler: None,
+                argument_offset: None,
             }],
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -2170,10 +3044,14 @@ fn a_signed_vertex_attribute_is_declared_signed() {
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Vertex,
             resources: Vec::new(),
             inputs: vec![StageInput {
+                gate: None,
                 argument: 0,
                 binding: StageBinding::Location {
                     location: 0,
@@ -2320,10 +3198,14 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
             }],
         }],
         entries: vec![EntryPoint {
+            argument_buffers: Vec::new(),
+            early_fragment_tests: false,
+            max_total_threads: None,
             function: 0,
             stage: Stage::Kernel,
             resources: vec![
                 Resource {
+                    gate: None,
                     argument: 0,
                     kind: ResourceKind::Texture,
                     index: 0,
@@ -2332,8 +3214,10 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
                     ty: texture,
                     name: Some("source".to_string()),
                     inline_sampler: None,
+                    argument_offset: None,
                 },
                 Resource {
+                    gate: None,
                     argument: 1,
                     kind: ResourceKind::Sampler,
                     index: 0,
@@ -2342,6 +3226,7 @@ fn sample_with_offset(offset: Operand) -> (rspirv::dr::Module, Vec<rspirv::dr::O
                     ty: Type::Sampler,
                     name: Some("linear".to_string()),
                     inline_sampler: None,
+                    argument_offset: None,
                 },
             ],
             inputs: Vec::new(),
@@ -2595,4 +3480,101 @@ fn source_msl_prefers_its_own_declaration_of_a_standard_structure() {
         }";
     let library = translate_msl(source, &TargetProfile::vulkan_1_3()).unwrap();
     assert!(library.rejected.is_empty());
+}
+
+/// `values[index] = values[0]`, indexed in 64 bits as LLVM writes it. `index`
+/// may use the loaded `u32`, value 2, and its zero-extension, value 3.
+fn emit_wide_index(
+    index: InstructionKind,
+    shader_int64: bool,
+) -> Result<TranslatedLibrary, TranslateError> {
+    let wide = Type::Int {
+        bits: 64,
+        signed: false,
+    };
+    let pointer = Type::Pointer {
+        space: AddressSpace::Device,
+        pointee: Box::new(Type::u32()),
+    };
+    let address = |index| InstructionKind::BufferAddress {
+        pointer: Operand::Value(ValueId(0)),
+        indices: vec![index],
+    };
+    let zero = Operand::Integer {
+        ty: wide.clone(),
+        value: 0,
+    };
+    let kinds = [
+        address(zero),
+        InstructionKind::Load {
+            pointer: Operand::Value(ValueId(1)),
+        },
+        InstructionKind::Convert {
+            op: ConvertOp::ZeroExtend,
+            value: Operand::Value(ValueId(2)),
+        },
+        index,
+        address(Operand::Value(ValueId(4))),
+    ];
+    let mut instructions: Vec<_> = (1..)
+        .zip(kinds)
+        .map(|(result, kind)| Instruction {
+            result: Some(ValueId(result)),
+            kind,
+        })
+        .collect();
+    instructions.push(Instruction {
+        result: None,
+        kind: InstructionKind::Store {
+            pointer: Operand::Value(ValueId(5)),
+            value: Operand::Value(ValueId(2)),
+        },
+    });
+    let values = vec![pointer.clone(), Type::u32(), wide.clone(), wide, pointer];
+    let target = TargetProfile {
+        shader_int64,
+        ..TargetProfile::vulkan_1_3()
+    };
+    emit_spirv(
+        &typed_buffer_kernel(Type::u32(), values, instructions),
+        &target,
+    )
+}
+
+#[test]
+fn a_64bit_index_does_not_need_shader_int64() {
+    let sign_extended = InstructionKind::Convert {
+        op: ConvertOp::SignExtend,
+        value: Operand::Value(ValueId(2)),
+    };
+    let selected = InstructionKind::Select {
+        condition: Operand::Bool(true),
+        on_true: Operand::Value(ValueId(3)),
+        on_false: Operand::Integer {
+            ty: Type::Int {
+                bits: 64,
+                signed: false,
+            },
+            value: -1_i64 as u64,
+        },
+    };
+    for index in [sign_extended, selected] {
+        let capabilities = |shader_int64| {
+            let library = emit_wide_index(index.clone(), shader_int64).unwrap();
+            library.entries[0].required.capabilities.clone()
+        };
+        assert_eq!(capabilities(false), ["Shader"]);
+        assert_eq!(capabilities(true), ["Shader", "Int64"]);
+    }
+}
+
+#[test]
+fn an_index_computed_in_64_bits_still_needs_shader_int64() {
+    let sum = InstructionKind::IntegerBinary {
+        op: IntegerBinaryOp::Add,
+        lhs: Operand::Value(ValueId(3)),
+        rhs: Operand::Value(ValueId(3)),
+    };
+    let error = emit_wide_index(sum, false).unwrap_err();
+    assert!(error.to_string().contains("Int64"));
 }

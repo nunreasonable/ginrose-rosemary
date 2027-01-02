@@ -37,10 +37,10 @@
           # derivation: fhs, then bundle (libraries and glibc vendored in),
           # then each distribution format on top of the bundle.
           #
-          # nixpkgs links SDL3 and OpenAL against X11, ALSA, PulseAudio,
-          # PipeWire and the rest, so neither loads on a host missing any one
-          # of them. Upstream opens those at run time instead, and so does the
-          # portable build.
+          # nixpkgs links SDL3 against X11, ALSA, PulseAudio, PipeWire and the
+          # rest, so it does not load on a host missing any one of them.
+          # Upstream opens those at run time instead, and so does the portable
+          # build.
           portableRosemary = pkgs.callPackage ./nix/package.nix {
             inherit craneLib steamclient;
             buildType = "release";
@@ -50,10 +50,25 @@
               # the sandbox has none of once backends are loaded at run time.
               doCheck = false;
             });
-            openal = pkgs.openal.overrideAttrs (old: {
-              cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DALSOFT_DLOPEN:BOOL=TRUE" ];
-            });
           };
+          # Rosemary for Macs, cross-compiled against the Rosemary SDK; see
+          # docs/sdk.md.
+          macos = arch: rec {
+            minidarwin-sdk = pkgs.callPackage ./nix/minidarwin-sdk.nix { inherit arch; };
+            sdk = pkgs.callPackage ./nix/sdk.nix { inherit craneLib minidarwin-sdk; };
+            rosemary = pkgs.callPackage ./nix/macos.nix {
+              craneLib = (crane.mkLib pkgs).overrideToolchain
+                (toolchain.override { targets = [ "${arch}-apple-darwin" ]; });
+              rosemary-sdk = sdk;
+              inherit arch;
+            };
+          };
+          macosPackages = arch: let m = macos arch; in {
+            "rosemary-sdk-${arch}-darwin" = m.sdk;
+            "rosemary-${arch}-darwin" = m.rosemary;
+            "rosemary-${arch}-darwin-archive" = m.rosemary.archive;
+          };
+
           portable = rec {
             launcher = pkgs.callPackage ./nix/launcher.nix { };
             fhs = pkgs.callPackage ./nix/fhs.nix {
@@ -88,14 +103,14 @@
           default = release;
           rosemary = release;
           rosemary-debug = rosemary "debug";
-        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux ({
           rosemary-launcher = portable.launcher;
           rosemary-fhs = portable.fhs;
           rosemary-bundle = portable.bundle;
           rosemary-appimage = portable.appimage;
           rosemary-steam-tool = portable.steamTool;
           rosemary-steam-tool-archive = portable.steamTool.archive;
-        });
+        } // macosPackages "aarch64" // macosPackages "x86_64"));
 
       # Builds the Steam tool around any rosemary package.
       lib = forAllSystems (system: {
@@ -119,8 +134,6 @@
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.libglvnd
               pkgs.vulkan-loader
-              # OpenAL: dlopened by the OpenAL.framework bridge.
-              pkgs.openal
               # webkit: loaded with dlopen, so it has to be on the library path.
               pkgs.webkitgtk_6_0
               # webkit: the compositor WebKitGTK's windows are shown in.
@@ -154,9 +167,12 @@
 
             # mediabackend's gstreamer feature: base has appsrc, appsink and
             # videoconvert, bad has h264parse, and libav has avdec_h264.
+            # Listing them replaces the host's plugin path, and WebKitGTK
+            # aborts on any media element without good's autoaudiosink.
             buildInputs = runtimeLibs ++ [
               pkgs.gst_all_1.gstreamer
               pkgs.gst_all_1.gst-plugins-base
+              pkgs.gst_all_1.gst-plugins-good
               pkgs.gst_all_1.gst-plugins-bad
               pkgs.gst_all_1.gst-libav
             ];

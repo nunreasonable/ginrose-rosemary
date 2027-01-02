@@ -9,3 +9,6 @@ exports.workspace = true
 corefoundation.workspace = true
 corevideo.workspace = true
 objc.workspace = true
+
+[lints]
+workspace = true

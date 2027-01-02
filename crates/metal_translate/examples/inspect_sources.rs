@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shader_int8: true,
         shader_int16: true,
         shader_float16: true,
+        shader_image_gather_extended: true,
         storage_buffer8_bit_access: true,
         storage_buffer16_bit_access: true,
         shader_storage_image_write_without_format: true,
@@ -38,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in paths {
         total += 1;
         let source = std::fs::read_to_string(&path)?;
-        let translated = translate_msl_with(&source, &target, &passes);
+        let translated = translate_msl_with(&source, &target, passes);
         if let Ok(library) = &translated {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             for rejected in &library.rejected {

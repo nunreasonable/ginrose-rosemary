@@ -17,6 +17,10 @@
  * a new one at the same descriptor, with the bundle bound into the sandbox
  * and nixpkgs' bind of /nix/store made optional.
  *
+ * Inside Flatpak, WebKit runs its helpers as `flatpak-spawn OPTIONS COMMAND`
+ * instead; the command is rewritten the same way, and a `--sandbox` gets the
+ * bundle exposed to it.
+ *
  * A program from the bundle runs under the bundle's loader when the launcher
  * chose the bundled glibc (ROSEMARY_GLIBC_SELECTED); a program from the host
  * gets the host's LD_LIBRARY_PATH, since the bundle's would hand it the
@@ -210,6 +214,69 @@ fail:
     return -1;
 }
 
+static int in_etc(const char *path)
+{
+    return strncmp(path, "/etc", 4) == 0 && (path[4] == 0 || path[4] == '/');
+}
+
+/*
+ * Follows `path` one component at a time to the first symlink that leads out
+ * of /etc: `link` gets its target as written (made absolute), `real` what that
+ * resolves to. WebKit binds /etc into the sandbox wholesale, so links inside
+ * it still work there, but one that leaves it can land on something the
+ * sandbox lacks: Steam's FHS runtime links /etc/fonts to /.host-etc/fonts.
+ * Returns 0 if no link leaves /etc.
+ */
+static int leaves_etc(const char *path, char link[PATH_MAX], char real[PATH_MAX])
+{
+    char at[PATH_MAX] = "", rest[PATH_MAX], target[PATH_MAX], next[PATH_MAX];
+    if (strlen(path) >= PATH_MAX)
+        return 0;
+    strcpy(rest, path);
+    for (int hops = 0; hops < 40;) {
+        const char *name = rest + strspn(rest, "/");
+        size_t n = strcspn(name, "/");
+        if (n == 0)
+            return 0;
+        const char *after = name + n;
+        size_t len = strlen(at);
+        if (n == 2 && name[0] == '.' && name[1] == '.') {
+            char *slash = strrchr(at, '/');
+            if (slash)
+                *slash = 0;
+        } else if (!(n == 1 && name[0] == '.')) {
+            if (len + 1 + n >= PATH_MAX)
+                return 0;
+            at[len] = '/';
+            memcpy(at + len + 1, name, n);
+            at[len + 1 + n] = 0;
+            ssize_t t = readlink(at, target, sizeof target - 1);
+            if (t >= 0) {
+                target[t] = 0;
+                hops++;
+                at[len] = 0;
+                /* `at` is now the link's directory; "" is the root. */
+                if (target[0] == '/')
+                    strcpy(next, target);
+                else if (!join(next, at, target))
+                    return 0;
+                if (!in_etc(next)) {
+                    strcpy(link, next);
+                    return realpath(next, real) != NULL;
+                }
+                if (strlen(next) + strlen(after) >= PATH_MAX)
+                    return 0;
+                strcat(next, after);
+                strcpy(rest, next);
+                at[0] = 0;
+                continue;
+            }
+        }
+        memmove(rest, after, strlen(after) + 1);
+    }
+    return 0;
+}
+
 static const char *host_library_path(void)
 {
     return getenv("ROSEMARY_HOST_LD_LIBRARY_PATH");
@@ -267,6 +334,12 @@ static int rewrite_bwrap_args(int fd, int command_from_host)
     }
     if (push(&out, "--ro-bind", 0) || push(&out, self.root, 0) || push(&out, self.root, 0))
         goto fail_out;
+    /* The launcher points the bundled fontconfig at /etc/fonts; without it
+     * the web process finds no font and aborts. */
+    char fonts_link[PATH_MAX], fonts_real[PATH_MAX];
+    if (leaves_etc("/etc/fonts", fonts_link, fonts_real)
+        && (push(&out, "--ro-bind-try", 0) || push(&out, fonts_real, 0) || push(&out, fonts_link, 0)))
+        goto fail_out;
 
     int memfd = memfd_create("bwrap", MFD_CLOEXEC);
     if (memfd < 0)
@@ -306,12 +379,60 @@ static int names_bwrap(const char *program)
     return strcmp(program, BAKED_BWRAP) == 0;
 }
 
+/* WebKit runs it by name, from the Flatpak runtime (FlatpakLauncher.cpp). */
+static const char FLATPAK_SPAWN[] = "flatpak-spawn";
+static const char EXPOSE_RO[] = "--sandbox-expose-path-ro=";
+
+static int names_flatpak_spawn(const char *program)
+{
+    return strcmp(program, FLATPAK_SPAWN) == 0;
+}
+
+static int has_prefix_dir(const char *path, const char *dir)
+{
+    size_t n = strlen(dir);
+    return strncmp(path, dir, n) == 0 && (path[n] == 0 || path[n] == '/');
+}
+
+/*
+ * flatpak-spawn --OPTION=VALUE... COMMAND ARGS...: WebKit joins every option
+ * to its value, so the command is the first argument that is not one.
+ */
+static int push_flatpak_spawn(struct args *a, const char *const *argv, size_t *next)
+{
+    size_t i = 1;
+    int sandboxed = 0;
+    if (push(a, argv[0], 0))
+        return -1;
+    for (; argv[i] && argv[i][0] == '-'; i++) {
+        sandboxed |= strcmp(argv[i], "--sandbox") == 0;
+        if (push_rewritten(a, argv[i]))
+            return -1;
+    }
+    /* A sub-sandbox sees only the runtime's /usr and the app's /app of what
+     * this sandbox has, and the portal refuses to expose either. */
+    if (sandboxed && !has_prefix_dir(self.root, "/app") && !has_prefix_dir(self.root, "/usr")) {
+        char *expose = malloc(sizeof EXPOSE_RO + strlen(self.root));
+        if (!expose)
+            return -1;
+        strcat(strcpy(expose, EXPOSE_RO), self.root);
+        if (push(a, expose, 1)) {
+            free(expose);
+            return -1;
+        }
+    }
+    if (argv[i] && push_program(a, argv[i++]))
+        return -1;
+    *next = i;
+    return 0;
+}
+
 GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const char *const *argv, GError **error)
 {
     static spawnv_fn next;
     if (!next)
         next = (spawnv_fn)dlsym(RTLD_NEXT, "g_subprocess_launcher_spawnv");
-    if (!argv || !argv[0] || baked(argv[0]) < 0 || !located())
+    if (!argv || !argv[0] || (baked(argv[0]) < 0 && !names_flatpak_spawn(argv[0])) || !located())
         return next(launcher, argv, error);
 
     struct args out = {0};
@@ -350,6 +471,9 @@ GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const c
             if (push_rewritten(&out, argv[i]))
                 goto fail;
         }
+    } else if (names_flatpak_spawn(program)) {
+        if (push_flatpak_spawn(&out, argv, &i))
+            goto fail;
     } else if (push_program(&out, program)) {
         goto fail;
     }
@@ -357,7 +481,7 @@ GSubprocess *g_subprocess_launcher_spawnv(GSubprocessLauncher *launcher, const c
         if (push_rewritten(&out, argv[i]))
             goto fail;
 
-    /* bwrap itself, when it is the host's. */
+    /* bwrap itself when it is the host's, and flatpak-spawn. */
     if (!from_bundle(out.v[0])) {
         static setenv_fn set;
         static unsetenv_fn unset;

@@ -384,6 +384,7 @@ fn c_locale() -> Option<libc::locale_t> {
 ///
 /// `wchar_t` is `int` and `wint_t` is `unsigned int` on every host this builds
 /// for; `mbstate_t` is opaque - see the module note on why it is not converted.
+#[cfg(not(windows))]
 mod plain {
     use super::{Mbstate, c_char, c_int, c_uint};
 
@@ -455,14 +456,26 @@ mod plain {
         pub fn strtoull(nptr: *const c_char, endptr: *mut *mut c_char, base: c_int) -> u64;
         pub fn strcoll(a: *const c_char, b: *const c_char) -> c_int;
         pub fn strxfrm(dst: *mut c_char, src: *const c_char, n: usize) -> usize;
-        pub fn strftime(buf: *mut c_char, n: usize, fmt: *const c_char, tm: *const c_void)
-        -> usize;
+        pub fn strftime(
+            buf: *mut c_char,
+            n: usize,
+            fmt: *const c_char,
+            tm: *const libc::tm,
+        ) -> usize;
     }
 
     use super::c_void;
 }
 
+/// The same, which `libc` has whole where the C runtime is not one of Unix's.
+#[cfg(windows)]
+use libc as plain;
+
 /// A `mbstate_t *`, opaque on purpose.
+#[cfg(windows)]
+pub type Mbstate = *mut libc::mbstate_t;
+/// A `mbstate_t *`, opaque on purpose.
+#[cfg(not(windows))]
 pub type Mbstate = *mut c_void;
 
 /// Wrap a call in a locale switch, as one `_l` entry point.
@@ -560,7 +573,7 @@ localised! {
         buf: *mut c_char,
         n: usize,
         fmt: *const c_char,
-        tm: *const c_void
+        tm: *const libc::tm
     ) -> usize = strftime;
 }
 
@@ -862,7 +875,7 @@ pub unsafe extern "C" fn toupper_(c: c_int) -> c_int {
 /// `loc` is a `locale_t` this process obtained, or null.
 pub unsafe extern "C" fn localeconv_l(loc: libc::locale_t) -> *mut c_void {
     let _switched = switch(loc);
-    unsafe { plain::localeconv() }
+    unsafe { plain::localeconv().cast() }
 }
 
 /// `int __mb_cur_max_l(locale_t)`: how many bytes one character can take.
@@ -958,7 +971,7 @@ pub unsafe extern "C" fn collate_lookup(
 // `tolower_l` to `__tolower_l`, and a guest compiled against that header imports
 // the underscored one.
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "setlocale" => setlocale,
         "newlocale" => newlocale,
         "duplocale" => duplocale,
@@ -974,8 +987,8 @@ exports::exports! {
         "wcsnrtombs_l" => wcsnrtombs_l,
         "wcwidth_l" => wcwidth_l,
         "localeconv_l" => localeconv_l,
-        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
         "___mb_cur_max" => mb_cur_max,
+        "__mb_cur_max_l" | "___mb_cur_max_l" => mb_cur_max_l,
         "__collate_lookup" => collate_lookup,
         "__collate_lookup_l" => collate_lookup_l,
         "tolower_l" | "__tolower_l" | "___tolower_l" => tolower_l,
@@ -999,7 +1012,7 @@ exports::exports! {
         // `__DefaultRuneLocale`.
         "__DefaultRuneLocale" => default_rune_locale(),
     }
-    constants {
+    constants in crate::library::SYSTEM_C {
         "__mb_cur_max" => MB_CUR_MAX.as_ptr() as usize as u64,
     }
 }
@@ -1231,6 +1244,7 @@ mod tests {
     fn darwin_locale_categories_are_translated() {
         assert_eq!(host_category(category::ALL), Some(libc::LC_ALL));
         assert_eq!(host_category(category::NUMERIC), Some(libc::LC_NUMERIC));
+        #[cfg(any(target_os = "linux", windows))]
         assert_ne!(category::NUMERIC, libc::LC_NUMERIC);
         assert_eq!(host_category(99), None);
 
@@ -1362,10 +1376,10 @@ mod tests {
     fn the_cached_table_answers_as_maskrune_does() {
         // SAFETY: the leaked object, live for the process.
         let locale = unsafe { &*(default_rune_locale() as usize as *const RuneLocale) };
-        for c in 0..CACHED_RUNES {
+        for (c, &cached) in locale.runetype.iter().enumerate().take(CACHED_RUNES) {
             // SAFETY: touches no memory.
             let called = unsafe { maskrune(c as c_int, u32::MAX as u64) };
-            assert_eq!(locale.runetype[c], called as u32, "runetype[{c}]");
+            assert_eq!(cached, called as u32, "runetype[{c}]");
         }
         assert_ne!(locale.runetype[' ' as usize] & ctype::SPACE, 0);
         assert_ne!(locale.runetype['\t' as usize] & ctype::SPACE, 0);

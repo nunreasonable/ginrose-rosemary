@@ -1,4 +1,5 @@
-use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+use libc::c_ulong;
+use std::ffi::{CStr, c_char, c_int, c_void};
 
 const S_IFMT: u32 = 0o170000;
 const S_IFIFO: u32 = 0o010000;
@@ -363,7 +364,7 @@ const UF_COMPRESSED: c_ulong = 0x0000_0020;
 const UF_DATAVAULT: c_ulong = 0x0000_0080;
 const UF_HIDDEN: c_ulong = 0x0000_8000;
 const SF_ARCHIVED: c_ulong = 0x0001_0000;
-const SF_IMMUTABLE: c_ulong = 0x0002_0000;
+pub const SF_IMMUTABLE: c_ulong = 0x0002_0000;
 const SF_APPEND: c_ulong = 0x0004_0000;
 const SF_RESTRICTED: c_ulong = 0x0008_0000;
 const SF_NOUNLINK: c_ulong = 0x0010_0000;
@@ -433,7 +434,7 @@ pub unsafe extern "C" fn fflagstostr(flags: c_ulong) -> *mut c_char {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "strmode" => strmode,
         "setmode" => setmode,
         "getmode" => getmode,

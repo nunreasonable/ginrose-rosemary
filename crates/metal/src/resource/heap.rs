@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::constants::{MTL_STORAGE_MODE_PRIVATE, storage_mode};
 
-const MTL_STORAGE_MODE_PRIVATE: u64 = 2;
 const MTL_HEAP_TYPE_PLACEMENT: u64 = 1;
 const MTL_PURGEABLE_STATE_NON_VOLATILE: u64 = 2;
 
@@ -42,7 +42,7 @@ impl HeapDescriptor {
 
     fn set_resource_options(&mut self, options: u64) {
         self.cpu_cache_mode = options & 0xf;
-        self.storage_mode = (options >> 4) & 0xf;
+        self.storage_mode = storage_mode(options);
         self.hazard_tracking_mode = (options >> 8) & 0x3;
     }
 }
@@ -310,7 +310,7 @@ unsafe extern "C" fn heap_new_buffer(receiver: Id, _sel: Sel, length: u64, optio
     // The heap decides where the memory lives; the call's options only add
     // to that, so its storage and cache bits are the heap's.
     let options = (options & !0x3ff) | heap.descriptor.resource_options();
-    let buffer = new_buffer(heap.gpu, length as usize, options);
+    let buffer = new_buffer(heap.gpu, length as usize, options, gpu::Fill::Zero);
     if buffer.is_null() {
         give_back(receiver, quote.size);
     } else {
@@ -365,6 +365,8 @@ unsafe extern "C" fn heap_place_buffer(
         return std::ptr::null_mut();
     }
     let options = (options & !0x3ff) | heap.descriptor.resource_options();
+    // Filling it must not overtake committed work on what was there before.
+    heap.gpu.flush_commits();
     let inner = match heap
         .gpu
         .create_placed_buffer(length, Arc::clone(placement), offset)
@@ -403,6 +405,8 @@ unsafe extern "C" fn heap_place_texture(
     // SAFETY: `MTLTextureDescriptor` is this crate's class.
     let mut descriptor = *unsafe { object::body::<TextureDescriptor>(descriptor) };
     descriptor.storage_mode = heap.descriptor.storage_mode;
+    // Nor may laying it out, as for a buffer.
+    heap.gpu.flush_commits();
     let texture =
         texture::new_texture_in(heap.gpu, descriptor, Some((Arc::clone(placement), offset)));
     if !texture.is_null() {
@@ -443,13 +447,28 @@ unsafe extern "C" fn heap_value(receiver: Id, sel: Sel) -> u64 {
     descriptor_field(descriptor, sel)
 }
 
+/// The placement memory `heap` holds, without keeping it alive.
+#[cfg(test)]
+pub(crate) fn placement_of(heap: Id) -> Option<std::sync::Weak<gpu::Placement>> {
+    // SAFETY: the caller passes a heap of this crate's.
+    unsafe { object::body::<Heap>(heap) }
+        .placement
+        .as_ref()
+        .map(Arc::downgrade)
+}
+
 unsafe extern "C" fn heap_purgeable_state(_receiver: Id, _sel: Sel, _state: u64) -> u64 {
     MTL_PURGEABLE_STATE_NON_VOLATILE
 }
 
 unsafe extern "C" fn heap_dealloc(receiver: Id, _sel: Sel) {
     // SAFETY: a heap of this crate's; its device was retained when it was made.
-    objc::arc::release(unsafe { object::body::<Heap>(receiver) }.device);
+    let heap = unsafe { object::body::<Heap>(receiver) };
+    objc::arc::release(heap.device);
+    // The heap's reference to a placement's memory is the last one once its
+    // resources are gone, and dropping it is what frees the memory.
+    // SAFETY: the body was established by `object::make` and is not read again.
+    unsafe { std::ptr::drop_in_place(heap as *mut Heap) };
     objc::arc::finalize(receiver);
 }
 

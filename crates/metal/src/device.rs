@@ -17,6 +17,31 @@ pub(super) unsafe extern "C" fn new_command_queue_with_count(
     unsafe { new_command_queue(receiver, sel) }
 }
 
+/// `-newCommandQueueWithDescriptor:`; see [`new_command_queue_with_count`].
+pub(super) unsafe extern "C" fn new_command_queue_with_descriptor(
+    receiver: Id,
+    sel: Sel,
+    _descriptor: Id,
+) -> Id {
+    // SAFETY: as above.
+    unsafe { new_command_queue(receiver, sel) }
+}
+
+pub(super) unsafe extern "C" fn new_buffer_no_copy(
+    receiver: Id,
+    _sel: Sel,
+    bytes: *mut u8,
+    length: usize,
+    options: u64,
+    deallocator: Id,
+) -> Id {
+    let Some(gpu) = gpu_of(receiver) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the guest keeps the bytes until its deallocator is called.
+    unsafe { resource::new_borrowed_buffer(gpu, bytes, length, options, deallocator) }
+}
+
 pub(super) unsafe extern "C" fn new_buffer(
     receiver: Id,
     _sel: Sel,
@@ -26,7 +51,7 @@ pub(super) unsafe extern "C" fn new_buffer(
     let Some(gpu) = gpu_of(receiver) else {
         return std::ptr::null_mut();
     };
-    resource::new_buffer(gpu, length, options)
+    resource::new_buffer(gpu, length, options, gpu::Fill::Zero)
 }
 
 pub(super) unsafe extern "C" fn new_buffer_with_bytes(
@@ -39,7 +64,11 @@ pub(super) unsafe extern "C" fn new_buffer_with_bytes(
     let Some(gpu) = gpu_of(receiver) else {
         return std::ptr::null_mut();
     };
-    let buffer = resource::new_buffer(gpu, length, options);
+    let fill = match bytes.is_null() {
+        true => gpu::Fill::Zero,
+        false => gpu::Fill::Overwritten,
+    };
+    let buffer = resource::new_buffer(gpu, length, options, fill);
     if !buffer.is_null() && !bytes.is_null() {
         // SAFETY: a buffer this call just made.
         let inner = unsafe { &object::body::<resource::Buffer>(buffer).inner };
@@ -229,6 +258,10 @@ pub(super) unsafe extern "C" fn recommended_working_set(receiver: Id, _sel: Sel)
     unsafe { object::body::<Device>(receiver) }.recommended_working_set
 }
 
+pub(super) unsafe extern "C" fn has_unified_memory(receiver: Id, _sel: Sel) -> bool {
+    gpu_of(receiver).is_some_and(|gpu| gpu.unified_memory)
+}
+
 pub(super) unsafe extern "C" fn max_buffer_length(receiver: Id, _sel: Sel) -> u64 {
     gpu_of(receiver).map_or(256 << 20, |gpu| {
         u64::from(gpu.limits.max_storage_buffer_range)
@@ -279,7 +312,7 @@ pub(super) unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
 /// `-supportsBCTextureCompression`, which the pixel-format table needs in
 /// order to answer a BC format at all.
 pub(super) unsafe extern "C" fn supports_bc(receiver: Id, _sel: Sel) -> bool {
-    gpu_of(receiver).is_some()
+    gpu_of(receiver).map_or(false, |gpu| gpu.supports_bc)
 }
 
 /// `-argumentBuffersSupport`: `MTLArgumentBuffersTier1`, which is the tier
@@ -376,6 +409,16 @@ pub(super) unsafe extern "C" fn supports_sample_count(receiver: Id, _sel: Sel, c
         return false;
     };
     gpu.limits.framebuffer_color_sample_counts.contains(samples)
+}
+
+/// Drawing each vertex once is all there is: no encoder here takes the calls
+/// that set up more.
+pub(super) unsafe extern "C" fn supports_vertex_amplification(
+    _receiver: Id,
+    _sel: Sel,
+    count: u64,
+) -> bool {
+    count == 1
 }
 
 pub(super) unsafe extern "C" fn new_event(receiver: Id, _sel: Sel) -> Id {

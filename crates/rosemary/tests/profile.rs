@@ -1,3 +1,6 @@
+// The sampler reads threads through Mach.
+#![cfg(target_os = "macos")]
+
 mod common;
 
 use common::{profile_fixture, run_guest_env};
@@ -12,14 +15,16 @@ fn lines(err: &str) -> Vec<&str> {
 /// The percentage a labelled share reports, out of a `translated 93.3%  ...`
 /// line.
 fn share(err: &str, label: &str) -> Option<f64> {
-    let line = lines(err).into_iter().find(|l| l.contains(label))?;
-    let after = &line[line.find(label)? + label.len()..];
-    let number: String = after
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    number.parse().ok()
+    // The labels are words other lines use too, but not before a number.
+    lines(err).into_iter().find_map(|line| {
+        let after = &line[line.find(label)? + label.len()..];
+        let number: String = after
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        number.parse().ok()
+    })
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use objc::class::Class;
 use objc::object::Id;
@@ -27,31 +28,53 @@ pub fn type_id(class: &'static Class) -> CFTypeID {
 /// `CFGetTypeID` - and `libYoYoGamepad` does, on every value IOKit hands it -
 /// would otherwise fall through every arm for a string that came from an image
 /// rather than the heap.
-static TYPES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+///
+/// Read on every `CFGetTypeID`, from audio and render threads among others, so
+/// readers take no lock: the table only grows, a slot is written before the
+/// count that publishes it, and only registration serializes on a mutex.
+static TYPES: [AtomicUsize; TYPE_CAPACITY] = [const { AtomicUsize::new(0) }; TYPE_CAPACITY];
+static TYPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static TYPE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// More than every type this tree registers; running out is a registration bug,
+/// not a guest's doing.
+const TYPE_CAPACITY: usize = 256;
 
 fn note_type(class: &'static Class) {
-    TYPES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(objc::class::ptr(class) as usize);
+    let id = type_id(class);
+    let _writer = TYPE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if is_registered_type(id) {
+        return;
+    }
+    let count = TYPE_COUNT.load(Ordering::Relaxed);
+    assert!(
+        count < TYPE_CAPACITY,
+        "more than {TYPE_CAPACITY} CoreFoundation types registered"
+    );
+    TYPES[count].store(id, Ordering::Relaxed);
+    TYPE_COUNT.store(count + 1, Ordering::Release);
+}
+
+fn is_registered_type(id: CFTypeID) -> bool {
+    TYPES[..TYPE_COUNT.load(Ordering::Acquire)]
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) == id)
 }
 
 /// The `CFTypeID` an object of `class` reports: the nearest ancestor that is a
 /// CoreFoundation type, or zero for something that is not one at all.
 pub fn type_id_of(class: &'static Class) -> CFTypeID {
-    let types = TYPES.lock().unwrap_or_else(|e| e.into_inner());
     class
         .chain()
-        .map(|c| objc::class::ptr(c) as usize)
-        .find(|c| types.contains(c))
+        .map(type_id)
+        .find(|&id| is_registered_type(id))
         .unwrap_or(0)
 }
 
 /// The name of the class a `CFTypeID` stands for, or `None` for an ID no
 /// registered type has.
 pub fn type_name(id: CFTypeID) -> Option<&'static str> {
-    let types = TYPES.lock().unwrap_or_else(|e| e.into_inner());
-    if id == 0 || !types.contains(&id) {
+    if id == 0 || !is_registered_type(id) {
         return None;
     }
     // SAFETY: a class this crate noted as a type, which lives for the process.
@@ -108,6 +131,31 @@ pub fn register(
     instance_size: usize,
     is_type: bool,
 ) -> &'static Class {
+    register_as(name, superclass, instance_size, is_type, false)
+}
+
+/// [`register`], with a word reserved after the body for each instance's
+/// reference count: for classes whose objects are retained and released
+/// constantly, which the runtime's shared table locks for. See
+/// [`Class::count_inline`].
+pub fn register_counted_inline(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    body_size: usize,
+    is_type: bool,
+) -> &'static Class {
+    let word = size_of::<usize>();
+    let instance_size = body_size.next_multiple_of(word) + word;
+    register_as(name, superclass, instance_size, is_type, true)
+}
+
+fn register_as(
+    name: &std::ffi::CStr,
+    superclass: Option<&'static Class>,
+    instance_size: usize,
+    is_type: bool,
+    counted_inline: bool,
+) -> &'static Class {
     objc::bootstrap();
     if let Some(existing) = objc::class::lookup(name) {
         return existing;
@@ -126,6 +174,17 @@ pub fn register(
         // classes of one name is the outcome that must not happen.
         None => return objc::class::lookup(name).expect("taken by another thread"),
     };
+    if counted_inline {
+        class.count_inline();
+    } else if let Some(offset) = class.inline_count_offset() {
+        // The body is laid from the `isa`, so it must end before the word the
+        // superclass counts in, which this class inherited.
+        assert!(
+            instance_size <= offset,
+            "{} lays its body over its superclass's reference count",
+            class.name_str()
+        );
+    }
     objc::class::register_pair(class);
     if is_type {
         note_type(class);
@@ -183,6 +242,8 @@ pub unsafe fn allocate<T>(class: &'static Class) -> *mut T {
 /// handles live for as long as the subsystem.
 static OPAQUE: std::sync::Mutex<std::collections::BTreeMap<usize, CFTypeID>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// CFRetain, CFRelease, CFEqual and CFHash ask of every object.
+static OPAQUE_FILTER: objc::address::AddressFilter = objc::address::AddressFilter::new();
 
 /// Record a handle before it is handed to a guest.
 pub fn note_opaque(handle: *const c_void) {
@@ -199,6 +260,7 @@ pub fn note_typed_opaque(handle: *const c_void, type_id: CFTypeID) {
     if handle.is_null() {
         return;
     }
+    OPAQUE_FILTER.insert(handle as usize);
     OPAQUE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -216,6 +278,7 @@ pub fn forget_opaque(handle: *const c_void) {
 /// Whether `handle` is one of them.
 pub fn is_opaque(handle: CFTypeRef) -> bool {
     !handle.is_null()
+        && OPAQUE_FILTER.may_contain(handle as usize)
         && OPAQUE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -225,7 +288,7 @@ pub fn is_opaque(handle: CFTypeRef) -> bool {
 /// The registered type of an opaque handle, including `Some(0)` for an
 /// untyped one.
 pub fn opaque_type_id(handle: CFTypeRef) -> Option<CFTypeID> {
-    (!handle.is_null())
+    (!handle.is_null() && OPAQUE_FILTER.may_contain(handle as usize))
         .then(|| {
             OPAQUE
                 .lock()
@@ -275,17 +338,18 @@ pub fn named_string_globals(names: &[&str]) -> Vec<(String, u64)> {
 /// a different class, and `preferences` wants it deliberately; this is the
 /// ordinary string every other caller was building.
 pub fn interned_name(text: &str) -> u64 {
-    static STRINGS: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+    static STRINGS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
     crate::bootstrap();
     let mut strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, object)) = strings.iter().find(|(t, _)| t == text) {
+    if let Some(object) = strings.get(text) {
         return *object;
     }
     let object = crate::string::from_bytes(text.as_bytes(), false);
     // Retained forever: a global a guest may release is one it can make dangle.
     objc::arc::make_immortal(object as objc::object::Id);
     let address = object as usize as u64;
-    strings.push((text.to_string(), address));
+    strings.insert(text.to_string(), address);
     address
 }
 
@@ -308,4 +372,34 @@ pub fn global_cell(name: &str, value: u64) -> u64 {
     let addr = Box::leak(Box::new(value)) as *mut u64 as usize as u64;
     cells.push((name.to_string(), addr));
     addr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subclass_reports_its_nearest_registered_type() {
+        let base = register(c"RosemaryTestTypeBase", None, size_of::<usize>(), true);
+        let derived = register(
+            c"RosemaryTestTypeDerived",
+            Some(base),
+            size_of::<usize>(),
+            false,
+        );
+        assert_eq!(type_id_of(derived), type_id(base));
+        assert_eq!(type_name(type_id(base)), Some("RosemaryTestTypeBase"));
+    }
+
+    #[test]
+    fn noting_a_type_twice_registers_it_once() {
+        let class = register(c"RosemaryTestTypeTwice", None, size_of::<usize>(), true);
+        note_type_class(class);
+        let id = type_id(class);
+        let count = TYPES[..TYPE_COUNT.load(Ordering::Acquire)]
+            .iter()
+            .filter(|slot| slot.load(Ordering::Relaxed) == id)
+            .count();
+        assert_eq!(count, 1);
+    }
 }

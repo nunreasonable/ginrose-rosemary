@@ -50,13 +50,14 @@ unsafe fn send1_bool(receiver: Id, sel: Sel, argument: usize) -> bool {
 /// the guest still holds in its class references. Read as a class, its
 /// garbage method-table lock hangs the first lookup instead of failing.
 fn expect_class(cls: Id, function: &str) {
-    if crate::debug::enabled() {
-        if !cls.is_null() && !crate::class::is_known(cls as *const crate::class::Class) {
-            crate::fail!(
-                "{function}({cls:p}): not a class this runtime built; a guest class whose \
+    if crate::debug::enabled()
+        && !cls.is_null()
+        && !crate::class::is_known(cls as *const crate::class::Class)
+    {
+        crate::fail!(
+            "{function}({cls:p}): not a class this runtime built; a guest class whose \
              registration was refused (see the refusals logged at load) is the usual cause"
-            );
-        }
+        );
     }
 }
 
@@ -137,16 +138,25 @@ pub unsafe extern "C" fn objc_getProperty(
     crate::arc::autorelease(crate::arc::retain(value))
 }
 
+/// `objc_setProperty`'s `shouldCopy` for a property that takes a mutable copy.
+const MUTABLE_COPY: i8 = 2;
+
 pub unsafe extern "C" fn objc_setProperty(
     receiver: Id,
     _sel: Sel,
     offset: isize,
     value: Id,
     _atomic: bool,
-    _copy: i8,
+    copy: i8,
 ) {
     // SAFETY: as `objc_getProperty`.
-    unsafe { store_property(receiver, offset, value) }
+    unsafe {
+        match copy {
+            0 => store_property(receiver, offset, value),
+            MUTABLE_COPY => store_property_copy(receiver, offset, value, "mutableCopy"),
+            _ => store_property_copy(receiver, offset, value, "copy"),
+        }
+    }
 }
 
 /// The specialized spellings, whose arguments are in a different order from
@@ -175,7 +185,7 @@ pub unsafe extern "C" fn objc_setProperty_atomic_copy(
     value: Id,
     offset: isize,
 ) {
-    unsafe { store_property(receiver, offset, copy_of(value)) }
+    unsafe { store_property_copy(receiver, offset, value, "copy") }
 }
 
 pub unsafe extern "C" fn objc_setProperty_nonatomic_copy(
@@ -184,7 +194,7 @@ pub unsafe extern "C" fn objc_setProperty_nonatomic_copy(
     value: Id,
     offset: isize,
 ) {
-    unsafe { store_property(receiver, offset, copy_of(value)) }
+    unsafe { store_property_copy(receiver, offset, value, "copy") }
 }
 
 /// The getter and setter of a struct-typed property. Not atomic, for the
@@ -204,6 +214,58 @@ pub unsafe extern "C" fn objc_copyStruct(
     unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, size as usize) };
 }
 
+/// `void (*)(void *dest, const void *src)`: a C++ copy assignment.
+type CopyHelper = unsafe extern "C" fn(*mut c_void, *const c_void);
+
+/// The getter and setter of an atomic property whose type is a C++ class: the
+/// compiler's copy, with no other atomic copy running.
+pub unsafe extern "C" fn objc_copyCppObjectAtomic(
+    dest: *mut c_void,
+    src: *const c_void,
+    copy: CopyHelper,
+) {
+    // One lock where Apple's stripes them by address, since nothing says which
+    // side is the property. Reentrant: a copy may read another such property.
+    static COPYING: u64 = 0;
+    let lock = (&raw const COPYING).cast_mut().cast();
+    crate::arc::sync_enter(lock);
+    // SAFETY: the compiler's helper for the type of both.
+    unsafe { copy(dest, src) };
+    crate::arc::sync_exit(lock);
+}
+
+/// `id (*objc_exception_preprocessor)(id exception)`.
+type ExceptionPreprocessor = unsafe extern "C" fn(Id) -> Id;
+
+unsafe extern "C" fn keep_exception(exception: Id) -> Id {
+    exception
+}
+
+/// One pointer, for the reason [`crate::api::DEFAULT_GET_CLASS_HOOK`] is.
+pub(crate) static DEFAULT_EXCEPTION_PREPROCESSOR: ExceptionPreprocessor = keep_exception;
+
+static PREPROCESSOR: std::sync::Mutex<ExceptionPreprocessor> =
+    std::sync::Mutex::new(DEFAULT_EXCEPTION_PREPROCESSOR);
+
+/// Install what sees every exception as it is thrown, answering with what did.
+pub unsafe extern "C" fn objc_setExceptionPreprocessor(
+    preprocessor: ExceptionPreprocessor,
+) -> ExceptionPreprocessor {
+    let mut installed = PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *installed, preprocessor)
+}
+
+/// The exception to throw for `exception`, once the preprocessor has seen it.
+///
+/// # Safety
+///
+/// `exception` is a live object about to be thrown.
+pub unsafe fn preprocess_exception(exception: Id) -> Id {
+    let preprocessor = *PREPROCESSOR.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a preprocessor, given what one takes.
+    unsafe { preprocessor(exception) }
+}
+
 /// # Safety
 ///
 /// `offset` must be an ivar offset of `receiver`'s own class.
@@ -216,14 +278,22 @@ unsafe fn store_property(receiver: Id, offset: isize, value: Id) {
     unsafe { crate::api::objc_storeStrong(slot, value) };
 }
 
-/// `-copy`, or the object itself where the class does not implement it.
-fn copy_of(value: Id) -> Id {
+/// Store what `value` answers to `copy`, or `value` itself where its class does
+/// not implement that.
+///
+/// # Safety
+///
+/// As [`store_property`], and `copy` names a nullary message returning an object
+/// the sender owns.
+unsafe fn store_property_copy(receiver: Id, offset: isize, value: Id, copy: &str) {
     // SAFETY: a live object or null.
-    let copied = unsafe { send0(value, crate::sel::get("copy")) };
-    match copied.is_null() {
-        true => value,
-        false => copied,
+    let copied = unsafe { send0(value, crate::sel::get(copy)) };
+    if copied.is_null() {
+        return unsafe { store_property(receiver, offset, value) };
     }
+    unsafe { store_property(receiver, offset, copied) };
+    // The property holds its own reference now.
+    crate::arc::release(copied);
 }
 
 /// `objc_retainBlock` is `_Block_copy` under another name.
@@ -276,8 +346,10 @@ mod tests {
 
     #[test]
     fn allocating_from_a_pointer_that_is_not_a_class_stops_with_its_name() {
-        crate::bootstrap();
         if std::env::var(CHILD).is_ok() {
+            // The class check is one of the `--objc-debug` checks.
+            crate::debug::enable();
+            crate::bootstrap();
             // Shaped like a guest `class_t` that never registered: an `isa`
             // word and nothing this runtime made.
             let raw = [0usize; 8];
@@ -285,6 +357,7 @@ mod tests {
             unsafe { objc_alloc(raw.as_ptr() as Id) };
             return;
         }
+        crate::bootstrap();
         let class = crate::class::lookup(c"NSObject").expect("the runtime's own");
         // SAFETY: a registered class.
         let object = unsafe { objc_alloc(crate::class::ptr(class) as Id) };
@@ -306,5 +379,42 @@ mod tests {
             stderr.contains("objc_alloc(") && stderr.contains("not a class"),
             "{stderr}"
         );
+    }
+
+    /// A `copy` property holds the one reference `-copy` answered with.
+    #[test]
+    fn a_copy_property_owns_its_copy_once() {
+        unsafe extern "C" fn copy(receiver: Id, _sel: Sel) -> Id {
+            // SAFETY: a live instance, whose class makes another.
+            let class = unsafe { crate::object::class_of(receiver) }.expect("a class");
+            crate::object::create_instance(class, 0)
+        }
+        crate::bootstrap();
+        let root = crate::class::lookup(c"NSObject");
+        let class = crate::class::allocate_pair(root, c"RosemaryTestCopied", 0).expect("new");
+        class.replace_method(
+            crate::sel::get("copy"),
+            copy as crate::class::Imp,
+            c"@16@0:8",
+        );
+        crate::class::register_pair(class);
+        let value = crate::object::create_instance(class, 0);
+        let owner = crate::object::create_instance(root.expect("the root class"), size_of::<Id>());
+        let offset = size_of::<Id>() as isize;
+        // SAFETY: the extra bytes of `owner` are one slot at `offset`.
+        let slot = || unsafe { *((owner as *const u8).offset(offset) as *const Id) };
+
+        // SAFETY: as above.
+        unsafe { objc_setProperty(owner, std::ptr::null(), offset, value, false, 0) };
+        assert_eq!(slot(), value);
+        // SAFETY: as above.
+        unsafe { objc_setProperty(owner, std::ptr::null(), offset, value, false, 1) };
+        assert_ne!(slot(), value);
+        assert_eq!(crate::arc::retain_count(slot()), 1);
+        assert_eq!(crate::arc::retain_count(value), 1);
+
+        crate::arc::release(slot());
+        crate::arc::release(value);
+        crate::arc::release(owner);
     }
 }

@@ -417,12 +417,8 @@ fn matches(name: &[u8], pattern: &[Token]) -> bool {
                 true
             }
             Some(_) => false,
-            None => {
-                if n == name.len() {
-                    return true;
-                }
-                false
-            }
+            None if n == name.len() => return true,
+            None => false,
         };
         if advanced {
             continue;
@@ -1078,7 +1074,7 @@ unsafe extern "C" fn globfree(out: *mut Glob) {
 }
 
 exports::exports! {
-    functions {
+    functions in crate::library::SYSTEM_C {
         "glob" => glob,
         "globfree" => globfree,
     }
@@ -1092,7 +1088,8 @@ mod tests {
     /// A directory of three files, named per test so the suite can run in
     /// parallel.
     fn fixture(test: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rosemary-glob-{test}-{}", std::process::id()));
+        let dir =
+            libc::os::fs::temp_dir().join(format!("rosemary-glob-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a temporary directory");
         for name in ["beta", "alpha", "gamma"] {
@@ -1102,7 +1099,8 @@ mod tests {
     }
 
     fn pattern(dir: &std::path::Path, tail: &str) -> CString {
-        CString::new(format!("{}/{tail}", dir.display())).expect("no interior NUL")
+        let dir = libc::os::fs::slashed(dir.to_str().expect("UTF-8"));
+        CString::new(format!("{dir}/{tail}")).expect("no interior NUL")
     }
 
     fn zeroed() -> Glob {
@@ -1402,6 +1400,7 @@ mod tests {
     /// about: musl and glibc differ over `[!...]`, and neither sorts the way
     /// Darwin does.
     #[test]
+    #[cfg_attr(windows, ignore = "Windows takes no * in a name")]
     fn the_pattern_language_is_darwins() {
         let dir = fixture("language");
         std::fs::write(dir.join("a-b"), b"x").expect("a file");
@@ -1572,13 +1571,19 @@ mod tests {
             0
         }
 
-        pub fn hooks(found: &mut Glob) {
+        /// Held for as long as a test's hooks are in use, as the counters
+        /// above are shared and another test's `hooks` would reset them.
+        static IN_USE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        pub fn hooks(found: &mut Glob) -> std::sync::MutexGuard<'static, ()> {
+            let held = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
             found.gl_opendir = Some(opendir);
             found.gl_readdir = Some(readdir);
             found.gl_closedir = Some(closedir);
             found.gl_lstat = Some(stat);
             found.gl_stat = Some(stat);
             OPENED.store(0, std::sync::atomic::Ordering::Relaxed);
+            held
         }
 
         pub fn opens() -> usize {
@@ -1589,7 +1594,7 @@ mod tests {
     #[test]
     fn altdirfunc_reads_the_callers_directory() {
         let mut found = zeroed();
-        alt::hooks(&mut found);
+        let _hooks = alt::hooks(&mut found);
         // SAFETY: a static pattern, a live structure and five live hooks.
         unsafe {
             assert_eq!(
@@ -1612,7 +1617,7 @@ mod tests {
     #[test]
     fn altdirfunc_without_every_hook_is_refused() {
         let mut found = zeroed();
-        alt::hooks(&mut found);
+        let _hooks = alt::hooks(&mut found);
         found.gl_stat = None;
         // SAFETY: as above, with one hook missing.
         let status = unsafe {
